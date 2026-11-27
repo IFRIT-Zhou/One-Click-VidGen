@@ -456,6 +456,9 @@ def _build_regeneration_plan(
 
     for index, text in reading_texts.items():
         chunks = [text]
+        if engine == 'drama3':
+            from .drama3_segmentation import segment_drama3_text
+            chunks, _source, _bytes = segment_drama3_text(text, agent_enabled=False)
         if token_count is not None:
             from .tts_segmentation import segment_indextts25_text
 
@@ -971,6 +974,8 @@ class TtsEditor(TtsEditTasks):
             ]
             if user_id:
                 command.extend(["--user-id", str(user_id)])
+            if engine == 'drama3':
+                command.extend(['--drama3-reference-text', str(manifest.get('drama3_reference_text') or job.request.get('drama3_reference_text') or '')])
             if engine == "qwen":
                 command.extend(["--qwen-voice", str(manifest.get("qwen_voice") or "Elias")])
                 instructions = str(manifest.get("qwen_instructions") or "").strip()
@@ -1047,6 +1052,7 @@ class TtsEditor(TtsEditTasks):
             "migrated_from_module1_srt": True,
             "engine": "indextts25" if request.get("tts_engine") == "indextts2" else (request.get("tts_engine") or "indextts25"),
             "tts_voice_id": request.get("tts_voice_id") or "voice_05.wav",
+            "drama3_reference_text": request.get("drama3_reference_text") or "",
             "tts_speed": request.get("tts_speed") or 1,
             "tts_volume": request.get("tts_volume") or 1,
             "tts_pitch": request.get("tts_pitch") or 0,
@@ -1990,7 +1996,7 @@ class TtsEditor(TtsEditTasks):
                 sync_note = f"，并同步 {synced_subtitle_count} 条字幕" if synced_subtitle_count else ""
                 self._set_task(
                     job.id, status="completed", progress=100,
-                    message=f"已重配 {len(selected)} 句{sync_note}，并重建配音与时间轴；" + ('请点击左上角“保存配音编辑”，返回检查受影响镜头。' if job.request.get('dynamic_video') else '请点击重新渲染。'),
+                    message=f"已重配 {len(selected)} 句{sync_note}，并重建配音与时间轴；" + ('请点击左上角“保存配音编辑”，返回检查受影响镜头（AI 助手：用 ocv_video_by_audio 找到动态项目，再用 ocv_video_sync_audio 同步时间轴）。' if job.request.get('dynamic_video') else '请点击重新渲染。'),
                 )
                 store.log(job, f"单句重配完成：已更新 {len(selected)} 句配音、整条音频、字幕和画面时间线{sync_note}")
             except SubtitleAlignmentReview as exc:
@@ -2161,6 +2167,8 @@ class TtsEditor(TtsEditTasks):
             ]
             if user_id:
                 command.extend(["--user-id", str(user_id)])
+            if engine == 'drama3':
+                command.extend(['--drama3-reference-text', str(manifest.get('drama3_reference_text') or job.request.get('drama3_reference_text') or '')])
             if engine == "qwen":
                 command.extend(["--qwen-voice", str(manifest.get("qwen_voice") or "Elias")])
                 instructions = str(manifest.get("qwen_instructions") or "").strip()
@@ -2229,13 +2237,15 @@ class TtsEditor(TtsEditTasks):
             # AND this archive; the next boundary edit locates these words.
             # Pronunciation-only edits still change tts_text alone.
             by_index[original_index]["tts_text"] = reading_texts[original_index]
+            by_index[original_index]["regenerated_at"] = time.time_ns()
+            by_index[original_index]["regeneration_count"] = int(by_index[original_index].get("regeneration_count") or 0) + 1
             if original_index in (subtitle_text_overrides or {}):
                 by_index[original_index]["text"] = subtitle_text_overrides[original_index]
                 by_index[original_index].pop("subtitle_independent", None)
                 by_index[original_index].pop("subtitle_source_text", None)
 
         voice_override = str(settings_override.get("tts_voice_id") or "").strip()
-        if engine == "indextts25" and voice_override:
+        if engine in {"indextts25", "drama3"} and voice_override:
             from .indextts25_local import load_indextts25_config, resolve_voice_reference
 
             voice_source = resolve_voice_reference(load_indextts25_config(), voice_override, user_id=user_id)

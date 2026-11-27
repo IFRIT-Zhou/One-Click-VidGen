@@ -1,0 +1,260 @@
+"""OCV MCP 本机入口（给 Cindy 等支持 Streamable HTTP 的 AI 客户端用）。
+
+只负责开关现有的 plugins/codex_bridge/mcp_server.py --transport http 进程，不改它的协议或权限逻辑：
+- 只绑定 127.0.0.1，Bearer 令牌鉴权（令牌在 runtime/ocv_mcp/http-token.txt）；
+- 「随 OCV 启动」打开时，后端启动后自动拉起入口；入口独立运行，OCV 关闭不会自动停止它；
+- 停止只结束命令行确认为本入口（mcp_server.py + http + 该端口）的进程；
+- 仅本机免登录模式开放：入口以本地用户身份操作 OCV，账号模式不能共享给他人。
+"""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import threading
+import time
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .auth import local_auth_enabled, require_user
+
+ROOT = Path(__file__).resolve().parents[2]
+MCP_DIR = ROOT / 'runtime' / 'ocv_mcp'
+PYTHON = MCP_DIR / 'Scripts' / ('python.exe' if os.name == 'nt' else 'python')
+SERVER = ROOT / 'plugins' / 'codex_bridge' / 'mcp_server.py'
+TOKEN = MCP_DIR / 'http-token.txt'
+SETTINGS = ROOT / 'workspace' / 'settings' / 'ocv_mcp_endpoint.json'
+_lock = threading.Lock()
+
+
+def _startup():
+    try:
+        settings = _settings()
+        if settings['auto_start'] and local_auth_enabled() and not _listening(settings['port']):
+            # Give the OCV backend a moment to bind 8010; the entry connects lazily anyway.
+            threading.Timer(3.0, lambda: _start_quiet(settings)).start()
+    except Exception:  # noqa: BLE001 - never block OCV startup
+        logging.exception('OCV MCP entry auto-start skipped')
+
+
+router = APIRouter(prefix='/api/ocv-mcp-endpoint', on_startup=[_startup])
+
+
+class Settings(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    auto_start: bool = False
+    port: int = Field(default=8021, ge=1024, le=65535)
+    allow_generation: bool = False
+    # Folders the AI may upload from (reference images, audio). Each must be a specific, existing folder.
+    upload_roots: list[str] = Field(default_factory=list, max_length=8)
+
+    @field_validator('upload_roots')
+    @classmethod
+    def _roots(cls, values):
+        clean = []
+        home = Path.home().resolve()
+        for raw in values:
+            text = str(raw).strip().strip('"')
+            if not text:
+                continue
+            path = Path(text)
+            if not path.is_absolute():
+                raise ValueError(f'上传目录必须是完整路径：{text}')
+            resolved = path.resolve()
+            if resolved.parent == resolved or resolved == home or resolved == ROOT.resolve():
+                raise ValueError(f'不能授权整个盘符、用户目录或 OCV 根目录：{text}')
+            if not resolved.is_dir():
+                raise ValueError(f'上传目录不存在：{text}')
+            if str(resolved) not in clean:
+                clean.append(str(resolved))
+        return clean
+
+
+def _settings() -> dict:
+    try:
+        return Settings.model_validate(json.loads(SETTINGS.read_text(encoding='utf-8'))).model_dump()
+    except (OSError, ValueError):
+        return Settings().model_dump()
+
+
+def _save(data: dict):
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS.with_suffix('.tmp')
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+    tmp.replace(SETTINGS)
+
+
+def _listening(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex(('127.0.0.1', port)) == 0
+
+
+def _ours(proc, port=None) -> bool:
+    try:
+        cmd = [str(c) for c in proc.cmdline()]
+    except Exception:  # noqa: BLE001 - access denied / exited
+        return False
+    text = ' '.join(cmd)
+    if 'mcp_server.py' not in text or '--transport' not in cmd or 'http' not in cmd:
+        return False
+    if port is None:
+        return True
+    if '--http-port' in cmd:
+        i = cmd.index('--http-port')
+        return i + 1 < len(cmd) and cmd[i + 1] == str(port)
+    return port == 8021
+
+
+def _entries() -> list[dict]:
+    """All running OCV MCP HTTP entries on this computer (started here or by the script)."""
+    import psutil
+    rows = {}
+    for conn in psutil.net_connections(kind='tcp'):
+        if conn.status != psutil.CONN_LISTEN or not conn.pid or conn.laddr.ip not in ('127.0.0.1', '::1'):
+            continue
+        try:
+            proc = psutil.Process(conn.pid)
+        except psutil.Error:
+            continue
+        if _ours(proc):
+            rows[conn.laddr.port] = {'port': conn.laddr.port, 'pid': conn.pid,
+                                     'allow_generation': '--allow-generation' in proc.cmdline()}
+    return [rows[p] for p in sorted(rows)]
+
+
+def _ensure_token():
+    if TOKEN.is_file() and len(TOKEN.read_text(encoding='ascii').strip()) >= 32:
+        return
+    TOKEN.parent.mkdir(parents=True, exist_ok=True)
+    TOKEN.write_text(base64.b64encode(secrets.token_bytes(32)).decode('ascii'), encoding='ascii')
+
+
+def _start(settings: dict) -> int:
+    if not PYTHON.is_file():
+        raise RuntimeError('还没有安装 MCP 运行环境：请在 OCV 根目录运行 tools/setup_ocv_mcp.ps1 后再开启。')
+    if not SERVER.is_file():
+        raise RuntimeError('找不到 plugins/codex_bridge/mcp_server.py，请检查 OCV 文件是否完整。')
+    port = settings['port']
+    if _listening(port):
+        if any(e['port'] == port for e in _entries()):
+            return port
+        raise RuntimeError(f'端口 {port} 已被其他程序占用，请换一个端口。')
+    _ensure_token()
+    args = [str(PYTHON), str(SERVER), '--transport', 'http', '--http-port', str(port),
+            '--http-token-file', str(TOKEN), '--state-dir', str(MCP_DIR / f'http-state-{port}')]
+    if settings['allow_generation']:
+        args.append('--allow-generation')
+    for root in settings.get('upload_roots') or []:
+        if Path(root).is_dir():
+            args += ['--allow-upload-root', root]
+    log = open(MCP_DIR / f'entry-{port}.log', 'ab')  # noqa: SIM115 - handed to the child
+    base = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
+    # Outlive OCV: leave the launcher's job object when allowed, otherwise start normally.
+    attempts = [base | subprocess.CREATE_BREAKAWAY_FROM_JOB, base] if os.name == 'nt' else [0]
+    try:
+        for i, flags in enumerate(attempts):
+            try:
+                subprocess.Popen(args, cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                 creationflags=flags, close_fds=True, start_new_session=os.name != 'nt')
+                break
+            except OSError:
+                if i == len(attempts) - 1:
+                    raise
+    finally:
+        log.close()
+    for _ in range(40):
+        if _listening(port):
+            return port
+        time.sleep(0.25)
+    raise RuntimeError(f'入口没有在 10 秒内启动，请查看 runtime/ocv_mcp/entry-{port}.log')
+
+
+def _start_quiet(settings):
+    try:
+        with _lock:
+            _start(settings)
+    except Exception:  # noqa: BLE001
+        logging.exception('OCV MCP entry auto-start failed')
+
+
+def _status():
+    settings = _settings()
+    entries = []
+    error = ''
+    try:
+        entries = _entries()
+    except Exception as exc:  # noqa: BLE001
+        error = f'无法读取入口状态：{exc}'
+    return {'settings': settings, 'entries': entries, 'local_mode': local_auth_enabled(),
+            'installed': PYTHON.is_file(), 'token_ready': TOKEN.is_file(),
+            'running': any(e['port'] == settings['port'] for e in entries), 'error': error}
+
+
+def _guard(request: Request):
+    require_user(request)
+    if not local_auth_enabled():
+        raise HTTPException(409, '账号模式下不提供 MCP 入口：入口会以本机用户身份操作 OCV，只能在本机免登录模式使用。')
+
+
+@router.get('')
+def status(request: Request):
+    require_user(request)
+    return _status()
+
+
+@router.put('')
+def save(data: Settings, request: Request):
+    _guard(request)
+    with _lock:
+        _save(data.model_dump())
+    return _status()
+
+
+@router.post('/start')
+def start(request: Request):
+    _guard(request)
+    with _lock:
+        try:
+            _start(_settings())
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+    return _status()
+
+
+@router.post('/stop')
+def stop(request: Request):
+    _guard(request)
+    import psutil
+    port = _settings()['port']
+    stopped = 0
+    with _lock:
+        for entry in _entries():
+            if entry['port'] != port:
+                continue
+            try:
+                proc = psutil.Process(entry['pid'])
+                if _ours(proc, port):
+                    for child in proc.children(recursive=True):
+                        child.kill()
+                    proc.kill()
+                    stopped += 1
+            except psutil.Error:
+                continue
+    return {**_status(), 'stopped': stopped}
+
+
+@router.post('/connection-info')
+def connection_info(request: Request):
+    """Explicit user action (copy button): returns the URL and the local token for pasting into Cindy."""
+    _guard(request)
+    _ensure_token()
+    port = _settings()['port']
+    token = TOKEN.read_text(encoding='ascii').strip()
+    return {'url': f'http://127.0.0.1:{port}/mcp', 'header': 'Authorization', 'value': 'Bearer ' + token}

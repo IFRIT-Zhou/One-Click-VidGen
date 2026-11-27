@@ -614,7 +614,7 @@
                     <label class="tts-engine-select" title="选择配音执行方式">
                       <span>执行方式</span>
                       <select v-model="ttsEngine" @change="handleTtsEngineChanged">
-                        <option value="indextts25">本地 GPU · IndexTTS-2.5</option>
+                        <option value="indextts25">本地 GPU · IndexTTS-2.5</option><option value="drama3">本地 GPU · Drama 3（试验）</option>
                         <option value="cluster">集群 GPU</option>
                         <option value="qwen">Qwen-TTS</option>
                       </select>
@@ -632,12 +632,14 @@
                   <span class="muted small">{{ ttsEngineProviderLabel }}</span>
                 </div>
               </div>
+              <p v-if="ttsEngine === 'drama3'" class="local-tts-hardware-note">Drama 3 本地试验 · Built with Fish Audio。建议 24GB 显卡，串行配音；使用有授权的参考音频。暂不支持 IndexTTS 情绪参数，未接入云端。{{ health.drama3_online ? '组件就绪' : '组件尚未就绪，请先独立部署' }}</p>
+              <label v-if="ttsEngine === 'drama3'" class="stack"><span>参考音频文字稿（必填，须与上传音频逐字对应）</span><textarea v-model="form.drama3_reference_text" maxlength="2000" rows="3" placeholder="请填写参考音频实际说出的内容，不是待生成文案。"/></label>
               <div v-if="ttsEngine === 'indextts25'" class="local-tts-hardware-note">
                 <strong>本地配音需要 NVIDIA 显卡</strong>
                 <span>建议至少 8GB 显存，并保持并行数 1；6GB 及以下显存建议改用集群 GPU 或 Qwen-TTS。</span>
                 <button v-if="!health.tts25_online" class="ghost-btn compact-btn" type="button" @click="openLocalTtsInstaller">安装本地语音模型</button>
               </div>
-              <div v-if="ttsEngine === 'indextts25'" class="form-grid tts-param-grid">
+              <div v-if="['indextts25', 'drama3'].includes(ttsEngine)" class="form-grid tts-param-grid">
                 <div class="script-upload-field tts-voice-upload">
                   <span>上传本地参考音色</span>
                   <div class="tts-voice-picker-row">
@@ -655,7 +657,7 @@
                 </div>
                 <label>
                   <span>情绪</span>
-                  <select v-model="form.tts_emotion">
+                  <select v-model="form.tts_emotion" :disabled="ttsEngine === 'drama3'">
                     <option value="">参考原音频</option>
                     <option v-for="emotion in settings.tts?.emotions || []" :key="emotion" :value="emotion">
                       {{ emotionLabel(emotion) }}
@@ -664,7 +666,7 @@
                 </label>
                 <label class="tts-emotion-strength">
                   <span>情绪强度（0–1）· {{ Number(form.tts_emotion_weight).toFixed(2) }}</span>
-                  <input v-model.number="form.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!form.tts_emotion" />
+                  <input v-model.number="form.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!form.tts_emotion || ttsEngine === 'drama3'" />
                   <small class="muted">选择具体情绪后生效；默认 0.65。</small>
                 </label>
                 <label>
@@ -681,7 +683,7 @@
                 </label>
                 <label>
                   <span>并行数（1–3）</span>
-                  <input v-model.number="form.tts_parallelism" type="number" min="1" max="3" step="1" />
+                  <input v-model.number="form.tts_parallelism" :disabled="ttsEngine === 'drama3'" type="number" min="1" max="3" step="1" />
                 </label>
                 <small class="muted tts-wide-field">
                   默认并行数为 1；高显存显卡确认运行稳定后，再尝试提高并行数。
@@ -757,8 +759,8 @@
                     </section>
                   </div>
                   <div class="form-grid cluster-parameter-grid">
-                    <label><span>情绪</span><select v-model="form.tts_emotion"><option value="">参考原音频</option><option v-for="emotion in settings.tts?.emotions || []" :key="emotion" :value="emotion">{{ emotionLabel(emotion) }}</option></select></label>
-                    <label class="tts-emotion-strength"><span>情绪强度（0–1）· {{ Number(form.tts_emotion_weight).toFixed(2) }}</span><input v-model.number="form.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!form.tts_emotion" /><small class="muted">选择具体情绪后生效。</small></label>
+                    <label><span>情绪</span><select v-model="form.tts_emotion" :disabled="ttsEngine === 'drama3'"><option value="">参考原音频</option><option v-for="emotion in settings.tts?.emotions || []" :key="emotion" :value="emotion">{{ emotionLabel(emotion) }}</option></select></label>
+                    <label class="tts-emotion-strength"><span>情绪强度（0–1）· {{ Number(form.tts_emotion_weight).toFixed(2) }}</span><input v-model.number="form.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!form.tts_emotion || ttsEngine === 'drama3'" /><small class="muted">选择具体情绪后生效。</small></label>
                     <label><span>语速（0.5–2）</span><input v-model.number="form.tts_speed" type="number" min="0.5" max="2" step="0.01" /></label>
                     <label><span>音量（0.1–10）</span><input v-model.number="form.tts_volume" type="number" min="0.1" max="10" step="0.01" /></label>
                     <label><span>音调（-12–12）</span><input v-model.number="form.tts_pitch" type="number" min="-12" max="12" step="1" /></label>
@@ -942,8 +944,8 @@
                     <label><span>配音描述</span><textarea v-model="ttsRefineForm.qwen_instructions" rows="3" maxlength="1600"></textarea></label>
                   </div>
                   <div class="form-grid tts-refine-grid">
-                    <label v-if="ttsEditor.engine !== 'qwen'"><span>情绪</span><select v-model="ttsRefineForm.tts_emotion"><option value="">参考原音频</option><option v-for="emotion in settings.tts?.emotions || []" :key="`guided-refine-${emotion}`" :value="emotion">{{ emotionLabel(emotion) }}</option></select></label>
-                    <label v-if="ttsEditor.engine !== 'qwen'" class="tts-emotion-strength"><span>情绪强度 · {{ Number(ttsRefineForm.tts_emotion_weight).toFixed(2) }}</span><input v-model.number="ttsRefineForm.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!ttsRefineForm.tts_emotion" /></label>
+                    <label v-if="ttsEditor.engine !== 'qwen'"><span>情绪</span><select v-model="ttsRefineForm.tts_emotion" :disabled="ttsEditor.engine === 'drama3'"><option value="">参考原音频</option><option v-for="emotion in settings.tts?.emotions || []" :key="`guided-refine-${emotion}`" :value="emotion">{{ emotionLabel(emotion) }}</option></select></label>
+                    <label v-if="ttsEditor.engine !== 'qwen'" class="tts-emotion-strength"><span>情绪强度 · {{ Number(ttsRefineForm.tts_emotion_weight).toFixed(2) }}</span><input v-model.number="ttsRefineForm.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!ttsRefineForm.tts_emotion || ttsEditor.engine === 'drama3'" /></label>
                     <label><span>语速</span><input v-model.number="ttsRefineForm.tts_speed" type="number" min="0.5" max="2" step="0.01" /></label>
                     <label><span>音量</span><input v-model.number="ttsRefineForm.tts_volume" type="number" min="0.1" max="10" step="0.01" /></label>
                     <label><span>音调</span><input v-model.number="ttsRefineForm.tts_pitch" type="number" min="-12" max="12" step="1" /></label>
@@ -1706,8 +1708,8 @@
                     </div>
 
                     <div class="form-grid tts-refine-grid">
-                      <label v-if="ttsEditor.engine !== 'qwen'"><span>情绪</span><select v-model="ttsRefineForm.tts_emotion"><option value="">参考原音频</option><option v-for="emotion in settings.tts?.emotions || []" :key="`refine-${emotion}`" :value="emotion">{{ emotionLabel(emotion) }}</option></select></label>
-                      <label v-if="ttsEditor.engine !== 'qwen'" class="tts-emotion-strength"><span>情绪强度 · {{ Number(ttsRefineForm.tts_emotion_weight).toFixed(2) }}</span><input v-model.number="ttsRefineForm.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!ttsRefineForm.tts_emotion" /></label>
+                      <label v-if="ttsEditor.engine !== 'qwen'"><span>情绪</span><select v-model="ttsRefineForm.tts_emotion" :disabled="ttsEditor.engine === 'drama3'"><option value="">参考原音频</option><option v-for="emotion in settings.tts?.emotions || []" :key="`refine-${emotion}`" :value="emotion">{{ emotionLabel(emotion) }}</option></select></label>
+                      <label v-if="ttsEditor.engine !== 'qwen'" class="tts-emotion-strength"><span>情绪强度 · {{ Number(ttsRefineForm.tts_emotion_weight).toFixed(2) }}</span><input v-model.number="ttsRefineForm.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!ttsRefineForm.tts_emotion || ttsEditor.engine === 'drama3'" /></label>
                       <label><span>语速</span><input v-model.number="ttsRefineForm.tts_speed" type="number" min="0.5" max="2" step="0.01" /></label>
                       <label><span>音量</span><input v-model.number="ttsRefineForm.tts_volume" type="number" min="0.1" max="10" step="0.01" /></label>
                       <label><span>音调</span><input v-model.number="ttsRefineForm.tts_pitch" type="number" min="-12" max="12" step="1" /></label>
@@ -2089,16 +2091,18 @@
               </div>
               <div class="module1-engine-control">
                 <select v-model="ttsEngine" @change="handleTtsEngineChanged">
-                  <option value="indextts25">本地 GPU · IndexTTS-2.5</option>
+                  <option value="indextts25">本地 GPU · IndexTTS-2.5</option><option value="drama3">本地 GPU · Drama 3（试验）</option>
                   <option value="cluster">集群 GPU</option>
                   <option value="qwen">Qwen-TTS</option>
                 </select>
-                <span class="status-chip" :class="((ttsEngine === 'indextts25' && health.tts25_online) || (ttsEngine === 'cluster' && cloudReady) || (ttsEngine === 'qwen' && apiKeyStatus.qwen_tts?.configured)) ? 'success' : 'warning'">
-                  {{ ttsEngine === 'indextts25' ? (health.tts25_online ? '2.5 已就绪' : '2.5 未就绪') : (ttsEngine === 'cluster' ? (cloudReady ? '集群已就绪' : '集群未就绪') : (apiKeyStatus.qwen_tts?.configured ? 'Qwen 已就绪' : 'Qwen 未配置')) }}
+                <span class="status-chip" :class="((ttsEngine === 'drama3' && health.drama3_online) || (ttsEngine === 'indextts25' && health.tts25_online) || (ttsEngine === 'cluster' && cloudReady) || (ttsEngine === 'qwen' && apiKeyStatus.qwen_tts?.configured)) ? 'success' : 'warning'">
+                  {{ ttsEngine === 'drama3' ? (health.drama3_online ? 'Drama 3 已就绪' : 'Drama 3 未就绪') : ttsEngine === 'indextts25' ? (health.tts25_online ? '2.5 已就绪' : '2.5 未就绪') : (ttsEngine === 'cluster' ? (cloudReady ? '集群已就绪' : '集群未就绪') : (apiKeyStatus.qwen_tts?.configured ? 'Qwen 已就绪' : 'Qwen 未配置')) }}
                 </span>
               </div>
             </div>
 
+              <p v-if="ttsEngine === 'drama3'" class="local-tts-hardware-note">Drama 3 本地试验 · Built with Fish Audio。建议 24GB 显卡，串行配音；使用有授权的参考音频。暂不支持 IndexTTS 情绪参数，未接入云端。{{ health.drama3_online ? '组件就绪' : '组件尚未就绪，请先独立部署' }}</p>
+              <label v-if="ttsEngine === 'drama3'" class="stack"><span>参考音频文字稿（必填，须与上传音频逐字对应）</span><textarea v-model="form.drama3_reference_text" maxlength="2000" rows="3" placeholder="请填写参考音频实际说出的内容，不是待生成文案。"/></label>
             <div v-if="ttsEngine === 'indextts25'" class="local-tts-hardware-note module1-hardware-note">
               <strong>本地配音需要 NVIDIA 显卡</strong>
               <span>建议至少 8GB 显存，并保持并行数 1；6GB 及以下显存建议改用集群 GPU 或 Qwen-TTS。</span>
@@ -2136,10 +2140,10 @@
                   <div class="tts-parameter-head">
                     <div>
                       <div class="sidebar-label">参考声音</div>
-                      <h3>{{ ttsEngine === 'indextts25' ? '本地参考音色' : (ttsEngine === 'cluster' ? '集群参考音色' : 'Qwen 系统音色') }}</h3>
+                      <h3>{{ ['indextts25', 'drama3'].includes(ttsEngine) ? '本地参考音色' : (ttsEngine === 'cluster' ? '集群参考音色' : 'Qwen 系统音色') }}</h3>
                     </div>
                   </div>
-                  <div v-if="ttsEngine === 'indextts25'" class="script-upload-field">
+                  <div v-if="['indextts25', 'drama3'].includes(ttsEngine)" class="script-upload-field">
                     <div class="tts-voice-picker-row">
                       <label class="script-file-picker">
                         <input type="file" accept=".wav,.mp3,.flac,audio/wav,audio/mpeg,audio/flac" @change="uploadTtsVoice" />
@@ -2206,20 +2210,20 @@
                   <div class="form-grid module1-param-grid">
                     <label>
                       <span>情绪</span>
-                      <select v-model="form.tts_emotion">
+                      <select v-model="form.tts_emotion" :disabled="ttsEngine === 'drama3'">
                         <option value="">参考原音频</option>
                         <option v-for="emotion in settings.tts?.emotions || []" :key="emotion" :value="emotion">{{ emotionLabel(emotion) }}</option>
                       </select>
                     </label>
                     <label class="tts-emotion-strength">
                       <span>情绪强度（0–1）· {{ Number(form.tts_emotion_weight).toFixed(2) }}</span>
-                      <input v-model.number="form.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!form.tts_emotion" />
+                      <input v-model.number="form.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!form.tts_emotion || ttsEngine === 'drama3'" />
                       <small class="muted">选择具体情绪后生效。</small>
                     </label>
                     <label><span>语速</span><input v-model.number="form.tts_speed" type="number" min="0.5" max="2" step="0.01" /></label>
                     <label><span>音量</span><input v-model.number="form.tts_volume" type="number" min="0.1" max="10" step="0.01" /></label>
                     <label><span>音调</span><input v-model.number="form.tts_pitch" type="number" min="-12" max="12" step="1" /></label>
-                    <label v-if="ttsEngine !== 'cluster'"><span>并行数</span><input v-model.number="form.tts_parallelism" type="number" min="1" max="3" step="1" /></label>
+                    <label v-if="ttsEngine !== 'cluster'"><span>并行数</span><input v-model.number="form.tts_parallelism" :disabled="ttsEngine === 'drama3'" type="number" min="1" max="3" step="1" /></label>
                     <div v-else class="cluster-notice">集群自动将全部文本分块分配给空闲 GPU。</div>
                   </div>
                 </div>
@@ -2277,8 +2281,8 @@
                     <label v-else-if="ttsEditor.engine === 'cluster'" class="tts-refine-wide-field"><span>云端音色</span><select v-model="ttsRefineForm.cluster_voice_key"><optgroup label="云端默认音色"><option v-for="voice in cloudPresetVoiceOptions" :key="`module1-refine-preset:${voice.id}`" :value="`preset:${voice.id}`">{{ voice.display_name || voice.id }}</option></optgroup><optgroup v-if="cloudUploadedVoiceOptions.length" label="我上传的音色"><option v-for="voice in cloudUploadedVoiceOptions" :key="`module1-refine-uploaded:${voice.id}`" :value="`uploaded:${voice.id}`">{{ voice.display_name || voice.id }}</option></optgroup></select></label>
                     <div v-else-if="ttsEditor.engine === 'qwen'" class="form-grid tts-refine-qwen-grid"><label><span>Qwen 系统音色</span><select v-model="ttsRefineForm.qwen_voice"><optgroup v-for="group in qwenVoiceGroups" :key="`module1-refine-${group.label}`" :label="group.label"><option v-for="voice in group.voices" :key="`module1-refine-${voice.value}`" :value="voice.value">{{ voice.label }}</option></optgroup></select></label><label><span>配音描述</span><textarea v-model="ttsRefineForm.qwen_instructions" rows="3" maxlength="1600"></textarea></label></div>
                     <div class="form-grid tts-refine-grid">
-                      <label v-if="ttsEditor.engine !== 'qwen'"><span>情绪</span><select v-model="ttsRefineForm.tts_emotion"><option value="">参考原音频</option><option v-for="emotion in settings.tts?.emotions || []" :key="`module1-refine-${emotion}`" :value="emotion">{{ emotionLabel(emotion) }}</option></select></label>
-                      <label v-if="ttsEditor.engine !== 'qwen'" class="tts-emotion-strength"><span>情绪强度 · {{ Number(ttsRefineForm.tts_emotion_weight).toFixed(2) }}</span><input v-model.number="ttsRefineForm.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!ttsRefineForm.tts_emotion" /></label>
+                      <label v-if="ttsEditor.engine !== 'qwen'"><span>情绪</span><select v-model="ttsRefineForm.tts_emotion" :disabled="ttsEditor.engine === 'drama3'"><option value="">参考原音频</option><option v-for="emotion in settings.tts?.emotions || []" :key="`module1-refine-${emotion}`" :value="emotion">{{ emotionLabel(emotion) }}</option></select></label>
+                      <label v-if="ttsEditor.engine !== 'qwen'" class="tts-emotion-strength"><span>情绪强度 · {{ Number(ttsRefineForm.tts_emotion_weight).toFixed(2) }}</span><input v-model.number="ttsRefineForm.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!ttsRefineForm.tts_emotion || ttsEditor.engine === 'drama3'" /></label>
                       <label><span>语速</span><input v-model.number="ttsRefineForm.tts_speed" type="number" min="0.5" max="2" step="0.01" /></label><label><span>音量</span><input v-model.number="ttsRefineForm.tts_volume" type="number" min="0.1" max="10" step="0.01" /></label><label><span>音调</span><input v-model.number="ttsRefineForm.tts_pitch" type="number" min="-12" max="12" step="1" /></label><label v-if="ttsEditor.engine === 'indextts25'"><span>并行数</span><input v-model.number="ttsRefineForm.tts_parallelism" type="number" min="1" max="3" step="1" /></label>
                     </div>
                   </div>

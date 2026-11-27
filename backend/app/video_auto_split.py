@@ -55,7 +55,7 @@ def split_window(record, shot_id, neighbors=False):
         if generation_duration(scene['end'] - scene['start']) > maximum:
             raise ValueError(
                 f"字幕 {scene['slide_id']} 单条超过{maximum}秒，暂无可用的小字幕交界；"
-                "若此前调整过配音，请先在配音页点击“重新合成完整配音”恢复小字幕（不重新配音），保存并返回后重试；"
+                "若此前调整过配音，请先在配音页点击“重新合成完整配音”恢复小字幕（不重新配音；AI 助手用 ocv_tts_rebuild），保存并返回后重试；"
                 "恢复后单条仍超限，再调整交界。原配音与分镜未修改"
             )
     return first, last, scenes

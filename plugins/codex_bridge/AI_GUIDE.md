@@ -88,6 +88,10 @@ MCP 首次接手的最短流程：
 
 网络超时、5xx、unknown、重连后提交状态不明：先用原 plan_id 查回执和原生任务，禁止换 request_id 再付费提交一次。确认原请求未生效或已终结，且用户授权重试后，才创建新的尝试。
 
+**查进度用轻量状态，不要反复读整个项目。** 动态项目用 `ocv_video_shot_status`（几 KB）：每镜类型、出图/视频状态、排队、采用方式、需复核标记（attention）、简短错误和本项目渠道。`query.ids` 逗号分隔只查指定镜头；把上次返回的 revision 填进 `query.since_revision`，没有变化时只回 `unchanged=true`。出图约 1 分钟、动态视频可能 5–10 分钟，轮询间隔按此放宽（出图 20–30 秒、视频 60 秒左右），不要秒级刷新。只有需要提示词、字幕原文等完整内容时才用 `ocv_video_get`。
+
+**费用怎么看。** `ocv_prepare` 回执的 `cost` 按本项目实际渠道说明：本机操作不产生费用；号池按积分扣（集群 H3 可先 `ocv_cloud_quote` 查报价）；你自己的 API 按服务商计费，OCV 只知道请求次数、不知道单价。向用户汇报时照实转述，不要把“未逐项报价”说成免费，也不要编造金额。
+
 `ocv_read` 常返回 `data`；大结果会返回 result_id，使用 `ocv_result` 的 JSON pointer（如 `/shots/0`）和分页。素材下载返回的 MCP 缓存 asset_id 用于 `ocv_preview_asset`，不要把它当成 OCV 上传素材 ID。图片/音频可以内联审核；视频按下载回执交付，不谎称已观看或试听。
 
 ## workflows · 新建、续作与交付
@@ -131,6 +135,18 @@ MCP 首次接手的最短流程：
 | 额外停顿或整段试听 | `ocv_tts_pause`、`ocv_tts_rebuild` | 重合成不等于重新配音，不伪造音频中没读过的话 |
 | 停止这次重配 | `ocv_tts_status` 取 task_id，再 `ocv_tts_cancel` | 不擅自用 job_cancel 停止整期 |
 | 恢复保留候选音频 | pending_audio 试听，必要时 adopt_estimated（均加 `ocv_tts_`） | 不把候选当成正式版；估算对齐必须说明风险并获得确认 |
+
+**界面按钮与 AI 操作对照**（OCV 提示里说“请点击某按钮”时，AI 用右列操作完成，仍需按原规则审核和授权）：
+
+| 界面按钮 | AI 操作 |
+| --- | --- |
+| 保存配音编辑（返回动态分镜） | `ocv_video_by_audio`（用配音任务 job_id 找到动态项目）→ `ocv_video_sync_audio`（带当前 revision） |
+| 重新合成完整配音 | `ocv_tts_rebuild` |
+| 确认受配音影响的画面 | `ocv_video_confirm_audio_timing` |
+| 继续未完成规划／重新规划 | `ocv_video_plan`（可能收费） |
+| 重试未完成图片 | `ocv_video_images_generate`（可能收费） |
+| 继续查询原任务（图片工作室） | `ocv_image_studio_resume` |
+| 确认核心分镜图，进入动态视频生成 | `ocv_video_images_confirm` |
 
 局部重配后以最终已提交文案、音频和字幕时间轴为准。动态已有分镜时检查 `ocv_video_sync_audio` 及受影响镜头；较长素材按新时间裁切，较短素材可减速适配，但画面语义变化、对口型与过度减速仍需审核，不能自动标为通过。未受影响的已完成镜头应保留。
 
@@ -199,7 +215,7 @@ MCP 首次接手的最短流程：
 | 连接失败／401／制作桥关闭 | 报告需要启动、登录或启用的具体条件，不猜 cookie 或修改账户 |
 | 上传被拒绝 | 检查 ocv_connection 的当前授权；配置精确范围后重连，不绕过 |
 | INVALID_STAGE | 读取 next_action、allowed_operations 和实际阶段；按阶段处理，不盲目轮询 |
-| PROJECT_RUNNING／明确排队中 | 查询对应原生状态和日志；同一任务未变时不反复提交，避免秒级刷全量日志 |
+| PROJECT_RUNNING／明确排队中 | 用 `ocv_video_shot_status`（带 since_revision）查进度；同一任务未变时不反复提交，避免秒级刷全量日志或整个项目 |
 | revision / timeline_token 已改变 | 重新读取受影响范围，重做差异与预览；未确认前不覆盖用户修改 |
 | submitted 但没有素材 | 查回执内层业务结果，再查原生任务；它不代表生成已完成 |
 | unknown／网络断开／5xx | 查原 plan_id 和原生任务，确认是否生效；绝不盲目重发付费请求 |

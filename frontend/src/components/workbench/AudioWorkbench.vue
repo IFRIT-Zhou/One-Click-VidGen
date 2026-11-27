@@ -24,6 +24,16 @@ const current = computed(() => segments.value.find(s => s.index === viewing.valu
 const position = computed(() => segments.value.findIndex(s => s.index === viewing.value))
 const next = computed(() => segments.value[position.value + 1])
 const filter = ref('all')
+const reviewedAudio = ref({})
+try { reviewedAudio.value = JSON.parse(localStorage.getItem('ocv-reviewed-tts-audio-v1') || '{}') } catch {}
+const reviewKey = (s) => s?.regenerated_at ? `${s.audio_url?.split('?')[0]}:${s.regenerated_at}` : ''
+const audioReviewed = (s) => Boolean(reviewedAudio.value[reviewKey(s)])
+function markAudioReviewed(s) {
+  const key = reviewKey(s)
+  if (!key) return
+  reviewedAudio.value = { ...reviewedAudio.value, [key]: !audioReviewed(s) }
+  try { localStorage.setItem('ocv-reviewed-tts-audio-v1', JSON.stringify(reviewedAudio.value)) } catch {}
+}
 
 const drafts = computed(() => ws.ttsReadingDrafts || {})
 const draftOf = (s) => drafts.value[s.index] ?? s.tts_text ?? s.text ?? ''
@@ -36,7 +46,7 @@ const pausePending = (s) => s.index in (ws.ttsPauseDrafts || {}) && Number(ws.tt
 const synced = (s) => (editor.value?.subtitle_sync_indices || []).includes(s.index)
 const pendingCount = computed(() => segments.value.filter(s => pending(s) || pausePending(s)).length)
 const pausePendingCount = computed(() => segments.value.filter(pausePending).length)
-const changed = (s) => pending(s) || pausePending(s) || pronounced(s) || s.subtitle_independent || pauseOf(s) > 0
+const changed = (s) => s.regenerated_at || pending(s) || pausePending(s) || pronounced(s) || s.subtitle_independent || pauseOf(s) > 0
 const rows = computed(() => segments.value.filter(s => filter.value === 'selected' ? selected.value.includes(s.index) : filter.value === 'changed' ? changed(s) : true))
 
 // ---- 总配音：只有播放或主动拖动时跟随 ----
@@ -104,7 +114,7 @@ function selectVisible() { ws.selectedTtsSegmentIndices = [...new Set([...select
 function clearSelection() { ws.selectedTtsSegmentIndices = [] }
 
 function setPause(s, value) { ws.ttsPauseDrafts[s.index] = value === '' ? '' : Number(value) }
-const engineLabel = computed(() => ({ indextts25: 'IndexTTS-2.5', indextts2: 'IndexTTS-2', cluster: '集群 GPU', qwen: 'Qwen TTS' })[editor.value?.engine] || ws.ttsRefineEngineLabel || '配音引擎')
+const engineLabel = computed(() => ({ drama3: 'Drama 3（试验）', indextts25: 'IndexTTS-2.5', indextts2: 'IndexTTS-2', cluster: '集群 GPU', qwen: 'Qwen TTS' })[editor.value?.engine] || ws.ttsRefineEngineLabel || '配音引擎')
 const settings = computed(() => editor.value?.settings || {})
 const voiceLabel = computed(() => editor.value?.engine === 'qwen' ? settings.value.qwen_voice : editor.value?.engine === 'cluster' ? (settings.value.cluster_voice_id || '预设音色') : (settings.value.tts_voice_id || '项目默认'))
 const tail = (t, n = 14) => { const a = Array.from(String(t || '')); return (a.length > n ? '…' : '') + a.slice(-n).join('') }
@@ -198,6 +208,7 @@ const taskTitle = computed(() => running.value ? (task.value.cancel_requested ? 
               <span class="aw-row-top"><b>{{ s.index }}</b><i v-if="playing && ws.narrationPlayingIndex === s.index" class="wb-live" /><small>{{ fmtTime(s.start) }} · {{ Number(s.duration).toFixed(1) }}s</small></span>
               <span class="aw-row-text">{{ s.text }}</span>
               <span class="wb-tags">
+                <em v-if="s.regenerated_at" :class="{'t-warn':!audioReviewed(s)}">已重配 {{s.regeneration_count||1}} 次 · {{audioReviewed(s)?'已复查':'待复查'}}</em>
                 <em v-if="pending(s)" class="t-warn">改稿未应用</em>
                 <em v-if="pausePending(s)" class="t-warn">停顿未保存</em>
                 <em v-if="pronounced(s)">已修音</em>
@@ -212,6 +223,7 @@ const taskTitle = computed(() => running.value ? (task.value.cancel_requested ? 
       </aside>
 
       <section v-if="current" class="aw-detail" aria-label="当前句">
+        <button v-if="current.regenerated_at" type="button" @click="markAudioReviewed(current)" :disabled="locked" title="仅记录本浏览器的复查状态，不修改音频">{{audioReviewed(current)?'标为待复查':'标记本版配音已复查'}}</button>
         <header class="wb-head">
           <div class="wb-nav">
             <button type="button" class="ghost-btn" :disabled="position <= 0" aria-label="上一句" @click="step(-1)">↑</button>

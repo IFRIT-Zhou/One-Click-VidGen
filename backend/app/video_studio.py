@@ -943,7 +943,7 @@ def recover_planning(record):
     record['planning_resume_available'] = bool(state)
     if state:
         record['planning_recovery'] = ('规划未完成，已保存至“' + state.get('stage', '全文理解') +
-            '”。点击“继续未完成规划”将复用已完成步骤；也可编辑已有草案，保存修改后旧续跑进度会清除。')
+            '”。点击“继续未完成规划”（AI 助手用 ocv_video_plan）将复用已完成步骤；也可编辑已有草案，保存修改后旧续跑进度会清除。')
     record['status'] = 'storyboard_review' if record.get('shots') else 'draft'
 
 
@@ -966,7 +966,7 @@ def _recover_replanned_image_cache(record):
                 and shot.get('image') == old.get('image') == legacy_path
                 and shot.get('image_version') and shot['image_version'] == old.get('image_version')):
             shot.update(image_status='failed', image_prompt_out_of_sync=True,
-                        image_error='上次生成误用了重新规划前的旧图片，请点击“重试未完成图片”生成新图。')
+                        image_error='上次生成误用了重新规划前的旧图片，请点击“重试未完成图片”（AI 助手用 ocv_video_images_generate）生成新图。')
             affected.append(shot['id'])
     if not affected:
         return False
@@ -1106,6 +1106,7 @@ class ImageRouteEdit(Review):
     image_profile_id: str = Field(default='', max_length=100)
     image_resolution: Literal['1k', '2k', '4k'] = '2k'
     size: ImageSize = '2560x1440'
+    from_default: bool = False  # applied automatically from 接口与服务 · 新项目默认出图方式
 
 
 @router.post('/{identity}/image-route')
@@ -1121,8 +1122,9 @@ def set_image_route(identity: str, data: ImageRouteEdit, request: Request):
         # Image-only switching must not silently change language billing/routing.
         if parameters.get('language_route') not in {'cloud', 'personal'}:
             parameters['language_route'] = 'cloud' if uses_cloud_language(parameters) else 'personal'
-        parameters.update(use_cloud_image_pool=data.channel != 'personal',
-                          image_resolution=data.image_resolution, dynamic_auto_advance=False)
+        parameters.update(use_cloud_image_pool=data.channel != 'personal', image_resolution=data.image_resolution)
+        if not data.from_default:  # a manual switch pauses autopilot; the saved default does not
+            parameters['dynamic_auto_advance'] = False
         try:
             if data.channel == 'personal':
                 from .image_profiles import profile_snapshot
@@ -1138,10 +1140,109 @@ def set_image_route(identity: str, data: ImageRouteEdit, request: Request):
         record['creation_parameters'] = parameters
         record['revision'] += 1
         record.setdefault('logs', []).append(
-            f'本项目出图渠道已保存：{_image_route_label(configs)}。下次生成或重试使用此配置；已有素材保留，未提交出图任务。')
+            (f'已按默认出图方式设置本项目：{_image_route_label(configs)}。' if data.from_default else
+             f'本项目出图渠道已保存：{_image_route_label(configs)}。下次生成或重试使用此配置；已有素材保留，未提交出图任务。'))
         save(path, record)
         return record
 
+
+
+@router.get('/{identity}/image-route-status')
+def image_route_status(identity: str, request: Request):
+    """Read-only: has this project chosen an image route yet? No network, no model call."""
+    user_id = int(require_user(request)['id'])
+    with LOCK:
+        record = read(directory(user_id, identity))
+    parameters = record.get('creation_parameters', {})
+    if parameters.get('use_cloud_image_pool') or isinstance(parameters.get('image_profile_snapshot'), dict):
+        return {'chosen': True}
+    import module4_video_render as visual
+    try:
+        visual._provider_configs()
+        return {'chosen': True, 'legacy_default': True}
+    except RuntimeError:
+        return {'chosen': False}
+
+
+def _short(value, limit=160):
+    text = str(value or '').strip()
+    return text if len(text) <= limit else text[:limit] + '…'
+
+
+def _shot_video_backend(parameters, shot):
+    saved = shot.get('video_generation_options') or {}
+    if saved.get('backend'):
+        return saved['backend']
+    previous = shot.get('video_request') or {}
+    return previous.get('backend') or parameters.get('video_generation_backend') or 'api'
+
+
+def _shot_status_row(index, shot, parameters):
+    adjustment = shot.get('audio_timing_adjustment') or {}
+    attention = [label for flag, label in (
+        (shot.get('design_needs_review'), 'design_needs_review'),
+        (adjustment.get('needs_review'), 'audio_timing_needs_review'),
+        (shot.get('video_design_changed'), 'video_design_changed'),
+        (shot.get('image_prompt_out_of_sync'), 'image_prompt_out_of_sync'),
+        (shot.get('video_prompt_out_of_sync'), 'video_prompt_out_of_sync'),
+        (shot.get('video_status') in {'unknown', 'stopped'} and not shot.get('video_terminal'), 'video_result_unconfirmed'),
+    ) if flag]
+    row = {'id': shot.get('id'), 'index': index + 1, 'kind': shot.get('kind'),
+           'start': shot.get('start'), 'end': shot.get('end'), 'duration': shot.get('duration'),
+           'image_status': shot.get('image_status'), 'video_status': shot.get('video_status'),
+           'video_backend': _shot_video_backend(parameters, shot) if shot.get('kind') == 'video' else None,
+           'adopted': 'vibe' if (shot.get('video_request') or {}).get('backend') == 'vibe' and shot.get('kind') == 'video'
+           else shot.get('kind'),
+           'image_version': shot.get('image_version'), 'video_version': shot.get('video_version'),
+           'attention': attention}
+    for key in ('video_queued', 'video_waiting', 'vibe_reserved'):
+        if shot.get(key):
+            row[key] = True
+    if shot.get('video_progress_message') and shot.get('video_status') == 'running':
+        row['video_progress'] = _short(shot['video_progress_message'], 120)
+    for key in ('image_error', 'video_error'):
+        if shot.get(key):
+            row[key] = _short(shot[key])
+    return row
+
+
+@router.get('/{identity}/shot-status')
+def shot_status(identity: str, request: Request, ids: str = '', since_revision: int | None = None):
+    """Lightweight per-shot status for agents and pollers (a few KB instead of the full project).
+
+    ids: optional comma-separated shot ids. since_revision: when equal to the current revision,
+    only {unchanged: true} is returned. Read-only; never starts, retries or adopts anything.
+    """
+    user_id = int(require_user(request)['id'])
+    with LOCK:
+        path = directory(user_id, identity)
+        record = read(path)
+        running = str(path) in ACTIVE
+    revision = record.get('revision')
+    head = {'id': record.get('id'), 'revision': revision, 'status': record.get('status'),
+            'updated_at': record.get('updated_at'), 'task_running': running}
+    if since_revision is not None and since_revision == revision:
+        return {**head, 'unchanged': True}
+    parameters = record.get('creation_parameters') or {}
+    wanted = [i for i in (part.strip() for part in ids.split(',')) if i] if ids else []
+    shots = record.get('shots') or []
+    rows = [_shot_status_row(i, s, parameters) for i, s in enumerate(shots) if not wanted or s.get('id') in wanted]
+    missing = [i for i in wanted if i not in {s.get('id') for s in shots}]
+    counts = {}
+    for shot in shots:
+        key = shot.get('kind') == 'video' and (shot.get('video_status') or 'pending') or 'static'
+        counts[key] = counts.get(key, 0) + 1
+    export = record.get('export') or {}
+    snapshot = parameters.get('image_profile_snapshot') or {}
+    routes = {'image': 'pool' if parameters.get('use_cloud_image_pool') else ('personal' if snapshot else 'unset'),
+              'image_method': parameters.get('method') if parameters.get('use_cloud_image_pool') else None,
+              'image_profile': snapshot.get('name') or None,
+              'language': 'pool' if uses_cloud_language(parameters) else 'personal',
+              'video_default': parameters.get('video_generation_backend') or 'api'}
+    return {**head, 'unchanged': False, 'shot_count': len(shots), 'counts': counts,
+            'export': {k: export.get(k) for k in ('status', 'message', 'updated_at') if k in export},
+            'error': _short(record.get('error')) or None, 'routes': routes,
+            'shots': rows, 'missing_ids': missing}
 
 @router.post('/{identity}/language-route')
 def set_language_route(identity: str, data: LanguageRouteEdit, request: Request):
@@ -1795,13 +1896,14 @@ def review(identity: str, data: Review, request: Request):
         if record['status'] == 'image_review' or record['status'] in VIDEO_STAGE_STATUSES:
             raise HTTPException(409, '分镜方案已经确认，请使用核心图检查阶段的操作')
         try:
+            reference_ids = {row['id'] for row in _material_references(record)}
             normalized = normalize_shots(record['shots'], record['scenes'],
-                                         [row['id'] for row in record['references']],
+                                         reference_ids,
                                          max_duration=max_video_duration(record.get('creation_parameters')))
             _preserve_generation_options(record, normalized)
             _validate_project_video_durations(record, normalized)
             _keep_unedited_mixed_assets(record, normalized)
-            record['shots'] = _audit_studio_shots(normalized, {row['id'] for row in record['references']})
+            record['shots'] = _audit_studio_shots(normalized, reference_ids)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         record.update(revision=record['revision']+1, status='generation_ready',

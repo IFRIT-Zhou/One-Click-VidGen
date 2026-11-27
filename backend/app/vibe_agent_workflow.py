@@ -266,7 +266,10 @@ class AgentSession:
             instruction='冲突来自本次提交的这两项申报，不是不同坐标轴禁止同字。局部OCR已按需补测，'
                 '候选均为core全图坐标；同名候选可能有多处，缺少候选不证明原图没有该字。'
                 '请结合原图选择各自真实文字框，必要时locate_elements局部复核；不要把0放进20等邻近数字的框，'
-                '也不要删真实刻度来通过检查。修正申报与代码后再preview_scene，仍由你自主排版。')
+                '也不要删真实刻度来通过检查。同一位置若是初始清单漏字/漏项目符号，先inspect_image放大core核实，'
+                '再set_inventory修正原条目的text/source_box，保留其他条目与素材来源；删除该处重复recovered_text，'
+                '按新清单重新preview_scene并完整验收。已有set_inventory修订权限，不需要申请额外权限。'
+                '不可用透明文字占位凑字符数；同一冲突连续两次应修订清单或报告无法核实，不继续排版试错。')
 
     @staticmethod
     def geometry_stamp(geometry):

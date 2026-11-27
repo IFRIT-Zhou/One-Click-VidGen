@@ -136,6 +136,7 @@ sources|GET|/sources|read|列出可导入的配音来源。
 from_project|POST|/from-project|edit|从既有配音任务创建动态项目。
 by_audio|GET|/by-audio-task/{job_id}|read|按配音任务查询动态项目。
 get|GET|/{identity}|read|读取动态项目、镜头、最终字幕、任务状态和 revision。
+shot_status|GET|/{identity}/shot-status|read|轻量读取各镜状态（几 KB）：类型、出图/视频状态、排队、采用方式、需复核标记、简短错误与本项目渠道；ids 逗号分隔只查指定镜头，since_revision 与当前 revision 相同时只返回 unchanged=true。轮询进度、确认影响范围优先用它，不必读取整个项目。
 edit|PUT|/{identity}|edit|保存完整镜头方案；局部修改优先使用 bridge_patch_apply。
 settings|POST|/{identity}/settings|edit|保存本项目设置，不改全局默认。
 image_route|POST|/{identity}/image-route|edit|切换本项目图片渠道，之后重试使用新渠道。

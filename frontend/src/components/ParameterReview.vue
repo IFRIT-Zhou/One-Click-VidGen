@@ -8,7 +8,7 @@ defineEmits(['duplicate','reset'])
 const panel = ref('')
 const referencePreview = ref(null)
 const kind = computed(()=>props.request.subtitle_only?'subtitle':props.request.module1_only?'audio':'video')
-const labels={indextts25:'本地 GPU · IndexTTS-2.5',indextts2:'本地 IndexTTS（历史记录）',cluster:'集群 GPU · IndexTTS-2.5',qwen:'Qwen TTS',api:'视频 API',comfyui:'本地 ComfyUI',urban_suspense:'都市惊悚',science_explainer:'口播科普',pure_science:'纯科普',general:'通用自定义',stable:'稳健还原',enhanced_beta:'叙事增强',auto:'按作品风格自动',slow:'舒缓',standard:'标准',fast:'紧凑',custom:'自定义',both:'双版本',raw:'无字幕',subtitles:'带字幕',preset:'预设音色',uploaded:'上传音色',happy:'开心',sad:'悲伤',angry:'生气',fear:'害怕',disgust:'厌恶',surprise:'惊讶',calm:'平静'}
+const labels={drama3:'本地 GPU · Drama 3（试验）',indextts25:'本地 GPU · IndexTTS-2.5',indextts2:'本地 IndexTTS（历史记录）',cluster:'集群 GPU · IndexTTS-2.5',qwen:'Qwen TTS',api:'视频 API',comfyui:'本地 ComfyUI',urban_suspense:'都市惊悚',science_explainer:'口播科普',pure_science:'纯科普',general:'通用自定义',stable:'稳健还原',enhanced_beta:'叙事增强',auto:'按作品风格自动',slow:'舒缓',standard:'标准',fast:'紧凑',custom:'自定义',both:'双版本',raw:'无字幕',subtitles:'带字幕',preset:'预设音色',uploaded:'上传音色',happy:'开心',sad:'悲伤',angry:'生气',fear:'害怕',disgust:'厌恶',surprise:'惊讶',calm:'平静'}
 function value(key, empty='未单独指定（沿用任务默认处理）'){
  if(key==='video_generation_backend'&&props.request[key]==='cloud_h3')return '集群 H3'
  if(key==='video_generation_backend'&&props.request[key]==='comfyui')return props.request.comfyui_profile_id?.startsWith('ocv-h3-')?'OCV 内置 ComfyUI':'外部 ComfyUI'
@@ -60,6 +60,7 @@ const arrangementFields = computed(()=>[
   </div>
   <div v-if="panel==='sound' && kind!=='subtitle'" class="tts-parameter-panel review-settings">
    <h3>声音设置 <small class="muted">只读</small></h3>
+   <label v-if="request.tts_engine==='drama3'" class="stack"><span>Drama 3 · 参考音频对应文字稿</span><textarea v-if="request.drama3_reference_text" :value="request.drama3_reference_text" readonly :rows="rows('drama3_reference_text')"/><p v-else class="muted">该任务未记录参考音频文字稿。</p><small class="muted">这是参考音色音频中实际说出的内容，不是本项目的口播文案。</small></label>
 <div class="tts-param-grid parameter-review-grid"><label v-for="[key,label] in soundFields" :key="key" class="stack" :class="{'review-emotion-inactive':key==='tts_emotion_weight' && !request.tts_emotion}"><span>{{label}}</span><select disabled :aria-label="label"><option>{{value(key,key==='tts_emotion'?'参考原音频':undefined)}}</option></select><small v-if="key==='tts_emotion_weight' && !request.tts_emotion" class="muted">参考原音频时不生效</small></label></div>
    <label v-if="request.tts_pronunciation" class="stack"><span>发音修正</span><textarea :value="request.tts_pronunciation" readonly :rows="rows('tts_pronunciation')"/></label>
    <label v-if="request.qwen_tts_instructions && request.tts_engine==='qwen'" class="stack"><span>配音指令</span><textarea :value="request.qwen_tts_instructions" readonly :rows="rows('qwen_tts_instructions')"/></label>

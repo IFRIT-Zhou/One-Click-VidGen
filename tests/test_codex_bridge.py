@@ -49,6 +49,19 @@ class CodexBridgeTests(unittest.TestCase):
         self.assertEqual(len(r.json()['subtitles']), 2)
         self.assertNotIn('creation_parameters', r.json())
 
+    def test_plan_rejects_reference_overflow_before_writing(self):
+        ids = [f'ref_{i}' for i in range(8)]
+        self.record['references'] = [{'id': rid} for rid in ids]
+        bridge.studio.save(self.path, self.record)
+        self.payload['shots'][0]['reference_ids'] = ids
+        before = (self.path / 'record.json').read_bytes()
+        with patch.object(bridge.studio.scene_references, 'enabled', return_value=True), \
+             patch.object(bridge.studio, '_scene_asset', return_value={'id': 'scene'}), \
+             patch.object(bridge.studio.image_continuity, 'previous_shot', return_value={'id': 'previous'}):
+            with self.assertRaisesRegex(ValueError, '超过单镜 9 张'):
+                bridge.compile_plan(self.record, self.path, bridge.Plan(**self.payload), 1)
+        self.assertEqual(before, (self.path / 'record.json').read_bytes())
+
     def test_bundled_guide_is_generic_and_discoverable(self):
         info = self.client.get('/api/codex-bridge/info').json()
         guide = self.client.get(info['guide_url'])

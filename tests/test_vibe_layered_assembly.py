@@ -80,7 +80,7 @@ class AssemblyTests(unittest.TestCase):
         raw['labels'].append(self.raw['labels'][0])
         with self.assertRaises(ValueError):assembly.validate_content(assembly.Assembly.model_validate(raw),self.inventory)
         raw=copy.deepcopy(self.raw);raw['subjects']=[]
-        with self.assertRaisesRegex(ValueError,'全部主体'):
+        with self.assertRaisesRegex(ValueError,'缺少 subject_0.*set_inventory.*真实照片'):
             assembly.validate_content(assembly.Assembly.model_validate(raw),self.inventory)
 
     def test_missing_inventory_title_can_be_recovered_with_original_image_coordinates(self):

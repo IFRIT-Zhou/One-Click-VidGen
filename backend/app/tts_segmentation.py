@@ -349,6 +349,7 @@ def group_with_voice_segmentation_agent(
     max_tokens: int,
     token_count: Callable[[str], int],
     agent_call: Callable[..., str] = generate_gemini_text,
+    unit_label: str = "token",
 ) -> list[str]:
     if not units or any(not unit.strip() for unit in units):
         raise ValueError("断句 Agent 输入必须是非空文本单元，不能单独编号空白")
@@ -357,8 +358,8 @@ def group_with_voice_segmentation_agent(
         for index, unit in enumerate(units, 1)
     ]
     system_prompt = VOICE_SEGMENTATION_CONTRACT + (
-        f'\n每组合成安全上限为 {max_tokens} token，仅为上限，不是目标长度。'
-        '输入已附每句token数，按此检查，不得为凑长跨越上述语义边界。')
+        f'\n每组合成安全上限为 {max_tokens} {unit_label}，仅为上限，不是目标长度。'
+        f'输入 tokens 字段计量单位为 {unit_label}，按此检查，不得为凑长跨越上述语义边界。')
     user_prompt = json.dumps({'segmenter_version': SEGMENTER_VERSION,
                              'max_tokens_per_group': max_tokens, 'sentences': payload}, ensure_ascii=False)
     initial_budget = min(4096, max(512, len(units) * 12))
@@ -412,6 +413,7 @@ def segment_indextts25_text(
     token_count: Callable[[str], int] | None = None,
     agent_enabled: bool | None = None,
     agent_call: Callable[..., str] = generate_gemini_text,
+    unit_label: str = "token",
 ) -> tuple[list[str], str, int]:
     """Return chunks, source label and the original official-token count."""
     if not text or not text.strip():
@@ -433,6 +435,7 @@ def segment_indextts25_text(
                 max_tokens=max_tokens,
                 token_count=count,
                 agent_call=agent_call,
+                unit_label=unit_label,
             )
             source = "voice_segmentation_agent"
         except (GeminiError, json.JSONDecodeError, TypeError, ValueError, RuntimeError) as exc:
@@ -440,8 +443,8 @@ def segment_indextts25_text(
     if "".join(chunks) != text:
         raise RuntimeError("IndexTTS-2.5 断句完整性检查失败：结果未完整覆盖文案")
     if any(count(chunk) > max_tokens for chunk in chunks):
-        raise RuntimeError("IndexTTS-2.5 断句失败：仍存在超过 110 token 的片段")
+        raise RuntimeError(f"配音断句失败：仍存在超过 {max_tokens} {unit_label} 的片段")
     counts = '/'.join(str(count(chunk)) for chunk in chunks)
     print(f'[TTS25_SEGMENT] {SEGMENTER_VERSION}；来源 {source}；'
-          f'共 {len(chunks)} 段，各段 token：{counts}（上限 {max_tokens}，不设目标长度）', flush=True)
+          f'共 {len(chunks)} 段，各段 {unit_label}：{counts}（上限 {max_tokens}，不设目标长度）', flush=True)
     return chunks, source, total_tokens

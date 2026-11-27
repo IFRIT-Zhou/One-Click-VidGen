@@ -75,7 +75,7 @@ if not exist "!FFMPEG_EXE!" (
     set "FFMPEG_EXE="
     if not exist "%SystemRoot%\System32\where.exe" (
         echo [ERROR] Bundled FFmpeg is missing and Windows where.exe is unavailable.
-        echo Expected: %ROOT_DIR%tools\ffmpeg\bin\ffmpeg.exe
+        echo Expected: !ROOT_DIR!tools\ffmpeg\bin\ffmpeg.exe
         pause
         exit /b 1
     )
@@ -83,7 +83,7 @@ if not exist "!FFMPEG_EXE!" (
 )
 if not defined FFMPEG_EXE (
     echo [ERROR] FFmpeg was not found in the portable package or PATH.
-    echo Expected: %ROOT_DIR%tools\ffmpeg\bin\ffmpeg.exe
+    echo Expected: !ROOT_DIR!tools\ffmpeg\bin\ffmpeg.exe
     pause
     exit /b 1
 )

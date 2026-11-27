@@ -4,7 +4,7 @@ import { requestJSON } from '../api'
 import ShotcraftTemplatePicker from './ShotcraftTemplatePicker.vue'
 import { MAX_PLAN_BYTES, parsePreviewPlan, previewFileUrl, previewRoute, vibeBrief, layeredRequestOptions, layeredStrategyDescription, layeredTaskStrategy, freshCloudStartNotice, stepContinuationBudget, stepContinuationNotice, vibeCloudSubmissionError } from '../vibePreview'
 
-const props = defineProps({projectId:String, shotId:String, imageSrc:String, number:Number, revision:Number, duration:Number, active:{type:Boolean,default:true}, unsaved:Boolean, editLocked:Boolean, designLocked:Boolean, adopted:String, recommendation:Object,ready:{type:Boolean,default:true},reserved:Boolean,reserveLocked:Boolean})
+const props = defineProps({beforeAdopt:Function, projectId:String, shotId:String, imageSrc:String, number:Number, revision:Number, duration:Number, active:{type:Boolean,default:true}, unsaved:Boolean, editLocked:Boolean, designLocked:Boolean, adopted:String, recommendation:Object,ready:{type:Boolean,default:true},reserved:Boolean,reserveLocked:Boolean})
 const emit=defineEmits(['update'])
 const panel=ref(null), engine=ref('local'), pace=ref('normal'), instruction=ref(''), design=ref(null)
 const transition=ref('layered'), transitionSeconds=ref(.8)
@@ -34,7 +34,58 @@ const separationDescription=computed(()=>layeredStrategyDescription(advancedSubj
 const separationDescriptionId=computed(()=>`vibe-separation-${props.projectId}-${props.shotId}`)
 const taskStrategy=computed(()=>layeredTaskStrategy(cloudTask.value))
 const layeredBudgetInvalid=computed(()=>!Number.isInteger(modelCallBudget.value)||modelCallBudget.value<6||modelCallBudget.value>50||!Number.isInteger(imageRequestBudget.value)||imageRequestBudget.value<0||imageRequestBudget.value>4)
-function selectEngine(value){engine.value=value;engineTouched=true}
+function selectEngine(value){engine.value=value;engineTouched=true;if(value==='anchored'&&!anchoredInfo.value)loadAnchoredInfo()}
+// 锚定原图动效: the storyboard itself is built and filmed; final frame = the storyboard.
+const anchoredTask=ref(null),anchoredMode=ref('full'),anchoredInfo=ref(null)
+let anchoredTimer=null
+const anchoredRunning=computed(()=>['queued','running'].includes(anchoredTask.value?.status))
+const anchoredStageLabels={queued:'等待执行',collect:'读取本镜素材',analyze:'本机识别画面元素',director:'模型对应旁白与画面',background:'提取干净背景',render:'本机渲染',completed:'预览已完成',stopped:'已停止'}
+function clearAnchoredPoll(){if(anchoredTimer)clearTimeout(anchoredTimer);anchoredTimer=null}
+async function loadAnchoredInfo(){
+  const s=scope()
+  try{const result=await requestJSON(s.base+'/vibe-anchored-info');if(current(s))anchoredInfo.value=result}
+  catch(e){if(current(s))anchoredInfo.value={image_route:null,image_route_error:e.message,language_label:'本项目语言模型'}}
+}
+function applyAnchored(result,s){
+  if(!current(s))return
+  anchoredTask.value=result?.available===false?null:result
+  if(anchoredRunning.value){if(!engineTouched)engine.value='anchored';busy.value=busy.value==='read'?busy.value:'anchored';clearAnchoredPoll();anchoredTimer=setTimeout(()=>pollAnchored(s),1500);return}
+  clearAnchoredPoll()
+  if(busy.value==='anchored'||busy.value==='anchored-stop')busy.value=''
+}
+async function pollAnchored(s=scope()){
+  if(!current(s))return
+  const before=anchoredTask.value?.status
+  try{
+    const result=await requestJSON(s.base+'/vibe-anchored-job/latest')
+    if(!current(s))return
+    applyAnchored(result,s)
+    if(before&&['queued','running'].includes(before)&&!anchoredRunning.value){
+      if(result.status==='completed'&&result.preview){receipt.value=result.preview;stale.value=false;error.value='';hint.value='锚定原图动效预览已就绪；正式镜头未改变，满意后再采用。'}
+      else if(result.status==='failed')error.value=result.message||'锚定动效制作失败，正式镜头未改变。'
+      else if(result.status==='stopped')hint.value=result.message||'已停止，正式镜头未改变。'
+    }
+  }catch(e){if(current(s)){clearAnchoredPoll();cloudReadError.value='任务状态暂时无法读取：'+e.message}}
+}
+async function startAnchored(){
+  if(busy.value||anchoredRunning.value)return
+  const full=anchoredMode.value==='full'
+  if(full&&!window.confirm('「完整动效」会调用 1 次本项目语言模型和 1 次本项目图像模型（提取干净背景），可能计费。开始制作？'))return
+  const s=scope();error.value='';hint.value='';busy.value='anchored'
+  try{
+    const body={mode:anchoredMode.value,confirm_cost:full}
+    if(full&&anchoredInfo.value?.image_route?.key)body.image_route_key=anchoredInfo.value.image_route.key
+    const result=await post('vibe-anchored-jobs',body)
+    if(!current(s))return
+    anchoredTask.value=result;applyAnchored(result,s)
+  }catch(e){if(current(s)){busy.value='';error.value=e.message}}
+}
+async function stopAnchored(){
+  if(!anchoredRunning.value)return
+  const s=scope(),id=anchoredTask.value.task_id;busy.value='anchored-stop'
+  try{const result=await post('vibe-anchored-jobs/'+encodeURIComponent(id)+'/stop',{});if(current(s))hint.value=result.message||'正在停止…'}
+  catch(e){if(current(s))error.value='停止请求失败：'+e.message}
+}
 function templateNames(ids){return (ids||[]).map(id=>templateMeta.value.catalog?.find(item=>item.id===id)?.name||id).join(' / ')}
 watch(()=>props.active,async value=>{
   await nextTick()
@@ -77,13 +128,13 @@ const movie=computed(()=>previewFileUrl(props.projectId,receipt.value,'preview')
 const silent=computed(()=>previewFileUrl(props.projectId,receipt.value,'silent'))
 const proof=computed(()=>receipt.value?.proof_url?previewFileUrl(props.projectId,receipt.value,'proof'):'')
 const rendererLabel=computed(()=>String(receipt.value?.renderer||'').includes('remotion')?'Remotion 渲染':receipt.value?.engine==='cloud'&&receipt.value?.renderer?'旧版基础渲染':'')
-const previewLabel=computed(()=>receipt.value?.template_mode==='layered'?'原图分层':receipt.value?.template_mode==='shotcraft'?'云端模板':receipt.value?.engine==='cloud'?'云端设计':'本地程序生成')
+const previewLabel=computed(()=>receipt.value?.engine==='anchored'?(receipt.value.anchored_mode==='camera'?'锚定原图 · 仅运镜':'锚定原图动效'):receipt.value?.template_mode==='layered'?'原图分层':receipt.value?.template_mode==='shotcraft'?'云端模板':receipt.value?.engine==='cloud'?'云端设计':'本地程序生成')
 let gone=false,pollTimer=null,scopeVersion=0
 const scope=()=>({base:base.value,version:scopeVersion})
 const current=s=>!gone&&s.version===scopeVersion&&s.base===base.value
 function clearPoll(){if(pollTimer)clearTimeout(pollTimer);pollTimer=null}
-onUnmounted(()=>{gone=true;clearPoll()})
-watch(base,()=>{scopeVersion++;clearPoll();cloudTask.value=null;receipt.value=null;design.value=null;plan.value=null;planName.value='';busy.value='';error.value='';hint.value='';cloudReadError.value='';templateIds.value=[];selectionTouched=false;engineTouched=false;modelCallBudget.value=30;imageRequestBudget.value=2;continuationCalls.value=10;continuationRequest=null;continueStepsImages.value=false;stepsContinuationRequest.value=null;advancedSubjectSeparation.value=false;if(opened.value)refresh()})
+onUnmounted(()=>{gone=true;clearPoll();clearAnchoredPoll()})
+watch(base,()=>{scopeVersion++;clearPoll();clearAnchoredPoll();anchoredTask.value=null;anchoredInfo.value=null;cloudTask.value=null;receipt.value=null;design.value=null;plan.value=null;planName.value='';busy.value='';error.value='';hint.value='';cloudReadError.value='';templateIds.value=[];selectionTouched=false;engineTouched=false;modelCallBudget.value=30;imageRequestBudget.value=2;continuationCalls.value=10;continuationRequest=null;continueStepsImages.value=false;stepsContinuationRequest.value=null;advancedSubjectSeparation.value=false;if(opened.value)refresh()})
 async function loadCloudConfig(){
   const s=scope()
   try{
@@ -92,7 +143,7 @@ async function loadCloudConfig(){
     cloudConfig.value=result;return result
   }catch(e){if(current(s))error.value='无法读取 Vibe 专用配置：'+e.message;return null}
 }
-watch(engine,value=>{if(value!=='local'&&!cloudConfig.value)loadCloudConfig()})
+watch(engine,value=>{if(value!=='local'&&value!=='anchored'&&!cloudConfig.value)loadCloudConfig();if(value==='anchored'&&!anchoredInfo.value)loadAnchoredInfo()})
 function isNewerLocalPreview(preview,task){
   if(!preview?.preview_id||preview.engine==='cloud'||!task?.task_id)return false
   const selectedAt=Number(preview.selected_at),taskAt=Number(task.updated_at??task.created_at)
@@ -106,8 +157,8 @@ function restoreEngine(preview,task){
   if(task?.task_id){
     // The preview pointer and latest task describe different things. A failed
     // cloud attempt can leave an old local preview; that is not a local retry.
-    engine.value=isNewerLocalPreview(preview,task)?'local':task.template_mode==='layered'?'layered':'cloud'
-  }else if(preview?.preview_id)engine.value=preview.template_mode==='layered'?'layered':preview.engine==='cloud'?'cloud':'local'
+    engine.value=isNewerLocalPreview(preview,task)?(preview.engine==='anchored'?'anchored':'local'):task.template_mode==='layered'?'layered':'cloud'
+  }else if(preview?.preview_id)engine.value=preview.engine==='anchored'?'anchored':preview.template_mode==='layered'?'layered':preview.engine==='cloud'?'cloud':'local'
 }
 function applyCloud(result,s,replacePreview=true){
   if(!current(s)||!result?.task_id)return
@@ -142,7 +193,7 @@ async function refresh(){
   const s=scope();clearPoll()
   busy.value='read';error.value='';hint.value=''
   try{
-    const [previewResult,taskResult]=await Promise.allSettled([requestJSON(s.base+'/vibe-preview/latest'),requestJSON(s.base+'/vibe-cloud-job/latest')])
+    const [previewResult,taskResult,anchoredResult]=await Promise.allSettled([requestJSON(s.base+'/vibe-preview/latest'),requestJSON(s.base+'/vibe-cloud-job/latest'),requestJSON(s.base+'/vibe-anchored-job/latest')])
     if(!current(s))return
     if(previewResult.status==='fulfilled'){const result=previewResult.value;receipt.value=result.available?result:null;stale.value=!result.available&&result.stale===true}
     else error.value=previewResult.reason.message
@@ -151,8 +202,9 @@ async function refresh(){
       applyCloud(taskResult.value,s,!receipt.value||receipt.value.preview_id===taskResult.value?.preview?.preview_id)
     }
     else if(taskResult.reason.status!==404)cloudReadError.value='云端任务状态读取失败，请刷新后再启动：'+taskResult.reason.message
+    if(anchoredResult.status==='fulfilled'){anchoredTask.value=anchoredResult.value?.available?anchoredResult.value:null;if(anchoredRunning.value&&!engineTouched)engine.value='anchored'}
   }catch(e){if(current(s))error.value=e.message}
-  finally{if(current(s))busy.value=cloudRunning.value?'cloud':''}
+  finally{if(current(s)){busy.value=cloudRunning.value?'cloud':anchoredRunning.value?'anchored':'';if(anchoredRunning.value)applyAnchored(anchoredTask.value,s)}}
 }
 function toggle(e){ opened.value=e.currentTarget.open;if(opened.value)refresh();else panel.value?.querySelectorAll('video').forEach(video=>video.pause()) }
 async function show(){if(panel.value){panel.value.open=true;await nextTick();panel.value?.scrollIntoView({block:'center',behavior:'smooth'})}}
@@ -161,6 +213,7 @@ const routeLabels={vibe:'建议用图层动效',static:'建议保留静态',vide
 const post=(suffix,body)=>requestJSON(base.value+'/'+suffix,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
 async function autoDesign(){
   if(busy.value||props.unsaved||props.designLocked||!props.ready)return
+  if(engine.value==='anchored'){await startAnchored();return}
   if(engine.value!=='local'){await startCloud();return}
   const s=scope()
   error.value='';hint.value='';busy.value='design'
@@ -272,6 +325,13 @@ async function adopt(undo=false){
   const id=undo?props.adopted:receipt.value?.preview_id
   if(!id||props.unsaved||props.editLocked||busy.value||!Number.isInteger(props.revision))return
   if(!undo&&previewNeedsReview.value){error.value='此预览尚未通过视觉核查，请调整动效要求后重新设计；不能采用到正式镜头。';return}
+  if(!undo&&props.beforeAdopt){
+    const before=scope()
+    try{if(await props.beforeAdopt()===false)return}
+    catch(e){error.value=e.message||'确认本镜修改失败，未采用';return}
+    await nextTick()
+    if(!current(before)||props.unsaved||props.editLocked||busy.value||receipt.value?.preview_id!==id)return
+  }
   if(!window.confirm(undo?'撤回本镜动效，恢复采用前的镜头？':'采用这个预览作为本镜正式画面？下次导出使用这个无声片段和项目原配音；可以撤回。'))return
   const s=scope()
   busy.value='save';error.value='';hint.value=''
@@ -330,13 +390,20 @@ async function copyBrief(){
       <slot name="narration" />
       <p v-if="!ready">本镜还没有完成的核心图。可以先预留，生成核心图后再设计动效。</p>
       <div v-if="ready" class="vibe-designer">
-        <div class="vibe-actions"><label>制作方式 <select :value="engine" :disabled="!!busy" @change="selectEngine($event.target.value)"><option value="local">本地 · 程序生成基础动效</option><option value="cloud">云端 · 模板动效</option><option value="layered">云端 · 原图分层动效（试用）</option></select></label>
-          <label v-if="engine!=='local'||transition==='layered'">入场节奏 <select v-model="pace" :disabled="!!busy"><option value="normal">标准</option><option value="slow">舒缓</option><option value="brisk">轻快</option></select></label>
+        <div class="vibe-actions"><label>制作方式 <select :value="engine" :disabled="!!busy" @change="selectEngine($event.target.value)"><option value="anchored">锚定原图动效（推荐）</option><option value="local">本地 · 程序生成基础动效</option><option value="cloud">云端 · 模板动效</option><option value="layered">云端 · 原图分层动效（试用）</option></select></label>
+          <label v-if="engine==='anchored'">动效档位 <select v-model="anchoredMode" :disabled="!!busy"><option value="full">完整动效 · 逐步搭建 + 图表生长</option><option value="camera">仅运镜 · 画面不变，镜头跟随旁白</option></select></label>
+          <label v-if="engine!=='anchored'&&(engine!=='local'||transition==='layered')">入场节奏 <select v-model="pace" :disabled="!!busy"><option value="normal">标准</option><option value="slow">舒缓</option><option value="brisk">轻快</option></select></label>
           <template v-if="engine==='local'"><label>入场转场 <select v-model="transition" :disabled="!!busy"><option value="layered">分层渐入 · 字幕辅助</option><option value="brush">画笔显现 · 模拟手绘</option><option value="dissolve">叠化</option><option value="black">闪黑</option><option value="white">闪白</option><option value="left">从左移入</option><option value="right">从右移入</option><option value="up">从上移入</option><option value="down">从下移入</option></select></label><label>转场时长 <input v-model.number="transitionSeconds" type="number" min="0.1" max="3" step="0.1" :disabled="!!busy" style="width:85px"> 秒</label></template></div>
         <p v-if="engine==='local'" class="muted">仅作用于本镜开头，上一镜已采用画面的末帧作为下层；首镜使用中性底色。不加出场动画、不改变配音时间轴。{{transition==='layered'?'至少 60% 的区块优先在前 1 秒内就位，其余可跟随字幕。':'整张原图完成入场后保持，不使用音频卡点。'}}</p>
         <ShotcraftTemplatePicker v-if="engine==='cloud'" :model-value="templateIds" :disabled="!!busy||designLocked" :duration="duration" @update:model-value="selectTemplates" @selection-meta="templateMeta=$event" />
-        <label>动效要求 <small>选填</small><input v-model="instruction" :disabled="!!busy" maxlength="500" placeholder="例如：左边慢一点，最后多留半秒"></label>
+        <label v-if="engine!=='anchored'">动效要求 <small>选填</small><input v-model="instruction" :disabled="!!busy" maxlength="500" placeholder="例如：左边慢一点，最后多留半秒"></label>
         <p v-if="engine==='local'">纯本地处理，不调用 AI 模型、无模型费用。分层渐入适合简单版式，其余转场直接保留完整原图。<button type="button" class="vibe-gallery-link" :disabled="!!busy" @click="selectEngine('cloud')">浏览 12 款云端动效 →</button></p>
+        <template v-else-if="engine==='anchored'">
+          <p>直接用这张已确认的分镜图做动效：开头 1–2 秒内把画面逐步搭好，柱状条生长、数字滚动、曲线描出，随后镜头跟着旁白看向正在讲的内容；最后一帧与原图完全一致，小字保持清晰，不加背景音乐。</p>
+          <p v-if="anchoredMode==='full'">会调用 <strong>1 次</strong>「{{anchoredInfo?.language_label||'本项目语言模型'}}」判断旁白对应的画面元素，和 <strong>1 次</strong>本项目图像模型（{{anchoredInfo?.image_route?.label||'读取中…'}}）提取干净背景，可能计费；不需要另配 Vibe 专用 API。识别、渲染都在本机完成。</p>
+          <p v-else>不调用任何模型、无费用：画面保持原样，只有缓慢运镜、镜头跟随旁白和浮动光点。适合插画、照片类画面（如书架、场景图）。</p>
+          <p v-if="anchoredMode==='full'&&anchoredInfo?.image_route_error" class="vibe-error" role="alert">{{anchoredInfo.image_route_error}}（可改用「仅运镜」）</p>
+        </template>
         <template v-else-if="engine==='layered'">
           <p>参考本镜海报构图，按最终配音编排可控图层；照片和原始数据图沿用原素材。默认优先保留复杂主体与背景的完整关系，不要求每个物件都单独抠图。</p>
           <p>专用模型（如 DS）自主使用取材、抠图、测量与预览工具，编写 Remotion 动效代码，并对照原图检查、返工。六步制作建议用于提高效率，不限制工具使用顺序；只生成预览，不覆盖正式镜头。</p>
@@ -360,9 +427,11 @@ async function copyBrief(){
           <p>{{cloudConfig?.configured?'当前模型：'+cloudConfig.model:'请在「接口与服务 → Vibe 动效」配置专用 API。'}} 专用模型和背景提取可能计费，最多修正 2 轮；支持原图矩形保真裁切，不自动抠图；先使用本项目图像模型提取一次干净装饰背景，图像请求可能计费。</p>
         </template>
         <div class="vibe-actions">
-          <button class="primary-btn" type="button" :disabled="!!busy||cloudRunning||unsaved||designLocked||(engine==='cloud'&&templateSelectionInvalid)||(engine==='layered'&&layeredBudgetInvalid)" @click="autoDesign">{{cloudRunning?'本镜制作中…':busy==='cloud-submit'?'正在提交任务…':receipt?'重新设计并预览':'自动设计并预览'}}</button>
+          <button class="primary-btn" type="button" :disabled="!!busy||cloudRunning||anchoredRunning||unsaved||designLocked||(engine==='cloud'&&templateSelectionInvalid)||(engine==='layered'&&layeredBudgetInvalid)||(engine==='anchored'&&anchoredMode==='full'&&!!anchoredInfo?.image_route_error)" @click="autoDesign">{{cloudRunning||anchoredRunning?'本镜制作中…':busy==='cloud-submit'?'正在提交任务…':engine==='anchored'?(anchoredMode==='full'?'制作完整动效并预览':'制作运镜预览'):receipt?'重新设计并预览':'自动设计并预览'}}</button>
+          <button v-if="anchoredRunning" type="button" :disabled="busy==='anchored-stop'" @click="stopAnchored">{{busy==='anchored-stop'?'正在停止…':'停止本镜制作'}}</button>
           <button v-if="cloudRunning" type="button" :disabled="busy==='stop'||cloudTask.status==='stopping'" @click="stopCloud">{{busy==='stop'||cloudTask.status==='stopping'?'正在停止…':'停止本镜制作'}}</button>
         </div>
+        <div v-if="anchoredRunning" class="vibe-anchored-progress" role="status"><progress :value="anchoredTask.progress||0" max="1"></progress><span>{{anchoredStageLabels[anchoredTask.stage]||anchoredTask.stage}} · {{anchoredTask.message}}</span></div>
         <p v-if="cloudRunning" role="status">停止后保留已有素材和上一版预览，不影响正式镜头及其他镜头任务。已提交的上游请求可能仍在执行或计费。</p>
         <p v-else-if="busy==='cloud-submit'" role="status">正在等待任务编号，收到后可停止本镜制作；请勿重复提交。</p>
         <p v-if="editLocked&&!designLocked">当前阶段只可预览：核心图确认后可采用；其他镜头生成动态视频时也可以采用，但本镜正在排队或生成时不行。</p>
@@ -440,4 +509,8 @@ async function copyBrief(){
 .vibe-preview-source{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:14px;font-size:13px}.vibe-preview-source strong{color:var(--accent,#82daca)}.vibe-retained-preview{color:var(--warning,#e7c37b)}
 .vibe-quality-warning{margin:12px 0;padding:12px 14px;border:1px solid var(--warning,#e7c37b);border-radius:9px;background:#e7c37b0b}.vibe-quality-warning strong{color:var(--warning,#e7c37b)}.vibe-quality-warning ul{margin:8px 0 0;padding-left:22px;font-size:13px;line-height:1.6;overflow-wrap:anywhere}.vibe-quality-warning li+li{margin-top:6px}
 .vibe-preview .vibe-gallery-link{margin-left:10px;padding:3px 0!important;background:transparent!important;border:0!important;color:#c5bcff!important;font-size:13px;text-decoration:underline;text-underline-offset:3px;cursor:pointer}.vibe-preview .vibe-gallery-link:disabled{opacity:.5;cursor:not-allowed}
+
+.vibe-anchored-progress{display:flex;flex-direction:column;gap:4px}
+.vibe-anchored-progress progress{width:100%;height:6px}
+.vibe-anchored-progress span{font-size:12px;opacity:.8}
 </style>

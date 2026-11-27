@@ -90,6 +90,25 @@ class LauncherPathCompatibilityTests(unittest.TestCase):
             self.assertIn('set "PATH=%SystemRoot%\\System32;', source)
             self.assertNotIn("setx ", source.lower())
 
+    def test_parentheses_missing_ffmpeg_reports_dependency_not_syntax(self):
+        with tempfile.TemporaryDirectory(prefix="OCV914 (2) ") as directory:
+            result = self.run_ffmpeg_check(directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FFmpeg was not found", result.stdout)
+        self.assertNotIn("unexpected at this time", result.stderr)
+
+    def test_parentheses_bundled_ffmpeg_skips_missing_branch_safely(self):
+        source = ROOT / "tools/ffmpeg/bin/ffmpeg.exe"
+        if not source.is_file():
+            self.skipTest("Bundled FFmpeg not installed")
+        with tempfile.TemporaryDirectory(prefix="OCV914 (2) ") as directory:
+            target = Path(directory) / "tools/ffmpeg/bin/ffmpeg.exe"
+            target.parent.mkdir(parents=True)
+            shutil.copyfile(source, target)
+            result = self.run_ffmpeg_check(directory)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CHECK_OK", result.stdout)
+
     def test_launcher_resolves_system_tools(self):
         source = (ROOT / "launcher/src/LauncherRuntime.cs").read_text()
         self.assertIn("Path.Combine(Environment.SystemDirectory, relative)", source)

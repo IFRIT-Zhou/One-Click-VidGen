@@ -1,5 +1,5 @@
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
-import { api, requestJSON } from './api'
+import { api, requestJSON, jobListFilters } from './api'
 import { DEFAULT_DYNAMIC_TEXT_MODE, normalizeDynamicTextMode } from './dynamicTextMode'
 import { planningPreferences } from './shotPlanningLimit'
 import { readCloudChannelPreference, saveCloudChannelPreference } from './cloudPoolPreference'
@@ -9,7 +9,16 @@ import { followNarration } from './narrationFollow'
 
 // Navigation never cancels a task. A single useWorkspace instance keeps polling.
 export function useStudio(w) {
-  const rerunTtsKeys=['script','skip_tts','source_audio_id','tts_engine','tts_voice_id','cluster_voice_id','cluster_voice_type','qwen_tts_voice','qwen_tts_instructions','tts_emotion','tts_emotion_weight','tts_speed','tts_volume','tts_pitch','tts_pronunciation']
+  async function cancelStudioGuidedWorkflow() {
+    return w.cancelGuidedWorkflow((job) => {
+      const form = JSON.parse(JSON.stringify(creationDefaults))
+      for (const key of Object.keys(form)) {
+        if (Object.hasOwn(job.request || {}, key)) form[key] = job.request[key]
+      }
+      newProject(typeOf(job), { form, engine: form.tts_engine, subtitle: {} })
+    })
+  }
+  const rerunTtsKeys=['script','skip_tts','source_audio_id','tts_engine','tts_voice_id','drama3_reference_text','cluster_voice_id','cluster_voice_type','qwen_tts_voice','qwen_tts_instructions','tts_emotion','tts_emotion_weight','tts_speed','tts_volume','tts_pitch','tts_pronunciation']
   const rerunTtsSnapshot=()=>Object.fromEntries([...rerunTtsKeys.map(key=>[key,w.form[key]??null]),['_engine',w.ttsEngine.value||'']])
   const creationDefaults = JSON.parse(JSON.stringify(w.form))
   const subtitleDefaults = JSON.parse(JSON.stringify(w.subtitleForm))
@@ -191,7 +200,12 @@ export function useStudio(w) {
   }
   const studioJob = computed(()=>studioKind.value==='audio'?w.module1Job.value:studioKind.value==='subtitle'?w.subtitleJob.value:w.activeJob.value)
   const studioLiveJobs = computed(()=>w.jobs.value.filter(j=>['queued','running'].includes(j.status)))
-  const studioJobs = computed(()=>w.jobs.value.filter(j=>(studioFilter.value==='all'||typeOf(j)===studioFilter.value)&&String(j.request?.project_name||j.id).toLowerCase().includes(studioSearch.value.toLowerCase())))
+  const studioJobs = computed(()=>w.jobs.value)
+  watch([studioSearch, studioFilter], ([search, kind]) => {
+    Object.assign(jobListFilters, { search: search.trim(), kind })
+    w.jobPage.value = 1
+    changeStudioPage(1)
+  })
   const studioTabs = computed(()=>studioKind.value==='audio'?['文案','配音','导出','参数回顾']:studioKind.value==='subtitle'?['素材','字幕','导出','参数回顾']:['文案','配音','画面与字幕','导出','参数回顾'])
   const studioSceneAssets=ref([])
   let scenePoll=null
@@ -255,7 +269,7 @@ export function useStudio(w) {
     if(draftLoading||studioPage.value!=='new'||!studioDraftId.value)return
     const hasContent=studioKind.value==='subtitle'
       ? Boolean(w.subtitleForm.source_audio_id||String(w.subtitleForm.reference_text||'').trim())
-      : Boolean(w.form.source_audio_id||String(w.form.script||'').trim())
+      : Boolean(w.form.source_audio_id||String(w.form.script||'').trim()||String(w.form.drama3_reference_text||'').trim())
     if(!hasContent&&!studioDrafts.value.some(d=>d.id===studioDraftId.value)){studioSaveState.value='填写文案或上传素材后自动保存草稿';return}
     try{
       // Store creation inputs only. Account forms and API credentials are excluded.
@@ -516,5 +530,5 @@ export function useStudio(w) {
     try{const result=await api.insertVisualTimingPicture(w.visualEditorProjectId.value,item.id,sentence.slide_id);w.visualEditor.value=result;w.hydrateVisualSubtitleDrafts({preserveDirty:false});const added=result.items.find(row=>row.id.startsWith('poster_added_')&&row.slides?.includes(sentence.slide_id));w.visualTimingSelectedId.value=added?.id||item.id;w.visualEditor.value.task={status:'completed',action:'timing_insert',message:'黑色占位画面已加入并选中；现在可以填写提示词重绘、上传参考图或替换本地图片。'}}
     catch(e){w.visualEditor.value.task={status:'failed',action:'timing_insert',message:e.message||'添加画面失败'}}finally{visualPictureInsertBusy.value=false}
   }
-return {narrationList,narrationPlayingIndex,narrationPlayback,canReturnDynamicStoryboard,activeVideoProjectId,pendingVideoImageRoute,imageRouteApplied,serviceImageProfileSaved,studioSceneAssets,codexBridgeAvailable,handoffToCodex,openCodexDraft,openCodexProject,closeServices,openDynamicAudio,enterDynamicStoryboard,editingDynamicAudio,restoreDefaultsOnNewProject,duplicateStudioProject,resetStudioProject,studioDraftsExpanded,visibleStudioDrafts,deleteStudioDraft,clearStudioDrafts,studioPage,studioTab,studioDrawer,studioKind,studioError,studioBusy,studioSearch,studioFilter,studioSentence,studioLogsOpen,studioSaveState,studioDrafts,studioJobs,studioJob,studioLiveJobs,studioTabs,studioSelectedImage,studioSelectedImageIndex,canSelectPreviousImage,canSelectNextImage,selectAdjacentVisualImage,studioAudio,studioVideo,studioTaskLogs,studioReferenceAssets,studioTitle,studioHasRunning,typeOf,typeLabel,goHome,newProject,openProject,launch,changeStudioPage,openLogs,refreshEditorData,reconnectStudio,chooseTab,studioSubtitles,studioSubtitleMessage,exportStudioSubtitles,visualSubtitleSplitDialog,visualPictureInsertBusy,openVisualSubtitleSplit,closeVisualSubtitleSplit,playVisualSubtitleSplitRange,applyVisualSubtitleSplit,insertVisualPicture}
+return {cancelStudioGuidedWorkflow,narrationList,narrationPlayingIndex,narrationPlayback,canReturnDynamicStoryboard,activeVideoProjectId,pendingVideoImageRoute,imageRouteApplied,serviceImageProfileSaved,studioSceneAssets,codexBridgeAvailable,handoffToCodex,openCodexDraft,openCodexProject,closeServices,openDynamicAudio,enterDynamicStoryboard,editingDynamicAudio,restoreDefaultsOnNewProject,duplicateStudioProject,resetStudioProject,studioDraftsExpanded,visibleStudioDrafts,deleteStudioDraft,clearStudioDrafts,studioPage,studioTab,studioDrawer,studioKind,studioError,studioBusy,studioSearch,studioFilter,studioSentence,studioLogsOpen,studioSaveState,studioDrafts,studioJobs,studioJob,studioLiveJobs,studioTabs,studioSelectedImage,studioSelectedImageIndex,canSelectPreviousImage,canSelectNextImage,selectAdjacentVisualImage,studioAudio,studioVideo,studioTaskLogs,studioReferenceAssets,studioTitle,studioHasRunning,typeOf,typeLabel,goHome,newProject,openProject,launch,changeStudioPage,openLogs,refreshEditorData,reconnectStudio,chooseTab,studioSubtitles,studioSubtitleMessage,exportStudioSubtitles,visualSubtitleSplitDialog,visualPictureInsertBusy,openVisualSubtitleSplit,closeVisualSubtitleSplit,playVisualSubtitleSplitRange,applyVisualSubtitleSplit,insertVisualPicture}
 }

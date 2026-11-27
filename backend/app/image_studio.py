@@ -287,7 +287,7 @@ def _execute(user: int, path: Path, record: dict, config: dict, cloud_pool_clien
             message = f'网络或接口错误：{type(exc).__name__}；{detail or message}。结果尚未确认，请核对扣费后再生成。'
         awaiting = bool(record.get('remote_task_id')) and isinstance(exc, (image_control.ImageWaitTimeout, requests.RequestException, TimeoutError))
         if awaiting:
-            message += ' 可点击“继续查询原任务”，只获取原结果，不重新提交出图。'
+            message += ' 可点击“继续查询原任务”（AI 助手用 ocv_image_studio_resume），只获取原结果，不重新提交出图。'
         record.update(status='paused' if isinstance(exc, visual.CloudImageLoginRequired) else 'awaiting_result' if awaiting else 'failed', message=message)
     finally:
         try:

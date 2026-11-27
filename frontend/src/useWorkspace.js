@@ -178,7 +178,7 @@ const ttsRefineVoiceName = ref('')
 const ttsRefineVoiceUploading = ref(false)
 const ttsRefineVoiceError = ref('')
 const ttsRefineEngineLabel = computed(() => ({
-  indextts25: '本地 GPU · IndexTTS-2.5',
+  indextts25: '本地 GPU · IndexTTS-2.5', drama3: 'Drama 3 · 本地试验',
   cluster: '集群 GPU',
   qwen: 'Qwen-TTS',
 }[ttsEditor.value.engine] || '配音引擎'))
@@ -560,6 +560,7 @@ const form = reactive({
   director_strategy: 'stable',
   scene_references_enabled: true,
   tts_voice_id: 'voice_05.wav',
+  drama3_reference_text: '',
   tts_speed: 1,
   tts_volume: 1,
   tts_pitch: 0,
@@ -859,12 +860,12 @@ const qwenSelectedVoice = computed(() => qwenVoiceGroups
   .find((voice) => voice.value === form.qwen_tts_voice))
 const qwenSelectedVoiceSupportsInstructions = computed(() => qwenSelectedVoice.value?.supportsInstructions !== false)
 const ttsEngineLabel = computed(() => ({
-  indextts25: 'IndexTTS-2.5 · 本地 GPU',
+  indextts25: 'IndexTTS-2.5 · 本地 GPU', drama3: 'Drama 3 · 本地试验',
   cluster: '集群 GPU',
   qwen: 'Qwen-TTS · 云端 API',
 }[ttsEngine.value] || '配音引擎'))
 const ttsEngineProviderLabel = computed(() => ({
-  indextts25: settings.value.tts?.model || 'official IndexTTS-2.5 · local BF16',
+  indextts25: settings.value.tts?.model || 'official IndexTTS-2.5 · local BF16', drama3: 'Built with Fish Audio · audio.cpp Q3',
   cluster: cloudSession.value.base_url || 'cloud-api / Ray 集群',
   qwen: 'DashScope / 百炼',
 }[ttsEngine.value] || ''))
@@ -1051,6 +1052,8 @@ const generationBlockReason = computed(() => {
     if (!form.skip_text_correction && !form.script.trim()) return block('SCRIPT_REQUIRED', '请填写与已有配音对应的文案，或选择“没有文案”。')
     return null
   }
+  if (ttsEngine.value === 'drama3' && !health.value.drama3_online) return block('DRAMA3_NOT_READY', '请先完成 Drama 3 本地部署')
+  if (ttsEngine.value === 'drama3' && !form.drama3_reference_text.trim()) return block('DRAMA3_REFERENCE_REQUIRED', '请填写参考音频对应的文字稿')
   if (ttsEngine.value === 'indextts25' && !health.value.tts25_online) {
     const runtimeMissing = localTtsComponent.value.runtime_missing || []
     return block('INDEXTTS25_NOT_READY', runtimeMissing.length
@@ -1076,11 +1079,12 @@ const canSubmitGeneration = computed(() => !generationBlockReason.value)
 const canSubmitModule1 = computed(() => Boolean(
   session.value.user
   && (
-    (ttsEngine.value === 'indextts25' && health.value.tts25_online)
+    (ttsEngine.value === 'indextts25' && health.value.tts25_online) || (ttsEngine.value === 'drama3' && health.value.drama3_online)
     || (ttsEngine.value === 'cluster' && cloudReady.value)
     || (ttsEngine.value === 'qwen' && apiKeyStatus.value.qwen_tts?.configured)
   )
   && form.project_name.trim()
+  && (ttsEngine.value !== 'drama3' || form.drama3_reference_text.trim())
   && form.script.trim().length >= 1
   && !scriptTooLong.value
   && !module1JobRunning.value
@@ -1165,6 +1169,7 @@ const canRetryTts = computed(() => Boolean(
 ))
 const ttsStatusText = computed(() => {
   if (ttsEngine.value === 'indextts25' && health.value.tts25_online) return 'IndexTTS-2.5 在线'
+  if (ttsEngine.value === 'drama3') return health.value.drama3_online ? 'Drama 3 已就绪' : 'Drama 3 未就绪'
   if (ttsEngine.value === 'cluster' && cloudReady.value) return '集群在线'
   if (ttsEngine.value === 'qwen' && apiKeyStatus.value.qwen_tts?.configured) return 'Qwen 已配置'
   if (startingTts.value) return '检测中'
@@ -2525,7 +2530,7 @@ async function loadSelectedParameterPreset() {
       : 1
     form.script = typeof parameters.script === 'string' ? parameters.script : ''
     const savedTtsEngine = parameters.tts_engine === 'indextts2' ? 'indextts25' : parameters.tts_engine
-    ttsEngine.value = ['indextts25', 'cluster', 'qwen'].includes(savedTtsEngine)
+    ttsEngine.value = ['indextts25', 'cluster', 'qwen', 'drama3'].includes(savedTtsEngine)
       ? savedTtsEngine
       : 'indextts25'
     form.visual_prompt_mode = parameters.visual_prompt_mode === 'full' ? 'full' : 'simple'
@@ -4952,7 +4957,7 @@ async function finishGuidedCancellation(jobId) {
   return false
 }
 
-async function cancelGuidedWorkflow() {
+async function cancelGuidedWorkflow(onReturnToSetup) {
   const job = activeJob.value
   if (!isGuidedWorkflowJob(job) || guidedCancelling.value) return
   const name = job.request?.project_name || job.id
@@ -4966,6 +4971,9 @@ async function cancelGuidedWorkflow() {
         ? '旧任务正在安全停止并清理；现在可以重新填写新任务，提交后会在资源释放完成后自动开始。'
         : '上一条分步任务已取消，可以从头创建新任务。',
     )
+    // Studio has its own navigation state; clearing the classic active job
+    // alone leaves its cached failed-project screen visible.
+    if (typeof onReturnToSetup === 'function') onReturnToSetup(job)
     const removed = await finishGuidedCancellation(job.id)
     if (!removed) {
       guidedStageError.value = true
@@ -5375,6 +5383,7 @@ async function retryTts() {
     const requestPayload = generationRequestPayload()
     const ttsParameters = {
       tts_voice_id: requestPayload.tts_voice_id,
+      drama3_reference_text: requestPayload.drama3_reference_text,
       tts_speed: requestPayload.tts_speed,
       tts_volume: requestPayload.tts_volume,
       tts_pitch: requestPayload.tts_pitch,

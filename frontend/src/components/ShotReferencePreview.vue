@@ -21,6 +21,7 @@ watch(()=>props.shot.id,()=>{enlarged.value=null;failedUrls.value=new Set()})
 <template>
  <section class="planned-references" aria-label="本镜规划参考图">
   <header><strong>本镜规划参考图</strong><small>{{materials.length?`${materials.length} 张 · 按出图提交顺序`:'纯文生图 · 未使用参考图'}}</small></header>
+  <p v-if="materials.length>9" role="alert">参考图共 {{materials.length}} 张，超过单镜 9 张上限（含自动追加参考）。请调整引用及提示词图号，不会自动删除或截断。</p>
   <p class="reference-help">{{materials.length?'点击图片放大核对；参考图用于约束内容，不代表最终画面。重绘使用所选素材；提示词明确承接上一镜时，会自动追加上一镜核心图。':'本镜仅依据提示词生成，不会自动使用其他镜头或素材库中的图片。'}}</p>
   <div v-if="materials.length" class="planned-reference-grid">
    <button v-for="(row,index) in materials" :key="row.id+':'+index" type="button" :disabled="!row.url||failedUrls.has(row.url)" @click="enlarged=row">

@@ -3,6 +3,16 @@
 // AGPL-3.0 Section 7 terms: ../../ADDITIONAL_TERMS.md
 
 const API_BASE = ''
+export const jobListFilters = { search: '', kind: 'all' }
+
+async function fetchJobPage(page = 1, pageSize = 5) {
+  const filter = JSON.stringify(jobListFilters)
+  const query = new URLSearchParams({ page, page_size: pageSize, ...jobListFilters })
+  const result = await requestJSON(`/api/jobs?${query}`)
+  // A polling response from the previous filter must not replace new results.
+  if (filter !== JSON.stringify(jobListFilters)) return fetchJobPage(1, pageSize)
+  return result
+}
 
 async function explainTransportError(status, message) {
   if (status < 500 || message.trim()) return message
@@ -160,6 +170,10 @@ export const api = {
   saveImageProfile: (payload) => requestJSON('/api/image-profiles', {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   }),
+  imageRouteDefault: () => requestJSON('/api/image-route-default'),
+  saveImageRouteDefault: (payload) => requestJSON('/api/image-route-default', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  }),
   deleteImageProfile: (id) => requestJSON(`/api/image-profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   script: (name) => requestJSON(`/api/scripts/${encodeURIComponent(name)}`),
   parameterPresets: () => requestJSON('/api/parameter-presets'),
@@ -185,9 +199,7 @@ export const api = {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   }),
-  jobs: (page = 1, pageSize = 5) => requestJSON(
-    `/api/jobs?page=${encodeURIComponent(page)}&page_size=${encodeURIComponent(pageSize)}`,
-  ),
+  jobs: fetchJobPage,
   job: (id) => requestJSON(`/api/jobs/${id}`),
   deleteJob: (id) => requestJSON(`/api/jobs/${id}`, { method: 'DELETE' }),
   cancelJob: (id) => requestJSON(`/api/jobs/${id}/cancel`, { method: 'POST' }),

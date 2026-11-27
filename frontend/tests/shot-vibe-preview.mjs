@@ -194,7 +194,7 @@ try {
   assert.deepEqual(await batch(),normal)
   assert.deepEqual(await btnState('采用到正式镜头'),[true])
   const engine=panel+' .vibe-designer select'
-  assert.deepEqual(await page.$eval(engine,el=>[...el.options].map(e=>e.value)),['local','cloud','layered'])
+  assert.deepEqual(await page.$eval(engine,el=>[...el.options].map(e=>e.value)),['anchored','local','cloud','layered'])
   await page.select(engine,'cloud');await answer(false)
   await clickButton('重新设计并预览');await settle()
   assert.match((await confirms()).at(-1),/模板背景.*测试个人 API.*可能产生图片费用/)

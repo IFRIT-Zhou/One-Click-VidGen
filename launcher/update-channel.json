@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.11.16.1",
-  "release_order": 2026111601,
-  "display_version": "2026.11.16 云端参考图上传兼容修复",
+  "release_id": "2026.11.28.1",
+  "release_order": 2026112801,
+  "display_version": "2026.11.28 创作体验与可选配音更新",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.11.16.1/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.11.28.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "修复云端号池参考图上传失败后错误改用 Base64 的问题；兼容上传仅返回素材 ID，保留账号归属校验；失败提示显示 HTTP 状态，不再误导修改个人 API Key。保留任务检查点，不自动重试收费生成。云端上传服务故障仍需服务端排查。不覆盖用户素材、模型及密钥。",
-  "content_fingerprint": "9dea23f1cb9e78cb927d91b19f33d541e12958f0b0ec4fae343df90ae77a0d56"
+  "notes": "统一图文海报单镜参考素材上限为8张并显示具体冲突；修复项目搜索分页、Vibe待确认采用与转场来源校验、分步取消返回、重配标记和启动路径兼容；新增默认出图渠道、锚定原图动效试验、本机MCP入口及轻量状态/费用说明；新增Drama 3本地试验接入、智能分段和参考音频文字稿回顾。Drama 3引擎依赖与权重不随更新分发，需用户另行安装。MCP用户更新后需重新连接；不自动提交收费任务。不包含上游503或H3二采重影修复。不覆盖用户素材、模型及密钥。",
+  "content_fingerprint": "81f2226ff4486a8c1b2b766f1f0d642fd8874f404e1363c80ba459295ec87ded"
 }

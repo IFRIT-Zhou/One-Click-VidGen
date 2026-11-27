@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { requestJSON } from '../api'
+import OcvMcpEndpointPanel from './OcvMcpEndpointPanel.vue'
 defineProps({ compact: Boolean })
 const emit = defineEmits(['open-draft', 'open-project'])
 const info = ref(null), drafts = ref([]), projects = ref([]), message = ref(''), busy = ref(false)
@@ -56,6 +57,7 @@ onMounted(refresh)
     <div v-if="activeDrafts.length" class="bridge-drafts"><div v-for="draft in activeDrafts" :key="draft.id"><span><b>{{draft.name}}</b><small>服务器参数草稿 · v{{draft.revision}}</small></span><span class="draft-actions"><button type="button" :disabled="busy" @click="openDraft(draft)">打开并核查</button><button v-if="canArchive" type="button" :disabled="busy" @click="setArchived(draft,true)">归档</button></span></div></div>
     <p v-else>AI 保存的初始草稿会出现在这里。配音确认后，让 AI 通过任务 ID 接手，无须先运行 OCV 的自动分镜规划。</p>
     <details v-if="archivedDrafts.length" class="bridge-archive"><summary>历史归档（{{archivedDrafts.length}}）</summary><p>仅收起服务器草稿，不删除任务、成片或素材。</p><div class="bridge-drafts"><div v-for="draft in archivedDrafts" :key="draft.id"><span><b>{{draft.name}}</b><small>已归档 · v{{draft.revision}}</small></span><span class="draft-actions"><button type="button" :disabled="busy" @click="openDraft(draft)">打开并核查</button><button type="button" :disabled="busy" @click="setArchived(draft,false)">恢复</button></span></div></div></details>
+    <OcvMcpEndpointPanel v-if="!compact" />
     <details v-if="!compact"><summary>接口与隐私说明</summary><p>当前版本用于动态视频的初始参数与分镜草案交接，不是自动出片工具。仅访问当前登录用户的数据；导入前校验、备份并检查版本，已有素材不会被整体覆盖。插件不捆绑私人创作规则或项目资料，也不自行调用外部模型；交给 AI 的资料仍按你所用 AI 服务的数据规则处理。</p><code>{{info.client_path}}</code></details>
     <p v-if="message" class="bridge-message" role="status">{{message}}</p>
   </section>

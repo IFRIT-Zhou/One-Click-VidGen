@@ -382,7 +382,10 @@ def _validate_recovered_occurrences(recovered, existing_entries=()):
                     f'的同一原文位置重复或片段重叠（{relation}）：'
                     f'补录 source_box={box}，已登记 source_box={original_box}。'
                     '此冲突仅针对上述两项申报及其重叠原图区域，不表示不同坐标轴或不同位置不能出现相同文字。'
-                    '该处已登记则直接展示原清单内容，不重复补录；若是另一坐标轴/另一位置的同字，'
+                    '同一处已登记且原文正确时直接展示，不重复补录；若放大core确认原清单漏字或漏项目符号，'
+                    '自主工具模式应先用set_inventory修正原条目的text及source_box（保留其他条目和素材来源），'
+                    '再移除该处recovered_text并按修正后的清单提交预览，仍须对照core独立验收。'
+                    '不要用透明文字占位或反复改缩进解决清单错误；若是另一坐标轴/另一位置的同字，'
                     '请定位并填写各自独立的原图文字框，OCR漏检时检查局部裁区，不要复制邻近文字框。'
                     '不要删除原图真实刻度、改写数字或用SVG绕过文字核查。', conflict=conflict)
             if value == previous and original_box is None:
@@ -536,7 +539,16 @@ def validate_content(assembly: Assembly, inventory):
             raise ValueError(_number_error(expected_entries, actual_entries))
     expected_subjects = len(inventory.subjects if hasattr(inventory, 'subjects') else inventory.get('subjects', []))
     if {subject.asset_id for subject in assembly.subjects} != {f'subject_{i}' for i in range(expected_subjects)}:
-        raise ValueError('必须保留清单中的全部主体且不能凭空增加主体')
+        expected_ids = {f'subject_{i}' for i in range(expected_subjects)}
+        actual_ids = {subject.asset_id for subject in assembly.subjects}
+        raise ValueError(
+            '主体呈现与当前清单不一致：缺少 ' + ', '.join(sorted(expected_ids - actual_ids))
+            + '；未登记 ' + ', '.join(sorted(actual_ids - expected_ids))
+            + '。不要为通过校验把已在底图中的主体再贴一遍。先 inspect_image 核对当前底图版本，'
+            '再 set_inventory 修订独立主体/底图保留清单，并 select_background 显式选择兼容底图。'
+            '只有符合 background_retained 类型的非证据性主体可转为底图保留；真实照片及研究证据必须保留原像素，'
+            '应先清除底图重复主体并核查，再放独立素材，不能直接删掉证据主体或用生成图代替。'
+        )
     return True
 
 

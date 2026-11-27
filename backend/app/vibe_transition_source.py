@@ -20,8 +20,28 @@ def source(project, shot_id):
                 duration=previous.get('duration'),sha256=p._stream_hash(path,512*1024**2)),path
 
 def validate(project,shot_id,dependency):
-    if dependency is not None and source(project,shot_id)[0]!=dependency:
-        raise HTTPException(409,'上一镜采用画面或时长已变化，请重新生成本镜入场转场；已有素材保留')
+    if dependency is None:
+        return
+    current = source(project,shot_id)[0]
+    if current != dependency:
+        from . import vibe_preview as p
+        record = p._read_json(p._safe(project,project/'record.json',file=True),32*1024**2)
+        shots = record.get('shots', [])
+        index = next((i for i, shot in enumerate(shots) if shot.get('id') == shot_id), -1)
+        target = f'第 {index+1:02d} 镜' if index >= 0 else f'镜头 {shot_id}'
+        previous = f'第 {index:02d} 镜' if index > 0 else '上一镜'
+        if current.get('shot_id') != dependency.get('shot_id') or current.get('first_shot') != dependency.get('first_shot'):
+            reason = '前序镜头顺序已变化'
+        else:
+            changes = []
+            if current.get('kind') != dependency.get('kind') or current.get('sha256') != dependency.get('sha256'):
+                changes.append('采用画面')
+            if current.get('duration') != dependency.get('duration'):
+                changes.append('时长')
+            reason = f'{previous}的{"及".join(changes) or "转场依赖"}已变化'
+        raise HTTPException(409,
+            f'{target}入场转场已失效：{reason}。请在{target}按原转场样式和时长重新生成本地预览并采用，再导出；'
+            '无需重跑云端模型，已有素材和旧版本保留')
 
 def extract(project,shot_id,destination,size,dependency):
     from .pipeline import ffmpeg_binary

@@ -457,6 +457,8 @@ class JobStore:
         user_id: int | None = None,
         page: int = 1,
         page_size: int = 5,
+        search: str = '',
+        kind: str = 'all',
     ) -> dict[str, Any]:
         safe_page = max(1, page)
         safe_page_size = max(1, min(100, page_size))
@@ -464,6 +466,15 @@ class JobStore:
             jobs = list(self._jobs.values())
             if user_id is not None:
                 jobs = [job for job in jobs if job.user_id == user_id]
+            query = search.strip().casefold()
+            def matches(job):
+                request = job.request or {}
+                category = ('subtitle' if request.get('subtitle_only') else
+                            'audio' if request.get('module1_only') else
+                            'dynamic' if request.get('dynamic_video') else 'video')
+                return (kind == 'all' or category == kind) and (
+                    not query or query in str(request.get('project_name') or job.id).casefold())
+            jobs = [job for job in jobs if matches(job)]
             jobs = sorted(jobs, key=lambda job: job.created_at, reverse=True)
             total = len(jobs)
             total_pages = max(1, (total + safe_page_size - 1) // safe_page_size)
@@ -1735,6 +1746,8 @@ def run_command(
                 fatal_error = line.strip()
             if "[CLOUD_LOGIN_REQUIRED]" in line:
                 fatal_error = "[CLOUD_LOGIN_REQUIRED] 登录已过期，请重新登录。当前批次已暂停，已完成图片和剩余任务已保留。"
+            if "[REFERENCE_SELECTION_ERROR]" in line and not line.lstrip().startswith(('raise ', 'f\"', "f'")):
+                fatal_error = line[line.index('[REFERENCE_SELECTION_ERROR]'):].strip()
         return_code = process.wait()
     finally:
         store.detach_process(job, process)
@@ -2547,7 +2560,7 @@ def render_semantic_visual_video(
             poster_env["USER_PROTAGONIST_REFERENCE_IMAGE_PATH"] = reference_images[0]
             store.log(
                 job,
-                f"已载入 {len(reference_images)} 张参考素材及用途说明：Agent 2 按镜头选图，单镜头最多3张，无关素材不提交。",
+                f"已载入 {len(reference_images)} 张参考素材及用途说明：Agent 2 按镜头选图，主动选图与自动补图合计最多8张，无关素材不提交。",
             )
         story_environment_prompt = str(request.get("story_environment_prompt") or "").strip()
         if story_environment_prompt:
@@ -3425,7 +3438,7 @@ def sync_step_audio_snapshot(job: Job) -> Path:
         _archive_uploaded_audio_segments(job, audio, subtitle, segment_archive)
     if segment_archive.is_dir() and (segment_archive / "manifest.json").is_file():
         shutil.copytree(segment_archive, other_dir / "tts_segments", dirs_exist_ok=True)
-    if str(job.request.get("tts_engine") or "indextts25") in {"indextts2", "indextts25"} and job.user_id is not None:
+    if str(job.request.get("tts_engine") or "indextts25") in {"indextts2", "indextts25", "drama3"} and job.user_id is not None:
         try:
             from .indextts25_local import load_indextts25_config, resolve_voice_reference
             voice = resolve_voice_reference(
@@ -3955,7 +3968,7 @@ def organize_project_output(job: Job, request: dict[str, Any]) -> Path:
         segment_archive = JOBS_DIR / job.id / "artifacts" / "tts_segments"
         if segment_archive.is_dir() and (segment_archive / "manifest.json").is_file():
             shutil.copytree(segment_archive, other_dir / "tts_segments", dirs_exist_ok=True)
-        if str(request.get("tts_engine") or "indextts25") in {"indextts2", "indextts25"} and job.user_id is not None:
+        if str(request.get("tts_engine") or "indextts25") in {"indextts2", "indextts25", "drama3"} and job.user_id is not None:
             try:
                 from .indextts25_local import load_indextts25_config, resolve_voice_reference
                 config = load_indextts25_config()
@@ -4784,12 +4797,14 @@ def run_pipeline(job: Job, store: JobStore, *, resume: bool = False) -> None:
             tts_engine = "indextts25"
             request["tts_engine"] = "indextts25"
             store.log(job, "历史任务的 IndexTTS2 本地引擎已自动迁移为 IndexTTS-2.5")
-        if tts_engine not in {"indextts25", "cluster", "qwen"}:
+        if tts_engine not in {"indextts25", "cluster", "qwen", "drama3"}:
             tts_engine = "indextts25"
         if tts_engine == "cluster":
             store.log(job, "模块 1：使用集群 GPU 加速配音，通过 cloud-api 提交、轮询并下载分块 WAV")
         elif tts_engine == "qwen":
             store.log(job, "模块 1：使用 Qwen-TTS 云端配音，逐句下载并合并本地 WAV")
+        elif tts_engine == "drama3":
+            store.log(job, "模块 1：Drama 3 本地试验配音 · Built with Fish Audio")
         elif tts_engine == "indextts25":
             store.log(job, "模块 1：使用官方 IndexTTS-2.5 本地 GPU 配音")
         else:
@@ -4840,6 +4855,8 @@ def run_pipeline(job: Job, store: JobStore, *, resume: bool = False) -> None:
                 "--segment-archive-dir",
                 str(JOBS_DIR / job.id / "artifacts" / "tts_segments"),
             ]
+            if tts_engine == 'drama3':
+                tts_command.extend(['--drama3-reference-text', str(request.get('drama3_reference_text') or '')])
             if job.user_id is not None:
                 tts_command.extend(["--user-id", str(job.user_id)])
             tts_command.extend(

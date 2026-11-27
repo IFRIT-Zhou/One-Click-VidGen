@@ -1,9 +1,9 @@
 <script setup>
 import {computed,ref,watch,nextTick,onMounted,onUnmounted} from 'vue'
-import {requestJSON} from '../api'
+import {requestJSON, api} from '../api'
 import {sceneReferenceReadiness} from '../sceneReferenceReadiness'
 import {visualPlaybackRange,previewRate} from '../motionTimeline'
-import { ICAN_SIZES, imageSize, imageQualityLabel, imageQualityHint } from '../icanImageSizes'
+import { ICAN_SIZES, imageSize, imageChoice, imageQualityLabel, imageQualityHint } from '../icanImageSizes'
 import ParameterReview from './ParameterReview.vue'
 import VideoShotNavigator from './VideoShotNavigator.vue'
 import ShotVideoOptions from './ShotVideoOptions.vue'
@@ -545,11 +545,26 @@ async function saveImageRoute(selection){
   emit('image-route-applied',updated.id)
  }catch(e){if(e.status===401)requestCloudLogin();throw e}
 }
+const autoAppliedRoute=ref('')
+watch(()=>project.value?.id,()=>{autoAppliedRoute.value=''})
+async function applyDefaultImageRoute(){
+ // A project that never chose an image route uses the user's saved default (接口与服务), if any.
+ const status=await call('/'+project.value.id+'/image-route-status')
+ if(status.chosen)return
+ const preference=await api.imageRouteDefault().catch(()=>null)
+ const chosen=preference?.mode==='default'&&preference.selection
+ if(!chosen)return
+ const selection={...chosen}
+ if(selection.channel==='ican')selection.size=imageSize(project.value.settings?.ratio||'16:9',imageChoice(selection.size)?.quality||'2.5K')
+ await saveImageRoute({...selection,from_default:true})
+ autoAppliedRoute.value=imageRouteLabel(imageRouteSelection(project.value.creation_parameters||{}),project.value.creation_parameters?.image_profile_snapshot)
+}
 async function ensureImageRoute(){
  // Wait for the project picker to mount after navigation before any paid action.
  await nextTick()
  if(!imageRouteEditor.value)throw new Error('出图配置尚未载入，请稍后重试')
  await imageRouteEditor.value.ensureSaved()
+ await applyDefaultImageRoute()
 }
 async function changeLanguageRoute(event){
  const route=event.target.value
@@ -580,6 +595,12 @@ function previewSides(left,right){
 function openBoundaryEditor(mode){stopBoundaryPreview();mode=mode||(selected.value<project.value.shots.length-1?'boundary':'split');boundaryEditor.value={open:true,mode};if(mode==='boundary')boundary.value=selectedShot.value.slide_ids.length;else if(mode==='split')boundary.value=Math.min(Math.max(1,Number(boundary.value)||1),Math.max(1,(selectedShot.value?.slide_ids?.length||1)-1))}
 async function repairDesigns(){if(!confirm('保留当前字幕分组，仅更新受影响镜头的设计，会调用语言 API。继续？'))return;closeBoundaryEditor();await run(async()=>{if(dirty.value)await save();project.value=await call('/'+project.value.id+'/plan?repair_only=true','POST')})}
 async function confirmDesign(){if(!confirm('确认本镜的核心图、动态表达与视频提示词已检查完毕并沿用？此操作不生成、不扣费。'))return;await run(async()=>{if(dirty.value)await save();project.value=await call('/'+project.value.id+'/design/confirm','POST',{revision:project.value.revision,shot_id:selectedShot.value.id})})}
+async function confirmVibeDesign(){
+ if(!selectedShot.value?.design_needs_review)return true
+ const shotId=selectedShot.value.id
+ await confirmDesign()
+ return selectedShot.value?.id===shotId&&!selectedShot.value.design_needs_review
+}
 async function undoStructure(){if(!confirm('撤回最近一次结构调整，恢复调整前的镜头与提示词；当前未保存修改会被放弃。继续？'))return;await run(async()=>{project.value=await call('/'+project.value.id+'/structure/undo','POST',{revision:project.value.revision});dirty.value=false;sessionStorage.removeItem(draftKey(project.value.id));selected.value=Math.min(selected.value,project.value.shots.length-1);closeBoundaryEditor()})}
 function closeBoundaryEditor(){stopBoundaryPreview();boundaryEditor.value.open=false}
 function stopBoundaryPreview(){
@@ -665,12 +686,11 @@ function toggleSceneMaterial(asset,id){
 function hydrateRedrawSelection(shot){
  if(!shot)return
  const saved=shot.redraw_selection
- const known=new Set(redrawReferenceGallery.value.map(asset=>String(asset.id)))
  const defaults=Array.isArray(saved?.reference_ids)?saved.reference_ids:(shot.reference_ids||shot.reference_image_ids||[])
- redrawReferenceIds.value=defaults.map(String).filter(id=>known.has(id)).slice(0,8)
+ redrawReferenceIds.value=defaults.map(String)
  useCurrentReference.value=Boolean(saved?.use_current_image)
  useSceneReference.value=saved?.use_scene_reference!==false
- if(useCurrentReference.value&&redrawReferenceIds.value.length>7)redrawReferenceIds.value=redrawReferenceIds.value.slice(0,7)
+ if(redrawReferenceIds.value.length+Number(useCurrentReference.value)>8)error.value='本镜规划参考图超出重绘上限，请查看全部已选素材并手动取消；未自动截断。'
 }
 function redrawReferenceNumber(id){return redrawReferenceIds.value.indexOf(id)+(useCurrentReference.value?2:1)}
 function toggleRedrawReference(id){const values=redrawReferenceIds.value;if(values.includes(id))redrawReferenceIds.value=values.filter(value=>value!==id);else if(values.length<8-(useCurrentReference.value?1:0))redrawReferenceIds.value=[...values,id];else error.value='每次重绘最多选择 8 张参考图（包含当前画面），可继续上传到素材库。'}
@@ -836,10 +856,12 @@ function deckFollow(event){
  deckPlayingIndex=index
 }
 function toggleDeckAudio(){const audio=sourceAudio.value;if(!audio)return;if(liveWait){endLiveWait(false);return}if(audio.paused){stopMotionPreviewAudio();workspaceElement.value?.querySelectorAll('.motion-detail video, .vibe-detail video').forEach(video=>video.pause());audio.play().catch(()=>{})}else audio.pause()}
-// ---- 联动播放：整段配音播放时，页面里的「分镜效果」跟着播放，分页按这一镜的成片采用方式自动切换 ----
-// 动态视频 → 「动态视频」分页的片段；已采用 / 预留的 Vibe → 「Vibe 动效」分页的视频；静态 → 「静态画面与提示词」分页的核心图。
+// ---- 联动播放：整段配音播放时，页面里的「分镜效果」跟着播放 ----
+// 统一停在「动态视频」分页：动态片段和已采用的 Vibe 动效都在这里播放，静态镜头这里显示核心图，不再来回切换分页。
+// 只有「动态视频」分页不可用时（尚无配音且未到视频阶段），才按成片采用方式退回原来的分页。
 const liveIndex=ref(-1)
-const panelForShot=shot=>!shot?'design':isVibe(shot)||shot.vibe_reserved?'vibe':shot.kind==='video'?'video':'design'
+const shotHasClip=shot=>Boolean(shot&&shot.kind==='video'&&shot.video_status==='completed'&&shot.video)
+const panelForShot=shot=>!shot?'design':(videoStageReady.value||project.value?.audio)?'video':isVibe(shot)||shot.vibe_reserved?'vibe':shot.kind==='video'?'video':'design'
 const liveRange=computed(()=>project.value?.shots?.[liveIndex.value]?visualPlaybackRange(project.value.shots,liveIndex.value,project.value.final_narration?.duration):null)
 function liveTarget(){
  if(selected.value!==liveIndex.value)return null
@@ -875,7 +897,7 @@ watch([selected,productionPanel],()=>nextTick(()=>syncLivePreview(true)))
 const deckLoading=ref(false)
 let liveWait=null,liveGrace=null
 const LIVE_GRACE_MS=300,LIVE_MAX_WAIT_MS=1500
-function liveNeedsWait(){if(productionPanel.value==='design'||selected.value!==liveIndex.value)return false;const video=liveTarget();return !video||video.readyState<3}
+function liveNeedsWait(){if(productionPanel.value==='design'||selected.value!==liveIndex.value)return false;if(productionPanel.value==='video'&&!shotHasClip(project.value?.shots?.[liveIndex.value]))return false;const video=liveTarget();return !video||video.readyState<3}
 function endLiveWait(resume){
  clearTimeout(liveGrace);liveGrace=null
  if(!liveWait)return
@@ -898,10 +920,12 @@ function beginLiveWait(){
 }
 const livePrefetch=typeof document!=='undefined'?document.createElement('video'):null
 if(livePrefetch){livePrefetch.preload='auto';livePrefetch.muted=true}
+let livePrefetchImage=''
 function prefetchNextShot(time){
  const shots=project.value?.shots||[],index=liveIndex.value,next=shots[index+1],range=liveRange.value
  if(!livePrefetch||!next||!range||range.end-time>3)return
- if(next.kind!=='video'||next.video_status!=='completed'||next.vibe_reserved||isVibe(next))return
+ // 已采用的 Vibe 动效也是「动态视频」分页里的片段，一起预读；静态镜头预读核心图。
+ if(!shotHasClip(next)){if(next.image&&typeof Image!=='undefined'){const src=imageUrl(next);if(livePrefetchImage!==src){livePrefetchImage=src;new Image().src=src}}return}
  const url=videoUrl(next)
  if(livePrefetch.dataset.url!==url){livePrefetch.dataset.url=url;livePrefetch.src=url;livePrefetch.load()}
 }
@@ -965,6 +989,7 @@ let deckObserver=null
 watch(deckElement,el=>{deckObserver?.disconnect();deckObserver=null;if(!el||typeof ResizeObserver==='undefined')return;const root=el.closest('.dv-root');const update=()=>root?.style.setProperty('--dv-top',Math.ceil(el.getBoundingClientRect().height)+16+'px');deckObserver=new ResizeObserver(update);deckObserver.observe(el);update()})
 onUnmounted(()=>deckObserver?.disconnect())
 const projectSettingsOpen=ref(''),projectSettingsBody=ref(null)
+const videoChannelLabel=computed(()=>project.value?.creation_parameters?.video_generation_backend==='cloud_h3'?'集群 H3':localVideo.value?(project.value.creation_parameters?.comfyui_profile_id?.startsWith('ocv-h3-')?'OCV 内置 ComfyUI':'外部 ComfyUI'):'视频 API')
 const projectImageRouteSummary=computed(()=>imageRouteLabel(imageRouteSelection(project.value?.creation_parameters||{}),project.value?.creation_parameters?.image_profile_snapshot)||'未设置')
 async function openProjectSettings(section){projectSettingsOpen.value=section;await nextTick();projectSettingsBody.value?.querySelector('[data-settings-section="'+section+'"]')?.scrollIntoView({block:'start'})}
 watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=>{if(pending&&pending===id)openProjectSettings('image')},{immediate:true})
@@ -1071,6 +1096,7 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
      <template v-if="videoStageReady&&dynamicShots.length">    <button v-if="videoRunning" type="button" class="primary-btn" :disabled="busy||project.status==='video_stopping'" @click="stopVideos">{{project.status==='video_stopping'?'正在停止…':'停止生成'}}</button>
    <template v-else><button type="button" class="primary-btn" data-action="regenerate-videos" :disabled="busy||videoRunning||!modelShots.length" @click="regenerateAllVideos">全部重新生成（{{modelShots.length}}）</button><button type="button" class="primary-btn" :disabled="busy||!pendingVideos.length" @click="generateVideos(pendingVideos)">生成全部未完成（{{pendingVideos.length}}）</button></template></template>
      <button v-if="videoStageReady" type="button" class="primary-btn" data-action="enter-export" :disabled="!allVideosReady||videoRunning||Boolean(project.video_waiting_queue?.length)" :title="allVideosReady?'':'全部镜头就绪、处理完 Vibe 预留和待确认设计后可进入'" @click="view='export'">下一步：合成与导出 →</button>
+     <div v-if="project.shots.some(shot=>shot.design_needs_review)" class="studio-notice" role="alert"><strong>导出前需确认以下镜头的修改：</strong><button v-for="item in project.shots.map((shot,index)=>({shot,index})).filter(item=>item.shot.design_needs_review)" :key="item.shot.id" type="button" class="design-confirm-attention" @click="selected=item.index;productionPanel='design';view='motions'">第 {{String(item.index+1).padStart(2,'0')}} 镜 · 前往确认</button><p>已有素材保留；确认沿用不生成、不扣费。全部确认后，其他素材也就绪时即可导出。</p></div>
     </div>
    </section>
   </div>
@@ -1092,6 +1118,14 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
   <div v-if="project.shots.length" class="dv-grid">
    <VideoShotNavigator :shots="project.shots" :selected="selected" :image-url="imageUrl" :has-warning="shotHasPromptWarning" :scene-assets="sceneAssets" :vibe-tasks="vibeTasks" :vibe-recommendations="vibeRecommendations" :duration-issues="durationIssueById" motion :status-label="videoStatusLabel" @select="selected=$event;boundary=1;closeBoundaryEditor()" />
    <div class="dv-center">
+   <section class="dv-project-strip" aria-label="项目设置（影响之后的生成，已有素材保留）">
+    <b title="影响之后的生成，已有素材保留">项目设置</b>
+    <span v-if="videoStageReady&&modelShots.length" class="dv-chip"><small>视频</small><span :title="'视频默认通道：'+videoChannelLabel">{{videoChannelLabel}}</span><button type="button" class="dv-link" :disabled="busy||videoRunning" aria-label="修改视频默认通道" @click="openClassicEditor">修改</button></span>
+    <span class="dv-chip"><small>出图</small><span :title="'本项目出图：'+projectImageRouteSummary">{{projectImageRouteSummary}}</span><button type="button" class="dv-link" aria-label="修改本项目出图" @click="openProjectSettings('image')">修改</button></span>
+    <span v-if="dynamicShots.length" class="dv-chip"><small>动态</small><span :title="'动态视频：'+videoRouteMix">{{videoRouteMix}}</span></span>
+    <span class="dv-chip"><small>规划</small><span :title="'规划渠道：'+(projectLanguageCloud?'云端语言模型号池':'个人 API 配置')">{{projectLanguageCloud?'云端语言模型号池':'个人 API 配置'}}</span><button type="button" class="dv-link" aria-label="修改规划渠道" @click="openProjectSettings('language')">修改</button></span>
+    <button type="button" class="dv-corner-btn" :disabled="busy||!canEditStructure" @click="openProjectSettings('language')">重新规划全部画面…</button>
+   </section>
    <header v-if="selectedShot" class="dv-head">
     <div class="dv-nav"><button type="button" :disabled="selected<=0" aria-label="上一个镜头" @click="moveShot(-1)">←</button><button type="button" :disabled="selected<0||selected>=project.shots.length-1" aria-label="下一个镜头" @click="moveShot(1)">→</button></div>
     <div class="dv-where"><template v-if="selected>=0"><b>第 {{String(selected+1).padStart(2,'0')}} 镜</b><span>/ {{project.shots.length}}</span><small>{{Number(selectedShot.start).toFixed(1)}}–{{Number(selectedShot.end).toFixed(1)}} 秒 · 使用 {{selectedShot.duration}} 秒<template v-if="selectedShot.kind==='video'"> · 请求 {{requestedSeconds(selectedShot)}} 秒</template></small></template><template v-else><b>场景 {{-selected}}</b><small>场景参考 · 不占视频时长</small></template></div>
@@ -1160,11 +1194,12 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
     </article>
 
 <article v-if="selectedShot&&selected>=0&&project.audio" v-show="productionPanel==='vibe'" class="video-detail vibe-detail">
+<div v-if="selectedShot.design_needs_review" class="studio-notice" role="alert"><strong>本镜修改尚未确认，因此暂不能采用动效或导出项目。</strong><p>这不是旧云端任务失败导致的；检查当前画面与提示词后，可在这里直接确认。已有转场预览保留，不会重新生成或扣费。</p><button type="button" class="design-confirm-attention" :disabled="busy||imageAssetRunning(selectedShot)||shotRenderLocked(selectedShot)" @click="confirmDesign">确认本镜修改，解锁采用与导出</button></div>
 <div class="shot-local-navigation"><strong>镜头 {{String(selected+1).padStart(2,'0')}} · Vibe 动效</strong><span>两镜并行设计 · 单路本地渲染</span></div>
-       <ShotVibePreview ref="vibePanel" v-if="project.audio" :key="vibePreviewKey" :project-id="project.id" :shot-id="selectedShot.id" :image-src="selectedShot.image?imageUrl(selectedShot):''" :revision="project.revision" :number="selected+1" :duration="Number(selectedShot.duration)" :active="productionPanel==='vibe'" :unsaved="dirty" :ready="!!selectedShot.image&&selectedShot.image_status==='completed'" :reserved="!!selectedShot.vibe_reserved" :reserve-locked="busy||imageAssetRunning(selectedShot)||!['storyboard_review','generation_ready','image_review','video_generation_ready','video_review','completed','export_failed'].includes(project.status)" :adopted="isVibe(selectedShot)?selectedShot.video_request.preview_id:''" :recommendation="vibeRecommendations[selectedShot.id]" :design-locked="busy||imageAssetRunning(selectedShot)" :edit-locked="busy||shotRenderLocked(selectedShot)||selectedShot.design_needs_review||!['image_review','video_generation_ready','video_generating','video_review','completed','export_failed'].includes(project.status)" @update="acceptVibeUpdate"><template #narration><div class="shot-subtitles"><strong>本镜文案</strong><p v-for="id in selectedShot.slide_ids" :key="id">{{scenesById[id]?.text}}</p></div></template></ShotVibePreview>
+       <ShotVibePreview ref="vibePanel" v-if="project.audio" :key="vibePreviewKey" :project-id="project.id" :shot-id="selectedShot.id" :image-src="selectedShot.image?imageUrl(selectedShot):''" :before-adopt="confirmVibeDesign" :revision="project.revision" :number="selected+1" :duration="Number(selectedShot.duration)" :active="productionPanel==='vibe'" :unsaved="dirty" :ready="!!selectedShot.image&&selectedShot.image_status==='completed'" :reserved="!!selectedShot.vibe_reserved" :reserve-locked="busy||imageAssetRunning(selectedShot)||!['storyboard_review','generation_ready','image_review','video_generation_ready','video_review','completed','export_failed'].includes(project.status)" :adopted="isVibe(selectedShot)?selectedShot.video_request.preview_id:''" :recommendation="vibeRecommendations[selectedShot.id]" :design-locked="busy||imageAssetRunning(selectedShot)" :edit-locked="busy||shotRenderLocked(selectedShot)||!['image_review','video_generation_ready','video_generating','video_review','completed','export_failed'].includes(project.status)" @update="acceptVibeUpdate"><template #narration><div class="shot-subtitles"><strong>本镜文案</strong><p v-for="id in selectedShot.slide_ids" :key="id">{{scenesById[id]?.text}}</p></div></template></ShotVibePreview>
 </article>
    <div v-if="selected>=0&&selectedShot&&!isVibe(selectedShot)&&needsAutoSplit(selectedShot,selectedSplitMaximum)" class="auto-split-notice"><div><strong>本镜超过 {{selectedSplitMaximum}} 秒</strong><p>可拆分本镜或连同前后动态镜头重规划；也可单独更换支持该时长的生成通道。</p></div><button type="button" :disabled="!canEditStructure" @click="openAutoSplit()">自动拆分并重规划</button></div>
-   <template v-if="selected>=0&&selectedShot&&productionPanel==='design'"><div class="structure-toolbar"><strong>局部返修</strong><button type="button" :disabled="!canEditStructure||selected===0" @click="selected-=1;openBoundaryEditor('boundary')">与上一镜调整字幕</button><button type="button" :disabled="!canEditStructure||selected===project.shots.length-1" @click="openBoundaryEditor('boundary')">与下一镜调整字幕</button><button type="button" :disabled="!canEditStructure||selectedShot.slide_ids.length<2" @click="openBoundaryEditor('split')">拆分 / 新增分镜</button><button v-if="project.structure_history?.length" type="button" :disabled="!canEditStructure||videoRunning||Boolean(project.video_waiting_queue?.length)" @click="undoStructure">撤回结构调整</button><button v-if="shotEditingStage&&selectedShot.design_needs_review" type="button" :disabled="busy||imageEditRunning" @click="confirmDesign">确认本镜修改</button><span v-else-if="selectedShot.design_review_confirmed" class="muted">修改已确认</span></div></template>
+   <template v-if="selected>=0&&selectedShot&&productionPanel==='design'"><div class="structure-toolbar"><strong>局部返修</strong><button type="button" :disabled="!canEditStructure||selected===0" @click="selected-=1;openBoundaryEditor('boundary')">与上一镜调整字幕</button><button type="button" :disabled="!canEditStructure||selected===project.shots.length-1" @click="openBoundaryEditor('boundary')">与下一镜调整字幕</button><button type="button" :disabled="!canEditStructure||selectedShot.slide_ids.length<2" @click="openBoundaryEditor('split')">拆分 / 新增分镜</button><button v-if="project.structure_history?.length" type="button" :disabled="!canEditStructure||videoRunning||Boolean(project.video_waiting_queue?.length)" @click="undoStructure">撤回结构调整</button><button v-if="shotEditingStage&&selectedShot.design_needs_review" class="design-confirm-attention" type="button" :disabled="busy||imageEditRunning" @click="confirmDesign">确认本镜修改</button><span v-else-if="selectedShot.design_review_confirmed" class="muted">修改已确认</span></div></template>
    <div v-for="{shot,i} in storyboardRows" :key="shot.id" :data-design-shot="shot.id" v-show="i===selected&&productionPanel==='design'" class="video-detail">
     <div class="shot-local-navigation"><strong>{{i<0?'场景 '+(-i):'镜头 '+String(i+1).padStart(2,'0')}} <span v-if="i>=0">/ {{project.shots.length}}</span></strong><div v-if="i>=0"><button :disabled="selected===0" @click="moveShot(-1)" aria-label="上一个镜头">← 上一镜</button><button :disabled="selected===project.shots.length-1" @click="moveShot(1)" aria-label="下一个镜头">下一镜 →</button></div></div>
     <p v-if="i>=0&&storyboardLocked" class="readonly-stage-note">{{shotEditingStage?'字幕分组与时长已经确认；你仍可切换动静态、修改本镜提示词、重绘或替换图片。切换类型自动保存，不会重新生成图片。':'本阶段已经确认，以下内容仅供回顾，不会提供修改入口。'}}</p>
@@ -1196,9 +1231,9 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
       <template #logs><div v-if="i===selected" class="video-logs" role="log" aria-live="polite"><div v-for="(line,index) in project.logs" :key="index">{{line}}</div><p v-if="!project.logs.length">暂无任务日志</p></div></template>
      </WorkspacePanels>
     </div>
-    <details class="shot-design-references">
+    <details class="shot-design-references" open>
      <summary>{{i<0?'场景参考素材':'本镜参考素材'}} <span>规划参考图与场景设置</span></summary>
-     <fieldset :disabled="busy||['planning','stopping'].includes(project.status)">
+     <fieldset>
       <ShotReferencePreview :shot="shot" :references="project.references||[]" :redraw-references="project.redraw_references||[]" :scene="sceneAssetFor(shot)" :scene-enabled="sceneReferencesEnabled" :reference-url="redrawReferenceUrl" :image-url="imageUrl" :continuity="project.image_continuity?.[shot.id]" :shots="project.shots" />
       <div v-if="sceneAssetFor(shot)" class="shot-scene-reference">
        <img v-if="sceneAssetFor(shot).image_status==='completed'" :src="imageUrl(sceneAssetFor(shot))" :alt="sceneAssetFor(shot).name||'场景参考'">
@@ -1241,7 +1276,7 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
     </section>
     <section v-if="!storyboardLocked&&!['planning','stopping'].includes(project.status)&&(project.manual_groups?.length||shot.design_needs_review||shot.previous_designs?.length)" class="video-actions">
      <span v-if="project.manual_groups?.length" class="muted">手动字幕分组已锁定，重新规划也会保留。</span>
-     <template v-if="shot.design_needs_review"><p>字幕范围已调整，原提示词保留为草稿，请按新字幕更新设计，或检查修改后确认沿用。</p><button :disabled="busy" @click="repairDesigns">只更新受影响镜头设计</button><button :disabled="busy" @click="confirmDesign">确认沿用当前设计</button></template>
+     <template v-if="shot.design_needs_review"><p>字幕范围已调整，原提示词保留为草稿，请按新字幕更新设计，或检查修改后确认沿用。</p><button :disabled="busy" @click="repairDesigns">只更新受影响镜头设计</button><button class="design-confirm-attention" :disabled="busy" @click="confirmDesign">确认沿用当前设计</button></template>
      <details v-if="shot.previous_designs?.length"><summary>查看调整前的设计</summary><article v-for="(old,index) in shot.previous_designs" :key="index"><b>{{old.intent}}</b><p>{{old.action}}</p><p>{{old.image_prompt}}</p><p>{{old.video_prompt}}</p></article></details>
     </section>
     <div v-if="i>=0&&canEditStructure" class="video-actions"><button v-if="!storyboardLocked" class="primary-btn" :disabled="busy||!dirty||['planning','stopping'].includes(project.status)" @click="run(save)">保存镜头修改</button><button :disabled="busy||(shot.slide_ids.length<2&&i===project.shots.length-1)||['planning','stopping'].includes(project.status)" @click="openBoundaryEditor()">调整分镜…</button><button v-if="!storyboardLocked&&project.structure_history?.length" :disabled="busy||['planning','stopping'].includes(project.status)" @click="undoStructure">撤回结构调整</button><button :disabled="busy||shot.slide_ids.length<2||['planning','stopping'].includes(project.status)" @click="openBoundaryEditor('split')">新增分镜（选择字幕切口）</button><button :disabled="busy||project.shots.length<2||['planning','stopping'].includes(project.status)" @click="structure('delete')">删除画面并合并字幕</button></div>
@@ -1249,18 +1284,6 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
     <p v-if="structureFeedback && project.duration_check" class="studio-notice" role="status">{{project.duration_check.passed?'拆分后时长复核通过：全部动态镜头均在各自通道时限内。检查并确认变更镜头的设计后即可继续生成。':'时长复核：'+project.duration_check.blockers.map(item=>'第 '+item.index+' 镜：'+item.message).join('；')}}</p>
    </div>
    </div>
-   <aside class="dv-aside" aria-label="本镜文案与项目设置">
-    <section class="dv-card dv-project-settings">
-     <header><b>项目设置</b><small>影响之后的生成，已有素材保留</small></header>
-     <dl>
-      <template v-if="videoStageReady&&modelShots.length"><dt>视频默认通道</dt><dd><span>{{project.creation_parameters?.video_generation_backend==='cloud_h3'?'集群 H3':localVideo?(project.creation_parameters.comfyui_profile_id?.startsWith('ocv-h3-')?'OCV 内置 ComfyUI':'外部 ComfyUI'):'视频 API'}}</span><button type="button" class="dv-link" :disabled="busy||videoRunning" @click="openClassicEditor">修改</button></dd></template>
-      <dt>本项目出图</dt><dd><span>{{projectImageRouteSummary}}</span><button type="button" class="dv-link" @click="openProjectSettings('image')">修改</button></dd>
-      <template v-if="dynamicShots.length"><dt>动态视频</dt><dd><span>{{videoRouteMix}}</span></dd></template>
-      <dt>规划渠道</dt><dd><span>{{projectLanguageCloud?'云端语言模型号池':'个人 API 配置'}}</span><button type="button" class="dv-link" @click="openProjectSettings('language')">修改</button></dd>
-     </dl>
-    </section>
-    <div class="dv-corner"><button type="button" class="dv-corner-btn" :disabled="busy||!canEditStructure" @click="openProjectSettings('language')">重新规划全部画面…</button></div>
-   </aside>
   </div>
  </section>
  <div v-if="project" v-show="projectSettingsOpen" class="dv-settings-overlay" @click.self="projectSettingsOpen=''">
@@ -1268,7 +1291,7 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
    <header><div><b>项目设置</b><small>只影响这个动态视频项目之后的规划和生成；已有配音、图片和视频保留。</small></div><button type="button" aria-label="关闭项目设置" @click="projectSettingsOpen=''">×</button></header>
    <div ref="projectSettingsBody" class="dv-settings-body">
     <div data-settings-section="image">
- <ProjectImageRoute v-if="project" ref="imageRouteEditor" :project="project" :pending="props.pendingImageRoute" :disabled="busy||!canEditStructure||videoRunning" :save-route="saveImageRoute" />
+ <ProjectImageRoute v-if="project" ref="imageRouteEditor" :project="project" :pending="props.pendingImageRoute" :disabled="busy||!canEditStructure||videoRunning" :save-route="saveImageRoute" :auto-applied="autoAppliedRoute" />
     </div>
     <div data-settings-section="language">
  <section v-if="project" class="language-presets project-language-route">
@@ -1337,6 +1360,10 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
  </Teleport>
 </template>
 <style scoped>
+.video-workspace button.design-confirm-attention{border:1px solid var(--warning,#d6bc87);border-left:3px solid var(--warning,#d6bc87);background:color-mix(in srgb,var(--warning,#d6bc87) 18%,var(--panel,#1e2625));color:var(--warning,#d6bc87);font-weight:700}
+.video-workspace button.design-confirm-attention:hover:not(:disabled){background:color-mix(in srgb,var(--warning,#d6bc87) 28%,var(--panel,#1e2625))}
+.video-workspace button.design-confirm-attention:focus-visible{outline:2px solid var(--warning,#d6bc87);outline-offset:3px}
+.video-workspace button.design-confirm-attention:disabled{opacity:.45;cursor:not-allowed}
 .adoption-selector{display:flex;align-items:center;gap:8px;font-size:13px}.adoption-selector select{min-width:130px;padding:8px 10px}.vibe-detail>.shot-subtitles{margin:16px 0}.vibe-detail .shot-local-navigation span{font-size:12px;color:var(--muted)}
 .shot-design-references{padding:13px 15px;border:1px solid var(--border,#35423f);border-radius:10px;margin:0 0 16px}.shot-design-references>summary{cursor:pointer;font-size:13px;font-weight:650}.shot-design-references>summary span{font-weight:400;font-size:12px;color:var(--muted,#aab8b3);margin-left:10px}.shot-design-references[open]>summary{margin-bottom:14px}.shot-design-references :deep(.planned-references){margin-bottom:0}.shot-design-references .shot-scene-reference{margin:12px 0 0}@media(max-width:600px){.shot-design-references>summary span{display:block;margin:6px 0 0}}
 .motion-detail .motion-preview{display:block;margin:0}.motion-detail .motion-preview video{max-height:min(48vh,480px);margin:0}.motion-result-image{position:relative;border-radius:12px;overflow:hidden}.video-workspace .motion-result-image img{display:block;max-height:min(48vh,480px);width:100%;object-fit:contain}.motion-image-caption{display:block;padding:8px 12px;font-size:12px;color:var(--muted,#aab8b3);background:var(--panel,#1e2625)}.motion-result-placeholder{display:grid;place-items:center;min-height:190px;padding:24px;border:1px dashed var(--border,#35423f);border-radius:12px;color:var(--muted,#aab8b3);text-align:center;line-height:1.7}.motion-secondary-tools{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap}.motion-secondary-tools .motion-upload-button{margin-left:auto}.motion-generation-settings{padding:13px 15px;border:1px solid var(--border,#35423f);border-radius:10px;margin:16px 0}.motion-generation-settings>summary{cursor:pointer;font-size:13px;font-weight:650}.motion-generation-settings>summary span{font-size:12px;font-weight:400;margin-left:10px;color:var(--muted,#aab8b3)}.motion-generation-settings[open]>summary{margin-bottom:14px}.motion-result-log{margin-bottom:0!important}.motion-core-reference{margin-top:14px}.motion-secondary-tools .motion-download{margin:0}@media(max-width:600px){.motion-secondary-tools{align-items:flex-start}.motion-secondary-tools .motion-upload-button{margin-left:0}.motion-detail .motion-preview video{min-height:140px}.motion-generation-settings>summary span{display:block;margin:6px 0 0}}
@@ -1483,13 +1510,16 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
 .video-workspace .dv-used{color:var(--ocv-accent,#81d9bd);background:color-mix(in srgb,var(--ocv-accent,#81d9bd) 13%,transparent);font-weight:500}
 .dv-center .shot-local-navigation{display:none}
 .dv-center .video-detail{padding:16px}
-.dv-aside{display:grid;gap:12px;min-width:0}
 .dv-card{border:1px solid var(--dv-line);border-radius:12px;background:var(--ocv-panel,#1e2625);padding:14px 16px;min-width:0}
 .dv-card>header{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:10px}.dv-card>header small{color:var(--ocv-muted,#aab8b3);font-size:12px}
 .dv-script{margin:0 0 6px;font-size:14px;line-height:1.8}
 .dv-project-settings dl{display:grid;grid-template-columns:auto 1fr;gap:8px 12px;margin:0;font-size:13px}.dv-project-settings dt{color:var(--ocv-muted,#aab8b3)}.dv-project-settings dd{margin:0;display:flex;gap:8px;justify-content:space-between;align-items:baseline;min-width:0}.dv-project-settings dd span{overflow-wrap:anywhere}
 .video-workspace .dv-link{background:none;border:0;padding:0;min-height:0;color:var(--ocv-accent,#81d9bd);cursor:pointer;font-size:12px;white-space:nowrap}.dv-link:hover:not(:disabled){text-decoration:underline;text-underline-offset:3px}.dv-link:disabled{opacity:.45}
-.dv-corner{display:flex;justify-content:flex-end;padding:0 4px}
+.dv-project-strip{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;padding:6px 10px;border:1px solid var(--dv-line);border-radius:10px;background:color-mix(in srgb,var(--ocv-panel,#1e2625) 70%,transparent);font-size:12px;min-width:0}
+.dv-project-strip>b{font-size:12px;color:var(--ocv-muted,#aab8b3);font-weight:600}
+.dv-chip{display:inline-flex;align-items:baseline;gap:6px;min-width:0;max-width:min(360px,100%);padding:3px 9px;border-radius:999px;background:color-mix(in srgb,var(--ocv-bg,#141918) 55%,transparent)}
+.dv-chip>small{color:var(--ocv-muted,#aab8b3);font-size:11px;flex:0 0 auto}.dv-chip>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dv-chip>.dv-link{flex:0 0 auto}
+.dv-project-strip>.dv-corner-btn{margin-left:auto}
 .video-workspace .dv-corner-btn{background:none;border:0;padding:4px 0;min-height:0;font-size:12px;color:var(--ocv-muted,#aab8b3);cursor:pointer}.video-workspace .dv-corner-btn:hover:not(:disabled){color:var(--ocv-accent,#81d9bd);text-decoration:underline;text-underline-offset:3px}.dv-corner-btn:disabled{opacity:.4}
 .dv-settings-overlay{position:fixed;inset:0;z-index:1900;background:#000a;display:flex;justify-content:flex-end}
 .dv-settings{width:min(760px,100%);height:100dvh;display:flex;flex-direction:column;background:var(--ocv-panel,#1e2625);color:var(--ocv-text,#eef3f1);border-left:1px solid var(--dv-line);box-shadow:-20px 0 60px #0006}
@@ -1501,12 +1531,10 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
 @container (min-width:900px){
  .dv-grid{grid-template-columns:250px minmax(0,1fr)}
  .dv-grid :deep(.shot-navigator){position:sticky;top:var(--dv-top);max-height:calc(100vh - var(--dv-top) - 16px)}
- .dv-aside{grid-column:2;grid-template-columns:repeat(auto-fit,minmax(240px,1fr))}.dv-aside .dv-corner{grid-column:1/-1}
 }
 @container (min-width:1560px){
- .dv-grid{grid-template-columns:270px minmax(0,1fr) 300px}
- .dv-aside{grid-column:auto;grid-template-columns:1fr;position:sticky;top:var(--dv-top)}
+ .dv-grid{grid-template-columns:270px minmax(0,1fr)}
 }
-@container (min-width:2000px){.dv-grid{grid-template-columns:300px minmax(0,1fr) 340px;gap:20px}}
+@container (min-width:2000px){.dv-grid{grid-template-columns:300px minmax(0,1fr);gap:20px}}
 @media(prefers-reduced-motion:reduce){.dv-span.t-run{animation:none}}
 </style>

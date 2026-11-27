@@ -9,6 +9,7 @@ import IcanChannelHint from '../IcanChannelHint.vue'
 import CloudImageQuality from '../CloudImageQuality.vue'
 import { imageChoice } from '../../icanImageSizes'
 import SecretField from './SecretField.vue'
+import DefaultImageRoute from './DefaultImageRoute.vue'
 import { draftChanged, imageConcurrencyRules, imageProfileRules, missingFields, parseExtraParameters, snapshotDraft } from '../../serviceDraft'
 
 const props = defineProps({
@@ -191,6 +192,8 @@ onMounted(load)
       <p v-if="msg" class="svc-status" role="status">{{ msg }}</p>
       <p v-if="err && !open" class="svc-error" role="alert">{{ err }}</p>
     </section>
+
+    <DefaultImageRoute :profiles="profiles" />
 
     <!-- 出图并发（原独立分页，合并到图像接口） -->
     <section id="service-concurrency" class="svc-section" aria-labelledby="svc-concurrency-title">

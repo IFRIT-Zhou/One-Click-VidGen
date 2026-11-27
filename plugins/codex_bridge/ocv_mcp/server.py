@@ -58,11 +58,14 @@ TOOLS = [
 ]
 
 
-def create_server(adapter):
+def create_server(adapter, *, minimal_tools=False):
     server = Server('ocv-production', version=VERSION, instructions=GUIDE)
 
     @server.list_tools()
     async def list_tools():
+        if minimal_tools:
+            return [types.Tool(name='ocv_connection', description='Check OCV connection (read only).',
+                               inputSchema={'type': 'object', 'properties': {}})]
         return TOOLS
 
     @server.call_tool()
@@ -136,6 +139,12 @@ def main():
     root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description='OCV local production MCP (stdio)')
     parser.add_argument('--base-url', default='http://127.0.0.1:8010')
+    parser.add_argument('--transport', choices=['stdio', 'http'], default='stdio')
+    parser.add_argument('--http-minimal-tools', action='store_true',
+                        help='Read-only diagnostic: expose only the connection tool')
+    parser.add_argument('--http-port', type=int, default=8021)
+    parser.add_argument('--http-token-file', type=Path,
+                        help='Dedicated bearer token file; HTTP listens only on loopback')
     parser.add_argument('--cookie-file', type=Path)
     parser.add_argument('--state-dir', type=Path, default=root / 'workspace/codex_bridge/mcp')
     parser.add_argument('--allow-upload-root', type=Path, action='append', default=[])
@@ -148,7 +157,7 @@ def main():
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)  # stderr only; stdout belongs to MCP.
     adapter = Adapter(args.base_url, args.state_dir, cookie_file=args.cookie_file,
-                      upload_roots=args.allow_upload_root, upload_files=args.allow_upload_file, read_only=args.read_only,
+                      upload_roots=args.allow_upload_root, upload_files=args.allow_upload_file, read_only=args.read_only or args.http_minimal_tools,
                       allow_generation=args.allow_generation, allow_delete=args.allow_delete)
     if args.check:
         try:
@@ -159,6 +168,15 @@ def main():
                              ensure_ascii=False, indent=2))
             raise SystemExit(1)
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.transport == 'http':
+        if not args.http_token_file or not 1 <= args.http_port <= 65535:
+            parser.error('HTTP requires --http-token-file and a valid --http-port')
+        from .http_transport import create_http_app
+        import uvicorn
+        token = args.http_token_file.read_text(encoding='utf-8-sig').strip()
+        app = create_http_app(create_server(adapter, minimal_tools=args.http_minimal_tools), token)
+        uvicorn.run(app, host='127.0.0.1', port=args.http_port,
+                    access_log=False, proxy_headers=False)
     else:
         asyncio.run(serve(adapter))
 

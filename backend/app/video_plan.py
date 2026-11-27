@@ -89,8 +89,15 @@ def normalize_shots(raw, scenes, reference_ids=(), *, max_duration=15):
         if kind == 'video' and generation_duration(duration) > max_duration:
             warning = f'本镜超过本次规划的 {max_duration} 秒上限；请检查是否需要拆分，或使用支持长镜头的生成通道。'
         refs = row.get('reference_ids', [])
-        if not isinstance(refs, list) or len(refs) > 8 or any(not isinstance(r, str) for r in refs) or len(set(refs)) != len(refs) or any(r not in reference_ids for r in refs):
-            raise ValueError('参考素材选择无效，最多 8 张，另预留 1 张核心分镜图')
+        if not isinstance(refs, list) or any(not isinstance(r, str) for r in refs):
+            raise ValueError(f'镜头 {identity}：参考素材 ID 必须是字符串列表')
+        if len(refs) > 8:
+            raise ValueError(f'镜头 {identity}：已选 {len(refs)} 张参考素材，最多 8 张；请减少本镜选择，不必删除项目素材')
+        if len(set(refs)) != len(refs):
+            raise ValueError(f'镜头 {identity}：参考素材 ID 重复，请检查本镜绑定')
+        missing = [r for r in refs if r not in reference_ids]
+        if missing:
+            raise ValueError(f'镜头 {identity}：参考素材未在项目素材库登记：{", ".join(missing)}；不是数量超限，请检查素材导入和绑定')
         clean = dict(id=identity, slide_ids=ids, kind=kind, start=start, end=end,
                      duration=duration, generation_duration=generation_duration(duration) if kind == 'video' else None,
                      reference_ids=refs, warning=warning)

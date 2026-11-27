@@ -485,6 +485,14 @@ def compile_plan(record, path, data, user_id=None):
         raise ValueError('当前项目有手动分组，整体方案必须保留镜头ID与字幕范围')
     refs = [r['id'] for r in studio._material_references(record)]
     normalized = normalize_shots(rows, record['scenes'], refs)
+    planned_record = {**record, 'shots': normalized}
+    for row in normalized:
+        selected = row.get('reference_ids', row.get('reference_image_ids', []))
+        scene_extra = int(bool(studio.scene_references.enabled(planned_record) and studio._scene_asset(planned_record, row)))
+        previous_extra = int(studio.image_continuity.previous_shot(planned_record, row) is not None)
+        total = len(selected) + scene_extra + previous_extra
+        if total > 9:
+            raise ValueError(f"{row['id']} 规划参考图共 {total} 张（素材 {len(selected)}、场景 {scene_extra}、上一镜 {previous_extra}），超过单镜 9 张上限；请减少引用并同步修正提示词图号。未截断素材。")
     if reserved:
         return studio._audit_studio_shots(studio._preserve_vibe(record,normalized), set(refs))
     return audit_storyboard(normalized, set(refs))

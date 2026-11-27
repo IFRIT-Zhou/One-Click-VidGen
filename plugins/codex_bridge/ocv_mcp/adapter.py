@@ -33,7 +33,75 @@ LOCAL_COMPUTE_COST = {
     'ocv_video_vibe_adopt': '本地采用已核对的无声片段进入正式时间轴，不重新生成，不调用计费模型',
     'ocv_video_vibe_undo': '本地恢复采用前的镜头，不重新生成，不调用计费模型',
     'ocv_video_vibe_cloud_stop': '仅停止指定任务，不发起新生成；已提交远端请求可能仍运行或计费，不保证退款',
+    'ocv_video_export': '本机合成现有素材（裁切、减速、混音、字幕），不调用计费模型，不产生费用',
+    'ocv_video_storyboard_preview': '本机用核心图和最终配音合成预览，不调用计费模型，不产生费用',
+    'ocv_render': '本机按现有图片、配音、字幕和 BGM 渲染成片，不重绘图片，不产生费用',
+    'ocv_job_subtitle_render': '本机渲染字幕视频，不调用计费模型，不产生费用',
+    'ocv_editor_create': '本机裁剪、混音与字幕合成，不调用生成模型，不产生费用',
 }
+# Video-studio operations whose cost depends on the project's saved routes (read from shot-status).
+PROJECT_IMAGE_COST_OPS = {'ocv_video_images_generate', 'ocv_video_scene_generate', 'ocv_video_redraw', 'ocv_video_review'}
+PROJECT_LANGUAGE_COST_OPS = {'ocv_video_plan', 'ocv_video_refresh_prompts', 'ocv_video_auto_split', 'ocv_video_presenter'}
+PROJECT_VIDEO_COST_OPS = {'ocv_video_generate', 'ocv_video_queue_resume'}
+PROJECT_COST_OPS = PROJECT_IMAGE_COST_OPS | PROJECT_LANGUAGE_COST_OPS | PROJECT_VIDEO_COST_OPS
+UNPRICED = ('未逐项报价：可能调用号池（扣积分）或你自己的 API（按服务商计费）；'
+            '生成前可用原生 quote/validate 操作核对，不能据此视为免费')
+
+
+def _image_cost(routes):
+    route = (routes or {}).get('image')
+    if route == 'pool':
+        method = {'ican': 'ICAN', 'running': '稳定版'}.get(routes.get('image_method'), '号池')
+        return f'费用：使用 OCV 号池出图（{method}），按张扣号池积分，单价以账户积分说明为准'
+    if route == 'personal':
+        return (f'费用：使用你自己的图像 API（{routes.get("image_profile") or "本项目个人配置"}），'
+                '每张图 1 次请求，按你的服务商计费；OCV 不知道单价，只能告诉你请求次数')
+    return '费用：本项目尚未选择出图渠道；提交时 OCV 会按默认出图方式或要求先选择渠道，请先用 ocv_video_image_route 或询问用户'
+
+
+def _language_cost(routes):
+    if (routes or {}).get('language') == 'pool':
+        return '费用：使用 OCV 号池语言模型，按调用扣号池积分'
+    return '费用：使用你自己的语言模型 API，按调用次数由服务商计费；OCV 不知道单价'
+
+
+def _video_cost(arguments, status):
+    body = arguments.get('body') or {}
+    rows = {r['id']: r for r in (status or {}).get('shots', [])}
+    override = (body.get('options') or {}).get('backend')
+    wanted = body.get('shot_ids') or [i for i, r in rows.items() if r.get('kind') == 'video' and r.get('video_status') != 'completed']
+    counts = {}
+    for shot_id in wanted:
+        backend = override or (rows.get(shot_id) or {}).get('video_backend') or (status or {}).get('routes', {}).get('video_default', 'api')
+        counts[backend] = counts.get(backend, 0) + 1
+    if not counts:
+        return '费用：未找到要提交的动态镜头；以提交时 OCV 的校验为准'
+    parts = []
+    for backend, n in counts.items():
+        if backend == 'comfyui':
+            parts.append(f'{n} 镜用本机 ComfyUI：不产生 API 费用（占用本机显卡时间）')
+        elif backend == 'cloud_h3':
+            parts.append(f'{n} 镜用集群 H3：按号池积分计费，提交前可用 ocv_cloud_quote 查询报价')
+        elif backend == 'vibe':
+            parts.append(f'{n} 镜当前为已采用的 Vibe 片段，重新生成会改用视频渠道，请先确认')
+        else:
+            parts.append(f'{n} 镜用你自己的视频 API：每镜 1 次请求，按服务商计费；OCV 不知道单价')
+    return '费用：' + '；'.join(parts) + '。已提交的远端任务停止后也可能继续计费'
+
+
+def project_cost(op, arguments, status):
+    """Route-aware cost wording for video-studio generation; None when not applicable."""
+    if op.name not in PROJECT_COST_OPS or not status:
+        return None
+    routes = status.get('routes') or {}
+    if op.name in PROJECT_VIDEO_COST_OPS:
+        return _video_cost(arguments, status)
+    if op.name in PROJECT_LANGUAGE_COST_OPS:
+        return _language_cost(routes)
+    text = _image_cost(routes)
+    if op.name == 'ocv_video_review':
+        text = '提交分镜审核后会开始生成核心图；' + text
+    return text
 
 
 def operation_cost(op, arguments, schema=None):
@@ -75,7 +143,11 @@ def operation_cost(op, arguments, schema=None):
             return '仅本机提取和编排，不外发、不调用计费模型'
         return '使用本项目语言渠道，可能计费；' + ('发送版式文字和字幕，不发送图片'
             if body.get('model_input') == 'layout' else '发送缩略图和字幕')
-    return LOCAL_COMPUTE_COST.get(op.name, '未报价；生成前可使用原生 quote/validate 操作核对，不能据此视为免费')
+    if op.name in LOCAL_COMPUTE_COST:
+        return LOCAL_COMPUTE_COST[op.name]
+    if op.access in {'edit', 'delete'}:
+        return '本机修改，不调用计费模型，不产生费用'
+    return UNPRICED
 
 
 def digest(value):
@@ -464,11 +536,23 @@ class Adapter:
                     'guard': json.loads(plan['guard']),
                     'state_changed_since_prepare': guard != json.loads(plan['guard']),
                     'requires_confirmation': op.access in {'generate', 'delete'} or op.name in CONFIRM_FORMAL_EDITS,
-                    'cost': operation_cost(op, arguments, cost_schema),
+                    'cost': self.cost(client, op, arguments, cost_schema),
                     'native_validation': '尚未提交原生接口；业务条件仍以提交时的 OCV 校验为准',
                     'expires_at': plan['created'] + 600}
         finally:
             client.close()
+
+    def cost(self, client, op, arguments, schema=None):
+        identity = (arguments.get('path') or {}).get('identity')
+        if op.name in PROJECT_COST_OPS and identity:
+            try:
+                status = client.call('GET', '/api/video-studio/' + quote(str(identity), safe='') + '/shot-status')
+                text = project_cost(op, arguments, status)
+                if text:
+                    return text
+            except Exception:  # noqa: BLE001 - older OCV without shot-status, or a transient read error
+                pass
+        return operation_cost(op, arguments, schema)
 
     def receipt_data(self, owner, plan):
         with self.active_lock:

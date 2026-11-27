@@ -141,9 +141,9 @@ class ReferenceMaterialsTests(unittest.TestCase):
         self.assertNotIn('纯场景或静物画面，无人物出镜', result[0]['image_prompt'])
 
     def test_invalid_or_too_many_selected_references_are_rejected(self):
-        for selected in (['图9'], ['图1', '图2', '图3', '图4']):
+        for selected in (['图10'], [f'图{i}' for i in range(1, 10)]):
             with self.assertRaises(ValueError):
-                materials.bind_material_references([{'image_prompt': '镜头', 'reference_image_ids': selected}], {f'图{i}': f'{i}.png' for i in range(1, 7)})
+                materials.bind_material_references([{'image_prompt': '镜头', 'reference_image_ids': selected}], {f'图{i}': f'{i}.png' for i in range(1, 10)})
 
     def test_empty_scene_respects_user_material_purpose_not_initial_type(self):
         metadata = [{'label': '图1', 'kind': 'character', 'description': '只参考人物背后的出租屋，不参考人物'},

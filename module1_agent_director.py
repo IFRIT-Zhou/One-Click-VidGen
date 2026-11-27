@@ -75,9 +75,10 @@ def parse_args():
     parser.add_argument("--tts-emotion-weight", type=float, default=0.65, help="IndexTTS-2.5 情绪强度（0-1）")
     parser.add_argument(
         "--tts-engine",
-        choices=("indextts25", "qwen"),
+        choices=("indextts25", "qwen", "drama3"),
         default="indextts25",
     )
+    parser.add_argument("--drama3-reference-text", default="", help="Drama 3 参考音频的准确文字稿")
     parser.add_argument("--qwen-instructions", default="", help="Qwen3-TTS-Instruct-Flash 配音描述")
     parser.add_argument("--qwen-voice", default="Elias", help="Qwen-TTS 系统音色")
     parser.add_argument(
@@ -949,6 +950,30 @@ def _normalize_qwen_loudness(path: Path) -> None:
     os.replace(adjusted, path)
 
 
+def step2_drama3_synthesize(chunks: list[str], args) -> tuple[list[Path], list[str]]:
+    from backend.app.drama3_local import synthesize
+    ensure_dir(TEMP_DIR)
+    explicit = str(getattr(args, 'tts_voice_path', '') or '').strip()
+    voice = Path(explicit) if explicit else resolve_voice_reference(
+        load_indextts25_config(), args.tts_voice_id, user_id=args.user_id)
+    if voice.suffix.lower() != '.wav':
+        normalized_voice = TEMP_DIR / 'drama3-reference.wav'
+        _normalize_qwen_audio(voice, normalized_voice)
+        voice = normalized_voice
+    paths, entries = [], []
+    current = 0.0
+    for index, chunk in enumerate(chunks, 1):
+        target = TEMP_DIR / f'chunk-drama3-{index:04d}.wav'
+        synthesize(chunk, target, voice, args.drama3_reference_text)
+        _apply_audio_controls(target, speed=args.tts_speed, volume=args.tts_volume, pitch=args.tts_pitch)
+        duration = get_wav_duration(target)
+        entries.append(format_srt(index, current, current + duration, chunk))
+        current += duration
+        paths.append(target)
+        print(f'[DRAMA3] 本地配音 {index}/{len(chunks)} 完成', flush=True)
+    return paths, entries
+
+
 def step2_qwen_synthesize(chunks: list[str], args) -> tuple[list[Path], list[str]]:
     if not chunks:
         raise RuntimeError("清洗和断句后没有可合成的文案")
@@ -1060,7 +1085,8 @@ def export_tts_segments(
         "tts_speed": float(getattr(args, "tts_speed", 1) or 1),
         "tts_volume": float(getattr(args, "tts_volume", 1) or 1),
         "tts_pitch": int(getattr(args, "tts_pitch", 0) or 0),
-        "tts_emotion": str(getattr(args, "tts_emotion", "") or ""),
+        "drama3_reference_text": str(getattr(args, "drama3_reference_text", "") or ""),
+        "tts_emotion": '' if getattr(args, 'tts_engine', '') == 'drama3' else str(getattr(args, "tts_emotion", "") or ""),
         "tts_emotion_weight": min(1.0, max(0.0, float(
             0.65 if getattr(args, "tts_emotion_weight", 0.65) is None else getattr(args, "tts_emotion_weight", 0.65)
         ))),
@@ -1149,6 +1175,7 @@ def main() -> None:
     print("=" * 60, flush=True)
     engine_label = {
         "qwen": "Qwen-TTS Cloud Pipeline",
+        "drama3": "Drama 3 Local Experimental Pipeline",
         "indextts25": "Official IndexTTS-2.5 Pipeline",
     }.get(args.tts_engine, "Official IndexTTS-2.5 Pipeline")
     print(f"Module 1 -- {engine_label} Start", flush=True)
@@ -1171,9 +1198,12 @@ def main() -> None:
             if not chunks:
                 raise ValueError("chunks-json 中没有可配音文本")
             print(f"[Step 1] Using {len(chunks)} preserved TTS chunks...", flush=True)
-        elif args.tts_engine in {"qwen", "indextts25"}:
+        elif args.tts_engine in {"qwen", "indextts25", "drama3"}:
             raw_text = text_path.read_text(encoding="utf-8")
-            if args.tts_engine == "qwen":
+            if args.tts_engine == "drama3":
+                from backend.app.drama3_segmentation import segment_drama3_text
+                segmenter = lambda value: segment_drama3_text(value)[0]
+            elif args.tts_engine == "qwen":
                 segmenter = lambda value: dynamic_chunk_text(
                     value,
                     min_len=QWEN_CHUNK_MIN_LEN,
@@ -1196,7 +1226,9 @@ def main() -> None:
                 )
         else:
             raise ValueError(f"不支持的配音引擎: {args.tts_engine}")
-        if args.tts_engine == "qwen":
+        if args.tts_engine == "drama3":
+            wav_paths, srt_entries = step2_drama3_synthesize(chunks, args)
+        elif args.tts_engine == "qwen":
             wav_paths, srt_entries = step2_qwen_synthesize(chunks, args)
         else:
             wav_paths, srt_entries = step2_indextts25_synthesize(chunks, args)

@@ -104,6 +104,19 @@ class ReeditConsistencyTests(unittest.TestCase):
         self.assertEqual(item['text'], '是厨房搭档，开始使用。')
         self.assertNotIn('subtitle_independent', item)
 
+    def test_revoice_marker_counts_only_committed_audio_and_undo_restores_it(self):
+        self.regenerate(1, '成为厨房搭档，开始使用。')
+        first = self.manifest()['segments'][0]
+        self.assertEqual(first['regeneration_count'], 1)
+        self.assertGreater(first['regenerated_at'], 0)
+        self.assertNotIn('regenerated_at', self.manifest()['segments'][1])
+        self.regenerate(1, '成为厨房搭档，开始使用。')
+        second = self.manifest()['segments'][0]
+        self.assertEqual(second['regeneration_count'], 2)
+        self.assertNotEqual(first['regenerated_at'], second['regenerated_at'])
+        self.editor.undo(job=self.job, user_id=1)
+        self.assertEqual(self.manifest()['segments'][0]['regenerated_at'], first['regenerated_at'])
+
     def split(self, index, texts, expected='completed'):
         def synth(**kwargs):
             paths = []

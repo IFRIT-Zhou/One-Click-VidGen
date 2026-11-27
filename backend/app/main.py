@@ -53,6 +53,7 @@ from .indextts25_local import (
 )
 from .local_tts_component import component_status as local_tts_component_status, start_install as start_local_tts_install
 from .qwen_tts import DEFAULT_VOICE as DEFAULT_QWEN_VOICE, voice_supports_instructions
+from .drama3_local import ready as drama3_ready, validate_reference_audio as validate_drama3_reference_audio
 from .editor import (
     edit_store,
     list_uploads,
@@ -181,7 +182,8 @@ class GenerateRequest(BaseModel):
     tts_parallelism: int = Field(default=1, ge=1, le=3)
     # ``indextts2`` remains accepted only to migrate historical presets and
     # archived requests. New local work always runs IndexTTS-2.5.
-    tts_engine: Literal["indextts2", "indextts25", "cluster", "qwen"] = "indextts25"
+    tts_engine: Literal["indextts2", "indextts25", "cluster", "qwen", "drama3"] = "indextts25"
+    drama3_reference_text: str = Field(default='', max_length=2000)
     tts_emotion: str | None = Field(default=None, max_length=30)
     tts_emotion_weight: float = Field(default=0.65, ge=0, le=1)
     tts_english_normalization: bool = False
@@ -551,6 +553,12 @@ from .vibe_shotcraft_gallery import router as vibe_shotcraft_gallery_router
 app.include_router(vibe_config_router)
 app.include_router(vibe_cloud_router)
 app.include_router(vibe_shotcraft_gallery_router)
+from .vibe_anchored.service import router as vibe_anchored_router
+app.include_router(vibe_anchored_router)
+from .image_route_default import router as image_route_default_router
+app.include_router(image_route_default_router)
+from .ocv_mcp_endpoint import router as ocv_mcp_endpoint_router
+app.include_router(ocv_mcp_endpoint_router)
 from .image_profiles import router as image_profiles_router
 app.include_router(image_profiles_router)
 from .subtitle_preview import router as subtitle_preview_router
@@ -702,6 +710,7 @@ def health() -> dict[str, Any]:
         "tts_device": indextts25.device,
         "tts_missing": indextts25.missing_resources(),
         "tts25_online": indextts25.ready,
+        "drama3_online": drama3_ready(),
         "tts25_provider": "official IndexTTS-2.5 (local GPU)",
         "tts25_voice_id": indextts25.default_voice,
         "tts25_device": indextts25.device,
@@ -1662,6 +1671,17 @@ def preflight_job(payload: GenerateRequest, request: Request) -> dict[str, Any]:
                         )
             except (CloudApiError, ValueError) as exc:
                 add("tts", "集群 GPU", "error", str(exc))
+    elif str(data.get("tts_engine") or "indextts25") == "drama3":
+        try:
+            if not drama3_ready():
+                raise ValueError('请先完成 Drama 3 本地独立部署')
+            if not str(data.get('drama3_reference_text') or '').strip():
+                raise ValueError('请填写参考音频对应的准确文字稿')
+            voice = resolve_voice_reference(load_indextts25_config(), data.get('tts_voice_id'), user_id=int(user['id']))
+            duration = validate_drama3_reference_audio(voice)
+            add('tts', 'Drama 3 本地试验', 'passed', f'所选参考音频 {voice.name}：{duration:.3f} 秒，时长检查通过；Built with Fish Audio')
+        except (ValueError, FileNotFoundError) as exc:
+            add('tts', 'Drama 3 本地试验', 'error', str(exc))
     elif str(data.get("tts_engine") or "indextts25") == "qwen":
         if _api_key_status()["qwen_tts"]["configured"]:
             add("tts", "Qwen-TTS", "passed", "DashScope API Key 已配置；实际额度将在合成时由服务端确认")
@@ -2504,6 +2524,16 @@ def create_job(payload: GenerateRequest, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Qwen-TTS 尚未配置 API Key，请先在语音参数中保存 DASHSCOPE_API_KEY")
     elif data.get("tts_engine") == "qwen" and str(data.get("qwen_tts_instructions") or "").strip() and not voice_supports_instructions(str(data.get("qwen_tts_voice") or "")):
         raise HTTPException(status_code=400, detail="所选 Qwen 系统音色仅支持基础合成；请清空配音描述，或改选支持配音描述的音色")
+    elif data.get("tts_engine") == "drama3":
+        if not str(data.get('drama3_reference_text') or '').strip():
+            raise HTTPException(status_code=400, detail='Drama 3 需要参考音频对应的文字稿')
+        if not drama3_ready():
+            raise HTTPException(status_code=503, detail='Drama 3 本地组件未安装完整')
+        try:
+            voice = resolve_voice_reference(load_indextts25_config(), data.get('tts_voice_id'), user_id=int(user['id']))
+            validate_drama3_reference_audio(voice)
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     elif data.get("tts_engine") == "indextts25":
         config = load_indextts25_config()
         if not config.ready:
@@ -2549,12 +2579,16 @@ def list_jobs(
     request: Request,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=5, ge=1, le=100),
+    search: str = Query(default='', max_length=500),
+    kind: str = Query(default='all', pattern='^(all|video|dynamic|audio|subtitle)$'),
 ) -> dict[str, Any]:
     user = require_user(request)
     return store.list_page(
         user_id=int(user["id"]),
         page=page,
         page_size=page_size,
+        search=search,
+        kind=kind,
     )
 
 
@@ -2916,6 +2950,7 @@ def retry_job_tts(
         raise HTTPException(status_code=404, detail="job not found")
     allowed = {
         "tts_voice_id", "tts_speed", "tts_volume", "tts_pitch", "tts_parallelism",
+        "drama3_reference_text",
         "tts_emotion", "tts_emotion_weight", "tts_pronunciation",
         "qwen_tts_voice", "qwen_tts_instructions", "qwen_tts_optimize_instructions",
         "cluster_voice_type", "cluster_voice_id",

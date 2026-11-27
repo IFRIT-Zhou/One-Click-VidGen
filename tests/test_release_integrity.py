@@ -29,8 +29,10 @@ class ReleaseIntegrityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "清单不一致"):
                 validate_launcher_integrity_files(root)
 
-    def test_first_file_is_launcher_executable(self) -> None:
-        self.assertEqual(INTEGRITY_FILES[0], "OCV_Launcher.exe")
+    def test_launcher_executable_is_present_once(self) -> None:
+        # New integrity entries may precede the launcher. Exact order is checked
+        # against LauncherRuntime.cs by the contract test above.
+        self.assertEqual(INTEGRITY_FILES.count("OCV_Launcher.exe"), 1)
 
     def test_launcher_and_packager_normalize_the_same_text_extensions(self) -> None:
         source = (ROOT / "launcher/src/LauncherRuntime.cs").read_text(encoding="utf-8-sig")
