@@ -13,6 +13,8 @@ class OptionalReleaseBoundaries(unittest.TestCase):
 
     def test_http_adapter_is_public_source(self):
         self.assertFalse(is_excluded(Path('plugins/codex_bridge/ocv_mcp/http_transport.py')))
+        self.assertFalse(is_excluded(Path('plugins/codex_bridge/README_HTTP.md')))
+        self.assertFalse(is_excluded(Path('tools/start_ocv_mcp_http.ps1')))
 
 
 if __name__ == '__main__':
