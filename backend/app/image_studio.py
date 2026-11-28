@@ -31,14 +31,23 @@ RUNNING_LANES = {}
 
 def enqueue(user, path, record, config, client=None):
     import module4_video_render as visual
-    lane = hashlib.sha256((str(user)+'|'+str(config.get('endpoint'))+'|'+str(config.get('api_key'))).encode()).hexdigest()
-    limit = min(32, visual._poster_worker_count([config], 32))
+    candidates = config.get('_studio_configs') or [config]
+    def lane_for(item):
+        return hashlib.sha256((str(user)+'|'+str(item.get('endpoint'))+'|'+str(item.get('api_key'))).encode()).hexdigest()
     with LOCK:
+        config = dict(min(candidates, key=lambda item: RUNNING_LANES.get(lane_for(item), 0)
+                          + sum(entry[5] == lane_for(item) for entry in QUEUED)))
+        config['_studio_lanes'] = list({lane_for(item) for item in candidates})
+        config['_studio_limit'] = min(32, visual._poster_worker_count(candidates, 32))
+        lane = lane_for(config)
+        limit = min(32, visual._poster_worker_count([config], 32))
         key = (user, record['id'])
         if key in ACTIVE:
             raise RuntimeError('该图片已经在队列中')
         if sum(u == user for u, _ in ACTIVE) >= 100:
             raise RuntimeError('图片队列已满，请等待部分任务完成')
+        if config.get('cloud_pool') != '1':
+            record['credential_fingerprint'] = hashlib.sha256(config['api_key'].encode()).hexdigest()
         record.update(status='queued', message='已加入队列，等待出图名额')
         save(path, record)
         ACTIVE.add(key)
@@ -51,6 +60,8 @@ def dispatch():
     for entry in list(QUEUED):
         user, path, record, config, client, lane, limit = entry
         if RUNNING_LANES.get(lane, 0) >= limit:
+            continue
+        if sum(RUNNING_LANES.get(key, 0) for key in config['_studio_lanes']) >= config['_studio_limit']:
             continue
         QUEUED.remove(entry)
         RUNNING_LANES[lane] = RUNNING_LANES.get(lane, 0) + 1
@@ -117,7 +128,8 @@ def config_for(user: int, data: ImageRequest):
         if data.profile_id:
             from .image_profiles import profile_provider_configs, profile_snapshot
             snapshot = profile_snapshot(data.profile_id, data.resolution)
-            config = dict(profile_provider_configs(snapshot)[0])
+            configs = profile_provider_configs(snapshot)
+            config = dict(configs[0])
             config['profile_name'] = snapshot.get('name') or ''
         else:
             configs = visual._provider_configs()
@@ -131,6 +143,14 @@ def config_for(user: int, data: ImageRequest):
     if config.get('protocol') != 'openai_sync':
         config['endpoint'] = visual._runninghub_generate_url(config)
         config['query_url'] = config.get('query_url') or visual._runninghub_url('/openapi/v2/query')
+    if data.provider != 'pool':
+        candidates = []
+        for item in configs:
+            candidate = dict(config)
+            candidate['api_key'] = item['api_key']
+            if not any(c['api_key'] == candidate['api_key'] for c in candidates):
+                candidates.append(candidate)
+        config['_studio_configs'] = candidates
     return config, client
 
 
@@ -394,10 +414,20 @@ def resume_existing(user: int, identity: str, *, query_only=False):
             if getattr(exc, 'code', '') == 'CLOUD_LOGIN_REQUIRED':
                 raise HTTPException(401, '[CLOUD_LOGIN_REQUIRED] 登录已过期，请重新登录') from exc
             raise
+        if record.get('remote_task_id') and config.get('cloud_pool') != '1':
+            candidates = config.get('_studio_configs') or [config]
+            digest = record.get('credential_fingerprint')
+            matching = [item for item in candidates if hashlib.sha256(item['api_key'].encode()).hexdigest() == digest] if digest else candidates[:1]
+            if not matching:
+                raise HTTPException(409, '原任务使用的 API Key 已移除，请恢复原 Key 后查询；不会重新提交或换 Key 查询')
+            config = dict(matching[0])
         if record.get('image_route'):
             from .vibe_image_route import fingerprint
-            if fingerprint(config) != record['image_route'].get('key'):
+            candidates = config.get('_studio_configs') or [config]
+            matching = [item for item in candidates if fingerprint(item) == record['image_route'].get('key')]
+            if not matching:
                 raise HTTPException(409,'原图片任务的接口配置已变更，不能换渠道查询原任务；请恢复原配置后继续，不会重新出图')
+            config = dict(matching[0])
         record.update(status='running', message='继续获取原任务结果')
         save(path, record)
         enqueue(user, path, record, config, client)

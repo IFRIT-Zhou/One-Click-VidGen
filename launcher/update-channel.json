@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.11.28.2",
-  "release_order": 2026112802,
-  "display_version": "2026.11.28 MCP 接入辅助文件补齐",
+  "release_id": "2026.11.29.1",
+  "release_order": 2026112901,
+  "display_version": "2026.11.29 图片工作室多 Key 并发修复",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.11.28.2/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.11.29.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "补齐本机 HTTP MCP 手动启动脚本与界面/脚本接入说明，修正便携包文件白名单。包含2026.11.28.1的8张单镜素材、搜索分页、Vibe采用、可选Drama 3接入等更新。Drama 3引擎依赖与权重仍需用户另行安装。默认不开放公网或生成权限，不自动发起收费任务；不修改现有MCP配置。不包含TLS售后补丁、上游503或H3二采重影修复。",
-  "content_fingerprint": "81f2226ff4486a8c1b2b766f1f0d642fd8874f404e1363c80ba459295ec87ded"
+  "notes": "修复图片工作室仅使用第一个 API Key 导致串行的问题；多个 Key 按负载分配，同时遵守单 Key 与总并发上限。恢复远端任务固定原 Key，避免换 Key 查询。适用于网页和 MCP；不会自动重试收费任务。请等待现有任务结束后更新并重启。包含此前版本更新；可选模型依赖与权重仍需另行安装。",
+  "content_fingerprint": "41e16264af64637ae1bf1849920aa73376071c7c66dbf5cca0e9759039a31ea0"
 }
