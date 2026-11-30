@@ -54,6 +54,16 @@ class BoundaryRefinementError(ValueError):
 
 def _planning_failure(stage: str, reason: object) -> AgentPlanningFatalError:
     detail = str(reason or "未知错误").strip()
+    if isinstance(reason, GeminiOutputTruncated) or '输出被长度上限截断' in detail:
+        return AgentPlanningFatalError(
+            f"{stage} 规划输出超出长度预算，已在出图前停止；配音、字幕及已完成的分段规划已保留。"
+            f"请调整规划分段或输出预算后续跑，不要原样反复重试；这不表示 Key 或余额异常。详情：{detail}"
+        )
+    if any(word in detail.lower() for word in ('timeout', 'timed out', '超时')):
+        return AgentPlanningFatalError(
+            f"{stage} 语言模型请求超时，已在提交图像任务前安全终止；配音、字幕及已完成规划已保留。"
+            f"请检查上游超时限制或缩小规划分段；续跑可能再次计费。详情：{detail}"
+        )
     if isinstance(reason, BoundaryRefinementError):
         return AgentPlanningFatalError(
             f"{stage} 分镜边界修订未通过，已在出图前停止；配音与字幕已保留。"
@@ -1456,6 +1466,33 @@ def _beats_from_semantic_units(units: list[dict[str, Any]]) -> list[dict[str, An
     ]
 
 
+def _planning_output_budget(scenes):
+    """Bound the request, not the model's context window; operators may lower it."""
+    try:
+        ceiling = int(os.getenv('OCV_AGENT1_MAX_OUTPUT_TOKENS', '32768'))
+    except ValueError:
+        ceiling = 32768
+    ceiling = max(4096, min(65536, ceiling))
+    return min(ceiling, max(8192, 2048 + len(scenes) * 512))
+
+
+def _planning_chunks(scenes):
+    chunks, pending, chars = [], [], 0
+    for scene in scenes:
+        size = len(str(scene.get('text_content') or ''))
+        if pending and (len(pending) >= 40 or chars + size > 6000):
+            chunks.append(pending)
+            pending, chars = [], 0
+        pending.append(scene)
+        chars += size
+        if len(pending) >= 24 and scene.get('source_boundary_after') == 'paragraph':
+            chunks.append(pending)
+            pending, chars = [], 0
+    if pending:
+        chunks.append(pending)
+    return chunks
+
+
 def _create_timeline_story_plan(
     scenes: list[dict[str, Any]],
     story_context: dict[str, Any],
@@ -1515,7 +1552,7 @@ def _create_timeline_story_plan(
             }, ensure_ascii=False),
             temperature=0.12,
             response_mime_type="application/json",
-            max_output_tokens=8192,
+            max_output_tokens=_planning_output_budget(scenes),
         )
         raw = parse_json_response(response)
         if not isinstance(raw, dict):
@@ -1545,7 +1582,7 @@ def _create_timeline_story_plan(
                 repaired = parse_json_response(generate_gemini_text(
                     system_prompt=ENHANCED_DIRECTOR_AGENT1_CONTRACT + "\n补全每组 visual_intent，返回 {semantic_units:[...]}。所有分组 ID 和起止字幕必须保持不变。",
                     user_prompt=json.dumps({"semantic_units": units, "subtitle_timeline": compact_scenes}, ensure_ascii=False),
-                    temperature=0.12, response_mime_type="application/json", max_output_tokens=8192,
+                    temperature=0.12, response_mime_type="application/json", max_output_tokens=_planning_output_budget(scenes),
                 ))
                 repaired_units = _normalize_semantic_units(repaired.get("semantic_units"), scenes)
                 boundaries = lambda rows: [(u.get("unit_id"), u.get("start_slide_id"), u.get("end_slide_id")) for u in rows]
@@ -1771,7 +1808,34 @@ def load_or_create_story_plan(
         if source_matches and gemini_configured():
             print("Agent 1：发现旧版或本地降级规划，Gemini 已配置，将重新生成。", flush=True)
 
-    if story_context is not None or require_ai_success:
+    chunks = _planning_chunks(scenes) if story_context is not None else [scenes]
+    if len(chunks) > 1:
+        # Context hash includes the complete global bible, not just its source ID.
+        cache_key = hashlib.sha256(json.dumps({
+            'context': story_context, 'source': fingerprint, 'timeline': scenes, 'version': 1,
+            'prompt': os.getenv('AGENT1_PROMPT_SYSTEM', ''),
+        }, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        cache_dir = path.parent / (path.stem + '.parts') / cache_key
+        units, beats = [], []
+        for index, chunk in enumerate(chunks, 1):
+            print(f'Agent 1：分段规划 {index}/{len(chunks)}（{len(chunk)} 个片段）；已完成段可续用', flush=True)
+            part = load_or_create_story_plan(
+                chunk, resume=resume, path=cache_dir / f'{index:04d}.json',
+                content_mode=content_mode, story_context=story_context,
+                require_ai_success=require_ai_success, director_strategy=director_strategy,
+            )
+            for unit in part['semantic_units']:
+                units.append({**unit, 'unit_id': f'unit_{len(units)+1:04d}'})
+            beats.extend(part['story_beats'])
+        plan = _normalize_story_plan({**story_context, 'semantic_units': units,
+                                      'story_beats': beats}, scenes, content_mode, director_strategy)
+        if plan is None or not _normalize_semantic_units(units, scenes):
+            raise _planning_failure('Agent 1', '分段规划合并后时间轴覆盖校验失败')
+        plan.update(generation_source='gemini' if all(
+            json.loads((cache_dir / f'{i:04d}.json').read_text(encoding='utf-8')).get('generation_source') == 'gemini'
+            for i in range(1, len(chunks)+1)) else 'local_fallback',
+            agent0_source_fingerprint=story_context.get('source_fingerprint'))
+    elif story_context is not None or require_ai_success:
         plan = create_story_plan(
             scenes,
             content_mode,
@@ -1788,6 +1852,9 @@ def load_or_create_story_plan(
             plan = create_story_plan(
                 scenes, content_mode, director_strategy=director_strategy
             )
+    plan.update(source_fingerprint=fingerprint, content_mode=content_mode,
+                director_strategy=director_strategy, agent_version=STORY_AGENT_VERSION,
+                character_continuity_version=CHARACTER_CONTINUITY_VERSION)
     path.parent.mkdir(parents=True, exist_ok=True)
     backup = _backup_json(path)
     if backup:

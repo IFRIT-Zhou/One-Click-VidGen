@@ -1,16 +1,15 @@
 {
-  "release_id": "2026.11.29.1",
-  "release_order": 2026112901,
-  "display_version": "2026.11.29 图片工作室多 Key 并发修复",
+  "release_id": "2026.12.01.1",
+  "release_order": 2026120101,
+  "display_version": "2026.12.01 长文规划分段与续跑修复",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.11.29.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "修复图片工作室仅使用第一个 API Key 导致串行的问题；多个 Key 按负载分配，同时遵守单 Key 与总并发上限。恢复远端任务固定原 Key，避免换 Key 查询。适用于网页和 MCP；不会自动重试收费任务。请等待现有任务结束后更新并重启。包含此前版本更新；可选模型依赖与权重仍需另行安装。",
-  "content_fingerprint": "41e16264af64637ae1bf1849920aa73376071c7c66dbf5cca0e9759039a31ea0"
+  "notes": "长文时间轴规划共享全文资料、分段生成并保存，失败续跑复用已完成段；按规模分配输出预算，区分输出截断和请求超时提示。配音字幕保留，不自动重跑收费任务。云端超时限制未调整。请等任务结束后更新并重启。本版仅发布 GitHub，魔搭暂未同步。",
+  "content_fingerprint": "2b74cc33d41f283a96aa405ecf47651744a833a92cee1a4fcc8cbc3d21d66a33"
 }
