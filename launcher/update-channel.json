@@ -7,9 +7,10 @@
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.01.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "长文时间轴规划共享全文资料、分段生成并保存，失败续跑复用已完成段；按规模分配输出预算，区分输出截断和请求超时提示。配音字幕保留，不自动重跑收费任务。云端超时限制未调整。请等任务结束后更新并重启。本版仅发布 GitHub，魔搭暂未同步。",
+  "notes": "长文时间轴规划共享全文资料、分段生成并保存，失败续跑复用已完成段；按规模分配输出预算，区分输出截断和请求超时提示。配音字幕保留，不自动重跑收费任务。云端超时限制未调整。请等任务结束后更新并重启。",
   "content_fingerprint": "2b74cc33d41f283a96aa405ecf47651744a833a92cee1a4fcc8cbc3d21d66a33"
 }
