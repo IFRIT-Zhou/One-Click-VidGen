@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.01.3",
-  "release_order": 2026120103,
-  "display_version": "2026.12.01 分步模式与分段规划修复",
+  "release_id": "2026.12.01.4",
+  "release_order": 2026120104,
+  "display_version": "2026.12.01 分段参考图归档修复",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.01.3/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.01.4/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "修复新项目分步模式被恢复默认设置重置；分步偏好独立记忆，草稿保留自身设置。修复视频分段规划因边界字段丢失而重复规划，已投影规划异常时明确停止而非自动重规划。配音页区分任务状态限制、读取失败与暂无逐句配音，不解除运行中编辑保护。请等任务结束后更新并重启；已有任务续跑保留原模式。",
-  "content_fingerprint": "283a4ce42e7f3372991c135ad0416d5ac557523ce1b2423a849988173b7e7ae3"
+  "notes": "修复长视频分段完成后参考图仍绑定临时路径、导致最终归档失败的问题。保存分段时重绑定参考图，旧任务归档优先恢复对应分段备份，不自动重新出图；真正缺失时明确提示分段、镜头和文件名。包含上一版分步模式、重复规划与配音状态提示修复。请等任务结束后更新并重启，保留原任务及缓存后断点续跑。",
+  "content_fingerprint": "7851ad13f3fee21615d5e497e3b30377faf2c6a8feee22f85c72341eeb2437c8"
 }

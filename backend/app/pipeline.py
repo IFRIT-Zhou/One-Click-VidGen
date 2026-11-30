@@ -2703,6 +2703,7 @@ def copy_part_outputs(
     source_images = WORKSPACE_DIR / "3_visual_template" / "assets"
     if source_images.is_dir():
         shutil.copytree(source_images, part_image_dir, dirs_exist_ok=True)
+        _rebind_part_references(copied["poster_mapping"], part_image_dir)
         result["images"] = part_image_dir
         for image_path in part_image_dir.iterdir():
             if image_path.is_file():
@@ -2755,6 +2756,7 @@ def copy_part_visual_outputs(job: Job, part_index: int, render_variant: str) -> 
     image_dir = part_dir / f"{prefix}_images"
     shutil.rmtree(image_dir, ignore_errors=True)
     shutil.copytree(WORKSPACE_DIR / "3_visual_template" / "assets", image_dir)
+    _rebind_part_references(copied["poster_mapping"], image_dir)
     result["images"] = image_dir
     return result
 
@@ -3315,6 +3317,36 @@ def organize_tts_output(job: Job, request: dict[str, Any]) -> Path:
     return final_dir
 
 
+def _resolve_part_reference(value: str, image_dir: Path, *, label: str) -> Path:
+    source = Path(value)
+    # Prefer the exact file in this part, never another part or shared workspace.
+    local = image_dir / source.name
+    for candidate in (local, source):
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+    raise ValueError(
+        f"{label}：绑定参考图 {source.name} 缺失或为空；原路径与本分段备份均不可用，"
+        "不能归档为完整项目。已保留生成结果，不自动重新出图。"
+    )
+
+
+def _rebind_part_references(mapping_path: Path, image_dir: Path) -> None:
+    mapping = _json_list(mapping_path)
+    for item in mapping:
+        label = f"{mapping_path.stem}/{item.get('macro_scene_id', '未知镜头')}"
+        def resolve(value):
+            return str(_resolve_part_reference(value, image_dir, label=label).resolve())
+        if item.get('reference_image_paths'):
+            item['reference_image_paths'] = [resolve(p) for p in item['reference_image_paths']]
+        reference = item.get('scene_reference')
+        if reference:
+            if reference.get('path'):
+                reference['path'] = resolve(reference['path'])
+            if reference.get('reference_image_paths'):
+                reference['reference_image_paths'] = [resolve(p) for p in reference['reference_image_paths']]
+    _write_json_atomic(mapping_path, mapping)
+
+
 def _copy_visual_segment(
     *,
     mapping_path: Path,
@@ -3365,20 +3397,24 @@ def _copy_visual_segment(
             reference_dir = output_image_dir.parent / "other" / "scene_references"
             reference_dir.mkdir(parents=True, exist_ok=True)
             archived_paths = []
+            reference_path_map = {}
             for reference_path in item.get("reference_image_paths", []):
-                source_reference = Path(reference_path)
-                if not source_reference.is_file():
-                    raise ValueError("场景绑定参考图缺失，不能归档为完整项目")
+                source_reference = _resolve_part_reference(
+                    reference_path, source_image_dir,
+                    label=f"{file_prefix or '当前项目'}/{poster_id}",
+                )
                 reference_name = hashlib.sha256(str(source_reference.resolve()).encode()).hexdigest()[:12] + source_reference.suffix
                 target_reference = reference_dir / reference_name
                 shutil.copy2(source_reference, target_reference)
                 archived_paths.append(str(target_reference.resolve()))
+                reference_path_map[str(reference_path)] = str(target_reference.resolve())
             item = {**item, "reference_image_paths": archived_paths}
             if item.get('scene_reference'):
-                item['scene_reference'] = {**item['scene_reference'], 'path': archived_paths[-1]}
+                reference = item['scene_reference']
+                item['scene_reference'] = {**reference, 'path': reference_path_map.get(str(reference.get('path')), reference.get('path'))}
                 scene_inputs = []
                 for value in item['scene_reference'].get('reference_image_paths', []):
-                    source = Path(value)
+                    source = _resolve_part_reference(value, source_image_dir, label=f"{file_prefix or '当前项目'}/{poster_id}/场景输入")
                     target = reference_dir / (hashlib.sha256(str(source.resolve()).encode()).hexdigest()[:12] + source.suffix)
                     if not source.is_file():
                         raise ValueError('场景使用的参考素材缺失，无法归档')
