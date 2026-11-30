@@ -814,7 +814,11 @@ def _normalize_semantic_units(raw_units: Any, scenes: list[dict[str, Any]]) -> l
     positions = {slide_id: index for index, slide_id in enumerate(ordered_ids) if slide_id}
     expected_start = 0
     normalized: list[dict[str, str]] = []
-    for index, unit in enumerate(raw_units[:96], 1):
+    # A valid partition cannot contain more units than source subtitles.
+    # Never silently truncate a long, already validated segmented plan.
+    if len(raw_units) > len(scenes):
+        return []
+    for index, unit in enumerate(raw_units, 1):
         if not isinstance(unit, dict):
             return []
         start_id = str(unit.get("start_slide_id") or "").strip()
@@ -1827,6 +1831,8 @@ def load_or_create_story_plan(
             for unit in part['semantic_units']:
                 units.append({**unit, 'unit_id': f'unit_{len(units)+1:04d}'})
             beats.extend(part['story_beats'])
+        if not _normalize_semantic_units(units, scenes):
+            raise _planning_failure('Agent 1', '分段规划合并后时间轴覆盖校验失败；已保存分段，不会回退替换视觉意图')
         plan = _normalize_story_plan({**story_context, 'semantic_units': units,
                                       'story_beats': beats}, scenes, content_mode, director_strategy)
         if plan is None or not _normalize_semantic_units(units, scenes):

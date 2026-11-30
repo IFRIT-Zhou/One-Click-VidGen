@@ -45,5 +45,25 @@ class LongPlanningTests(unittest.TestCase):
         message = str(agents._planning_failure('Agent 1', agents.GeminiOutputTruncated('length')))
         self.assertIn('不要原样反复重试', message)
 
+    def test_enhanced_437_units_merge_and_cached_resume(self):
+        scenes = self.scenes(437)
+        context = dict(source_fingerprint='global', characters=[], locations=[], continuity_rules=[])
+        intent = {key: '依据原文' for key in ('message', 'viewer_takeaway', 'source_basis', 'narrative_role', 'fact_status', 'progression')}
+        def create(rows, mode, **kwargs):
+            units = [dict(unit_id='local', start_slide_id=r['slide_id'], end_slide_id=r['slide_id'], visual_intent=dict(intent)) for r in rows]
+            plan = agents._normalize_story_plan(dict(context, semantic_units=units, story_beats=agents._beats_from_semantic_units(agents._normalize_semantic_units(units, rows))), rows, mode, 'enhanced_beta')
+            plan.update(generation_source='gemini', agent0_source_fingerprint='global')
+            return plan
+        with tempfile.TemporaryDirectory() as tmp, patch.object(agents, 'gemini_configured', return_value=True), patch.object(agents, 'create_story_plan', side_effect=create) as generate:
+            path = Path(tmp)/'full.json'
+            result = agents.load_or_create_story_plan(scenes, path=path, story_context=context, require_ai_success=True, director_strategy='enhanced_beta')
+            self.assertEqual(len(result['semantic_units']), 437)
+            self.assertTrue(all(u['visual_intent'] == intent for u in result['semantic_units']))
+            path.unlink()  # Simulate failure after all parts persisted, before full plan.
+            generate.reset_mock()
+            resumed = agents.load_or_create_story_plan(scenes, path=path, story_context=context, require_ai_success=True, director_strategy='enhanced_beta', resume=True)
+            generate.assert_not_called()
+            self.assertEqual(resumed['semantic_units'], result['semantic_units'])
+
 if __name__ == '__main__':
     unittest.main()
