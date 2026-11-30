@@ -1,5 +1,6 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api } from './api'
+import { ttsEditorFailure } from './ttsEditorState.js'
 import { taskImagePoolEnabled } from './taskImagePool'
 import { guidedServiceParameters, guidedServiceRoutes } from './guidedServiceRoutes.js'
 import { visualPresentation, hydrateVideoPresentation } from './videoPresentation'
@@ -3184,7 +3185,7 @@ async function loadTtsEditor() {
       ttsPauseDrafts[item.index] = Number(item.pause_after || 0)
     }
   } catch (error) {
-    ttsEditor.value = { available: false, message: error.message || '无法读取逐句配音', segments: [], task: { status: 'failed', message: '' } }
+    ttsEditor.value = ttsEditorFailure(error)
   } finally {
     ttsEditorLoading.value = false
   }

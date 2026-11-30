@@ -232,7 +232,7 @@
             <label class="creation-preference-toggle">
               <span>
                 <strong>新建任务时恢复推荐默认值</strong>
-                <small v-if="restoreDefaultsOnNewProject">图文分步关闭 · 动态画面优先 · 节奏标准 · 情绪参考原音频</small>
+                <small v-if="restoreDefaultsOnNewProject">逐步确认独立记忆 · 动态画面优先 · 节奏标准 · 情绪参考原音频；已有草稿保留各自设置</small>
                 <small v-else>沿用上次使用的分步模式、节奏与情绪</small>
               </span>
               <span class="inline-switch">
@@ -462,7 +462,7 @@
     <LanguageModelPresets v-if="studioKind!=='subtitle'" :disabled="studioBusy" :cloud-pool="form.use_cloud_image_pool"/>
       <div class="creation-side-actions">
     <div v-if="studioKind==='video'" class="create-footer dynamic-create-footer">
-      <label v-if="!form.dynamic_video"><input v-model="form.step_mode" type="checkbox"/>逐步确认<small>配音与画面完成后，由你确认再继续</small></label>
+      <label v-if="!form.dynamic_video"><input v-model="form.step_mode" type="checkbox" :disabled="studioBusy" @change="rememberStepMode"/>逐步确认<small>{{form.step_mode?'已开启：配音完成先停下，确认后才出图；画面完成再确认导出':'已关闭：配音、出图、导出连续执行'}}；仅影响本次新任务，续跑沿用原任务模式</small></label>
       <label v-else class="one-click-video-option"><input v-model="form.dynamic_auto_advance" type="checkbox"/><span><b>一键出视频</b><small>仍使用完整分步流程；阶段成功后由 OCV 自动确认并继续，异常时停下等待处理。</small></span></label>
       <button class="primary" :disabled="studioBusy||studioHasRunning||!canSubmitGeneration" @click="launch">{{studioBusy?'正在提交…':form._rerun_source_project?'重新运行 →':form.dynamic_video?(form.dynamic_auto_advance?'一键开始制作 →':'生成配音与字幕 →'):'开始生成 →'}}</button>
     </div>

@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.01.2",
-  "release_order": 2026120102,
-  "display_version": "2026.12.01 长文分段合并修复",
+  "release_id": "2026.12.01.3",
+  "release_order": 2026120103,
+  "display_version": "2026.12.01 分步模式与分段规划修复",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.01.2/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.01.3/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "修复长文分段合并仍被旧96单元上限截断的问题，完整保留叙事增强视觉意图；合并覆盖失败明确停止，不回退替换已完成规划。保留上一版分段缓存，可对原任务断点续跑。包含长文分段和输出预算修复。请等任务结束后更新并重启，勿清理原任务缓存。",
-  "content_fingerprint": "5da7ea1af8fe24080ee35f6d1b15c3404dcd0ee7a3c38d0a6aca4904aa3c4990"
+  "notes": "修复新项目分步模式被恢复默认设置重置；分步偏好独立记忆，草稿保留自身设置。修复视频分段规划因边界字段丢失而重复规划，已投影规划异常时明确停止而非自动重规划。配音页区分任务状态限制、读取失败与暂无逐句配音，不解除运行中编辑保护。请等任务结束后更新并重启；已有任务续跑保留原模式。",
+  "content_fingerprint": "283a4ce42e7f3372991c135ad0416d5ac557523ce1b2423a849988173b7e7ae3"
 }

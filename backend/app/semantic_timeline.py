@@ -56,8 +56,10 @@ def normalize_scene(item: dict[str, Any], index: int) -> dict[str, Any]:
     source_boundary_after = str(item.get("source_boundary_after") or "none").strip().lower()
     if source_paragraph_id:
         normalized["source_paragraph_id"] = source_paragraph_id
-    if source_boundary_after in {"line", "paragraph"}:
-        normalized["source_boundary_after"] = source_boundary_after
+    # This field participates in Agent 1's source fingerprint. Preserve the
+    # explicit "none" as well as absence; Module 3 only adds visual summaries.
+    if "source_boundary_after" in item:
+        normalized["source_boundary_after"] = item["source_boundary_after"]
     if bool(item.get("hard_boundary_before")):
         normalized["hard_boundary_before"] = True
     structural_blank_after = float(item.get("structural_blank_after") or 0)

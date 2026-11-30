@@ -3,6 +3,7 @@
 // 所有动作调用 useWorkspace 原有函数；不改变接口、payload、确认和计费说明。
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { followNarration } from '../../narrationFollow.js'
+import { ttsEditorEmptyTitle } from '../../ttsEditorState.js'
 import TtsFindReplace from '../TtsFindReplace.vue'
 import TtsStructureControls from '../TtsStructureControls.vue'
 import TtsRebuildButton from '../TtsRebuildButton.vue'
@@ -170,7 +171,7 @@ const taskTitle = computed(() => running.value ? (task.value.cancel_requested ? 
 
     <div v-if="ws.ttsEditorLoading" class="wb-empty"><b>正在读取逐句配音…</b></div>
     <div v-else-if="!editor.available || !segments.length" class="wb-empty">
-      <b>还没有可编辑的逐句配音</b>
+      <b>{{ ttsEditorEmptyTitle(editor) }}</b>
       <p>{{ editor.message || '配音生成后，这里会列出全部句子，可以逐句试听、修正发音和字幕。' }}</p>
       <GuidedStage class="wb-empty-stage" />
     </div>

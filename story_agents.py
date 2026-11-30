@@ -1806,9 +1806,16 @@ def load_or_create_story_plan(
         if source_matches and strategy_matches and context_matches and plan_is_current and (
             plan_is_ai or (may_reuse_fallback and not require_ai_success)
         ):
+            if existing.get('planning_scope') == 'global_agent1_projection':
+                if not _normalize_semantic_units(existing.get('semantic_units'), scenes):
+                    raise _planning_failure('Agent 1', '全文投影分段覆盖校验失败；保留原规划，不自动重新调用模型')
+                if director_strategy == DIRECTOR_STRATEGY_ENHANCED:
+                    _validate_visual_intents(existing['semantic_units'])
             reason = "断点续跑" if resume else "上下文未变化"
             print(f"Agent 1：{reason}，复用故事规划: {path}", flush=True)
             return existing
+        if isinstance(existing, dict) and existing.get('planning_scope') == 'global_agent1_projection':
+            raise _planning_failure('Agent 1', '全文投影分段与当前字幕或策略不匹配；请恢复一致的时间轴后续跑，不自动重新调用模型')
         if source_matches and gemini_configured():
             print("Agent 1：发现旧版或本地降级规划，Gemini 已配置，将重新生成。", flush=True)
 

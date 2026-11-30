@@ -6,9 +6,14 @@ import { readCloudChannelPreference, saveCloudChannelPreference } from './cloudP
 import { taskImagePoolPreference } from './taskImagePool'
 import { imageRouteSelection, serviceImageRouteUpdate } from './projectImageRoute'
 import { followNarration } from './narrationFollow'
+import { resolveStepMode, persistStepMode } from './stepModePreference'
 
 // Navigation never cancels a task. A single useWorkspace instance keeps polling.
 export function useStudio(w) {
+  function rememberStepMode() {
+    persistStepMode(localStorage, Boolean(w.form.step_mode))
+    saveDraft()
+  }
   async function cancelStudioGuidedWorkflow() {
     return w.cancelGuidedWorkflow((job) => {
       const form = JSON.parse(JSON.stringify(creationDefaults))
@@ -316,7 +321,7 @@ export function useStudio(w) {
     else {
       const modePreference=restoreDefaultsOnNewProject.value?undefined:savedCreationPreferences()?.dynamic_text_mode
       w.form.dynamic_text_mode=normalizeDynamicTextMode(modePreference,DEFAULT_DYNAMIC_TEXT_MODE)
-      if(restoreDefaultsOnNewProject.value){w.form.step_mode=false;w.form.visual_pacing_preset='standard';w.form.tts_emotion=''}
+      if(restoreDefaultsOnNewProject.value){w.form.visual_pacing_preset='standard';w.form.tts_emotion=''}
       else {const saved=savedCreationPreferences();if(saved){w.form.step_mode=Boolean(saved.step_mode);w.form.visual_pacing_preset=['auto','slow','standard','fast','custom'].includes(saved.visual_pacing_preset)?saved.visual_pacing_preset:w.form.visual_pacing_preset;w.form.tts_emotion=String(saved.tts_emotion||'')}}
       w.form.project_name=w.randomProjectName();w.form.script='';w.form.source_audio_id='';w.form.skip_tts=false;w.form.skip_text_correction=false;w.form.reference_image_ids=[];w.form.protagonist_reference_image_id='';w.referenceImageNames.value=[];w.protagonistReferenceImageError.value='';w.subtitleForm.project_name='字幕_'+new Date().toLocaleDateString();w.subtitleForm.source_audio_id='';w.subtitleForm.reference_text='';w.sourceAudioName.value='';w.scriptUploadName.value='';w.subtitleAudioName.value=''
     }
@@ -330,7 +335,7 @@ export function useStudio(w) {
     }
     if(!draft){w.form.method=readCloudChannelPreference();w.form.task_image_pool=null;w.form.language_route=null}
     w.form.dynamic_video=dynamic
-    if(dynamic)w.form.step_mode=true
+    w.form.step_mode=resolveStepMode({dynamic,draft:draft?.form,storage:localStorage,legacy:savedCreationPreferences()?.step_mode})
     if(draft?.rerun&&!w.form._rerun_tts_baseline)w.form._rerun_tts_baseline=rerunTtsSnapshot()
     draftLoading=false;saveDraft()
   }
@@ -530,5 +535,5 @@ export function useStudio(w) {
     try{const result=await api.insertVisualTimingPicture(w.visualEditorProjectId.value,item.id,sentence.slide_id);w.visualEditor.value=result;w.hydrateVisualSubtitleDrafts({preserveDirty:false});const added=result.items.find(row=>row.id.startsWith('poster_added_')&&row.slides?.includes(sentence.slide_id));w.visualTimingSelectedId.value=added?.id||item.id;w.visualEditor.value.task={status:'completed',action:'timing_insert',message:'黑色占位画面已加入并选中；现在可以填写提示词重绘、上传参考图或替换本地图片。'}}
     catch(e){w.visualEditor.value.task={status:'failed',action:'timing_insert',message:e.message||'添加画面失败'}}finally{visualPictureInsertBusy.value=false}
   }
-return {cancelStudioGuidedWorkflow,narrationList,narrationPlayingIndex,narrationPlayback,canReturnDynamicStoryboard,activeVideoProjectId,pendingVideoImageRoute,imageRouteApplied,serviceImageProfileSaved,studioSceneAssets,codexBridgeAvailable,handoffToCodex,openCodexDraft,openCodexProject,closeServices,openDynamicAudio,enterDynamicStoryboard,editingDynamicAudio,restoreDefaultsOnNewProject,duplicateStudioProject,resetStudioProject,studioDraftsExpanded,visibleStudioDrafts,deleteStudioDraft,clearStudioDrafts,studioPage,studioTab,studioDrawer,studioKind,studioError,studioBusy,studioSearch,studioFilter,studioSentence,studioLogsOpen,studioSaveState,studioDrafts,studioJobs,studioJob,studioLiveJobs,studioTabs,studioSelectedImage,studioSelectedImageIndex,canSelectPreviousImage,canSelectNextImage,selectAdjacentVisualImage,studioAudio,studioVideo,studioTaskLogs,studioReferenceAssets,studioTitle,studioHasRunning,typeOf,typeLabel,goHome,newProject,openProject,launch,changeStudioPage,openLogs,refreshEditorData,reconnectStudio,chooseTab,studioSubtitles,studioSubtitleMessage,exportStudioSubtitles,visualSubtitleSplitDialog,visualPictureInsertBusy,openVisualSubtitleSplit,closeVisualSubtitleSplit,playVisualSubtitleSplitRange,applyVisualSubtitleSplit,insertVisualPicture}
+return {rememberStepMode,cancelStudioGuidedWorkflow,narrationList,narrationPlayingIndex,narrationPlayback,canReturnDynamicStoryboard,activeVideoProjectId,pendingVideoImageRoute,imageRouteApplied,serviceImageProfileSaved,studioSceneAssets,codexBridgeAvailable,handoffToCodex,openCodexDraft,openCodexProject,closeServices,openDynamicAudio,enterDynamicStoryboard,editingDynamicAudio,restoreDefaultsOnNewProject,duplicateStudioProject,resetStudioProject,studioDraftsExpanded,visibleStudioDrafts,deleteStudioDraft,clearStudioDrafts,studioPage,studioTab,studioDrawer,studioKind,studioError,studioBusy,studioSearch,studioFilter,studioSentence,studioLogsOpen,studioSaveState,studioDrafts,studioJobs,studioJob,studioLiveJobs,studioTabs,studioSelectedImage,studioSelectedImageIndex,canSelectPreviousImage,canSelectNextImage,selectAdjacentVisualImage,studioAudio,studioVideo,studioTaskLogs,studioReferenceAssets,studioTitle,studioHasRunning,typeOf,typeLabel,goHome,newProject,openProject,launch,changeStudioPage,openLogs,refreshEditorData,reconnectStudio,chooseTab,studioSubtitles,studioSubtitleMessage,exportStudioSubtitles,visualSubtitleSplitDialog,visualPictureInsertBusy,openVisualSubtitleSplit,closeVisualSubtitleSplit,playVisualSubtitleSplitRange,applyVisualSubtitleSplit,insertVisualPicture}
 }
