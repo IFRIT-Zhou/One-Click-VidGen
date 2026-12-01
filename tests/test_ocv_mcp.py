@@ -35,6 +35,7 @@ class FakeBackend:
     def __init__(self, schema):
         self.schema, self.user, self.revision = schema, 1, 3
         self.calls, self.error = [], None
+        self.bookkeeping = []
         self.wait = None
         self.enabled = True
 
@@ -54,6 +55,16 @@ class FakeBackend:
             return {'id': 'a'*32, 'revision': self.revision, 'status': 'video_review', 'timeline_token': 't'*64}
         if method == 'GET' and path == '/api/jobs/job1':
             return {'id': 'job1', 'status': 'completed', 'updated_at': self.revision, 'step': 'render'}
+        # Adapter bookkeeping (cost wording, AI budget and activity log), not native submissions.
+        if path.endswith('/shot-status'):
+            self.bookkeeping.append((method, path))
+            return {'revision': self.revision, 'shots': [], 'routes': {}}
+        if path.endswith('/agent-budget'):
+            self.bookkeeping.append((method, path))
+            return {'limits': {}, 'used': {}, 'remaining': {}, 'limited': False}
+        if '/agent-activity' in path:
+            self.bookkeeping.append((method, path, kwargs.get('json')))
+            return {'entry_id': 'e' * 32} if path.endswith('/agent-activity') else {'ok': True}
         self.calls.append((method, path, kwargs))
         if self.wait:
             self.wait.wait(4)
@@ -249,6 +260,29 @@ class McpAdapterTests(unittest.TestCase):
         plan = self.prep()
         self.assertEqual(plan['status'], 'prepared')
         self.assertFalse(self.backend.calls)
+
+    def test_ai_budget_rejection_blocks_dispatch_and_logs_outcome(self):
+        original = self.backend.call
+        def call(method, path, **kwargs):
+            if method == 'POST' and path.endswith('/agent-activity'):
+                self.backend.bookkeeping.append((method, path, kwargs.get('json')))
+                raise ApiError(409, {'code': 'AGENT_BUDGET_EXCEEDED', 'message': '超出用户为本项目设定的 AI 预算'})
+            return original(method, path, **kwargs)
+        self.backend.call = call
+        plan = self.prep('ocv_video_redraw', {'path': {'identity': 'a'*32, 'shot_id': 's1'},
+                                              'body': {'revision': 3, 'prompt': 'x'}})
+        self.assertEqual(plan['ai_budget']['estimate'], {'image_requests': 1})
+        receipt = self.adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertEqual(receipt['status'], 'failed')
+        self.assertEqual(receipt['result']['error']['code'], 'AGENT_BUDGET_EXCEEDED')
+        self.assertFalse(self.backend.calls)
+        self.backend.call = original
+        ok = self.prep(request_id='request_999')
+        self.adapter.commit(ok['plan_id'], confirmed=True)
+        self.completed(ok['plan_id'])
+        posts = [b for b in self.backend.bookkeeping if b[0] == 'POST']
+        self.assertTrue(any(b[1].endswith('/agent-activity') and b[2]['operation'] == 'ocv_video_export' for b in posts))
+        self.assertTrue(any(b[1].endswith('/result') for b in posts))
 
     def test_confirmation_required(self):
         plan = self.prep()

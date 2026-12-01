@@ -10,6 +10,7 @@ import ShotVideoOptions from './ShotVideoOptions.vue'
 import OperationStatus from './OperationStatus.vue'
 import LanguageModelPresets from './LanguageModelPresets.vue'
 import ProjectImageRoute from './ProjectImageRoute.vue'
+import AgentBudgetPanel from './AgentBudgetPanel.vue'
 import ResizableShotWorkspace from './ResizableShotWorkspace.vue'
 import WorkspacePanels from './WorkspacePanels.vue'
 import ShotResultOverview from './ShotResultOverview.vue'
@@ -497,6 +498,8 @@ const warnedShots=computed(()=>warnedShotRows.value.length)
 async function showWarning(index){selected.value=index;boundary.value=1;closeBoundaryEditor();await nextTick();const details=document.querySelector('.current-shot-warning');if(details){details.open=true;details.scrollIntoView({behavior:'smooth',block:'center'})}}
 const planningCanResume=computed(()=>Boolean(project.value?.planning_resume_available)&&!dirty.value)
 const planningButtonLabel=computed(()=>planningCanResume.value?'继续未完成规划':project.value?.shots?.length?'重新规划':'重试规划')
+const planningProblemShots=computed(()=>(project.value?.shots||[]).map((shot,index)=>({shot,index})).filter(({shot})=>!shot.image_prompt?.trim()||(shot.kind==='video'&&(!shot.action?.trim()||!shot.video_prompt?.trim()))||String(project.value?.error||'').includes(shot.id)))
+function readableShotError(message){let text=String(message||'');for(const [i,shot] of (project.value?.shots||[]).entries()){const label=`第 ${String(i+1).padStart(2,'0')} 镜（${shot.id}）`;if(!text.includes(label))text=text.replaceAll(shot.id,label)}return text}
 const replanMode=ref('text_assisted'),replanRegroup=ref(false)
 watch(()=>[project.value?.id,project.value?.creation_parameters?.dynamic_text_mode,project.value?.settings?.dynamic_text_mode],()=>{
  replanMode.value=normalizeDynamicTextMode(project.value?.creation_parameters?.dynamic_text_mode??project.value?.settings?.dynamic_text_mode)
@@ -545,7 +548,7 @@ async function saveImageRoute(selection){
   emit('image-route-applied',updated.id)
  }catch(e){if(e.status===401)requestCloudLogin();throw e}
 }
-const autoAppliedRoute=ref('')
+const autoAppliedRoute=ref(''),agentBudgetSummary=ref('')
 watch(()=>project.value?.id,()=>{autoAppliedRoute.value=''})
 async function applyDefaultImageRoute(){
  // A project that never chose an image route uses the user's saved default (接口与服务), if any.
@@ -1053,7 +1056,7 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
  <section v-if="project&&view==='export'" class="video-card video-history-panel">
   <VideoBookends :settings="exportBookends" :disabled="busy||exportRunning" />
   <div class="history-heading"><div><p class="eyebrow">阶段 5</p><h2>合成与导出</h2><p class="muted">动态片段按字幕时长裁切，静态镜头自动补帧；旁白和字幕始终沿用本任务确认后的时间轴。</p></div><span class="readonly-badge">{{project.status==='completed'?'已完成':exportRunning?'正在合成':project.status==='export_failed'?'需要重试':'等待合成'}}</span></div>
-  <p v-if="project.error" class="studio-notice error">{{project.error}} <button v-if="project.cloud_login_required" @click="requestCloudLogin">重新登录</button></p>
+  <p v-if="project.error" class="studio-notice error">{{readableShotError(project.error)}} <button v-if="project.cloud_login_required" @click="requestCloudLogin">重新登录</button></p>
   <details class="export-layout-panel" v-if="project.shots.length"><summary>调整成片布局与字幕 <span class="muted">{{exportLayoutDirty?'有修改 · 合成时保存':'拖动画面、缩放、调整字幕位置'}}</span></summary>
    <div class="export-layout-content"><div class="export-layout-context"><label>选择预览分镜<select v-model="selected"><option v-for="(shot,index) in project.shots" :key="shot.id" :value="index">第 {{String(index+1).padStart(2,'0')}} 镜 · {{shot.summary||shot.title||shot.id}}</option></select></label><p class="muted">仅切换预览素材，布局统一用于全部镜头。调整后点击“按当前选项重新合成”或“开始合成”保存并生效，不会重新出图或生成视频。</p><label class="export-audio-option"><input type="checkbox" :checked="exportLayoutVariant!=='raw'" @change="exportLayoutVariant=$event.target.checked?'both':'raw'"><span>预览显示字幕（不改变输出版本）</span></label></div>
    <SubtitleStyleEditor :settings="exportLayoutSettings" :variant="exportLayoutVariant" dynamic hide-editions :readonly="exportRunning||busy" :preview-image="selectedShot?.image?imageUrl(selectedShot):''" :preview-shot-id="selectedShot?.id" :preview-url="base+'/'+project.id+'/layout-preview'" />
@@ -1075,9 +1078,18 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
   <section v-if="project&&view==='storyboard'" class="video-card video-project dv-root">
   <p v-if="project.status==='planning'" class="studio-notice" role="status" aria-live="polite">正在根据配音和字幕规划动静分镜，下方会显示进度；完成后自动展开镜头列表。</p>
   <p v-else-if="!project.shots.length&&(project.error||error)" class="studio-notice">{{planningCanResume?'已有规划进度已保存，点击“继续未完成规划”即可接着处理（会调用 API）。':'分镜规划尚未完成，可以点击“重试规划”重新运行（会调用 API）。'}}</p>
+  <section v-if="project.status==='storyboard_review'&&(project.error||project.planning_resume_available)" class="studio-notice" aria-label="规划恢复">
+   <strong>规划尚未完成，已有结果已保留</strong>
+   <p>可继续未完成步骤，或定位到单镜手动修改后保存；单镜重规划调用语言 API，不自动生成图片和视频。发言归属冲突仍需通过校验。</p>
+   <button v-if="planningCanResume" :disabled="busy" @click="plan">继续未完成规划</button>
+   <span v-for="item in planningProblemShots" :key="item.shot.id">
+    <button :disabled="busy" @click="selected=item.index">定位第 {{String(item.index+1).padStart(2,'0')}} 镜并手动修改</button>
+    <button v-if="item.shot.kind==='video'" :disabled="busy" @click="refreshShotPrompts(item.shot,'full')">只重规划第 {{String(item.index+1).padStart(2,'0')}} 镜</button>
+   </span>
+  </section>
   <p v-if="project.planning_recovery" class="studio-notice" role="status">{{project.planning_recovery}}</p>
   <div ref="deckElement" class="dv-deck">
-   <section v-if="project.audio" class="dv-transport" aria-label="总配音与镜头时间线">
+   <section v-if="project.audio" class="dv-transport" :class="{'is-portrait':project.settings?.ratio==='9:16'}" aria-label="总配音与镜头时间线">
     <button class="dv-play" type="button" :aria-label="deckPlaying||deckLoading?'暂停总配音':'播放总配音'" @click="toggleDeckAudio"><svg v-if="!deckPlaying&&!deckLoading" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg><svg v-else viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/></svg></button>
     <div class="dv-clock"><b>{{deckClock(deckNow)}}</b><span>/ {{deckClock(deckLength)}}<em v-if="deckLoading" class="dv-loading">加载画面…</em></span><small v-if="project.source_project" :title="'配音字幕来源：'+project.source_project.name">来源：{{project.source_project.name}}</small></div>
     <div ref="deckTrack" class="dv-track" role="slider" tabindex="0" aria-label="总配音进度，每块是一个镜头（左右方向键快进快退，空格播放暂停）" :aria-valuemin="0" :aria-valuemax="Math.round(deckLength)" :aria-valuenow="Math.round(deckNow)" :aria-valuetext="deckClock(deckNow)" @pointerdown="deckDown" @pointermove="deckMove" @pointerup="deckScrub=false" @pointercancel="deckScrub=false" @keydown="deckKey">
@@ -1100,7 +1112,7 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
     </div>
    </section>
   </div>
-  <p v-if="project.error" class="studio-notice error">{{project.error}} <button v-if="project.cloud_login_required" @click="requestCloudLogin">重新登录</button></p>
+  <p v-if="project.error" class="studio-notice error">{{readableShotError(project.error)}} <button v-if="project.cloud_login_required" @click="requestCloudLogin">重新登录</button></p>
   <section v-if="warnedShots" class="prompt-warning-index" aria-label="建议核对的镜头"><div><strong>{{warnedShots}} 个镜头存在需要留意的提示词差异</strong><p class="muted">可能涉及遗漏的短文字、阶段内容混用或要求冲突，不代表生成失败。点击镜头查看详情；可检查后继续确认。</p></div><button v-for="row in warnedShotRows" :key="row.shot.id" type="button" :class="{active:selected===row.index}" @click="showWarning(row.index)"><b>第 {{String(row.index+1).padStart(2,'0')}} 镜</b><span>{{row.notes.map(note=>note.label).join('；')}}</span></button></section>
   <details v-if="promptWarnings.length" :key="selected" class="shot-subtitles current-shot-warning"><summary>第 {{String(selected+1).padStart(2,'0')}} 镜{{shotHasPromptWarning(selectedShot)?'核对详情':'措辞比对记录'}} · {{promptWarnings.length}} 条</summary><p class="muted">以下来自字面比对，不是语义判定。称呼、说法或气泡名称不同，不一定影响画面；请结合实际提示词判断。</p><p v-for="(note,i) in promptWarnings" :key="i" :class="{'prompt-note-warning':note.severity==='warning'}"><span class="prompt-note-level">{{note.severity==='warning'?'建议核对':'措辞记录'}}</span>{{note.label}}</p></details>
   <details v-if="project.planning_recovery&&project.shots[selected]?.visual_description&&!project.shots[selected]?.image_prompt" open class="shot-subtitles"><summary>当前镜头已保存的核心画面草案（尚未定稿）</summary><p>{{project.shots[selected].visual_description}}</p><p class="muted">可参考此草案，在下方补齐核心分镜图提示词和视频提示词；保存并确认前不会生成图片。</p></details>
@@ -1112,7 +1124,7 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
    <p v-if="videoModelError&&modelShots.some(shot=>shot.video_status!=='completed'&&optionsFor(shot).backend==='api')" class="studio-notice error">{{videoModelError}}</p>
    <p v-if="dynamicShots.some(shot=>shot.video_status!=='completed'&&(shot.video_terminal||shot.video_status==='failed'||(shot.video_status==='unknown'&&!shot.video_resume_available)))" class="duration-repair-note needs-review">批量处理会跳过失败或状态待核实的镜头，请在左侧选择相应镜头查看原因。确认失败的任务需单独点击“重新付费生成”。</p>
    <OperationStatus v-if="videoRunning||busy" title="动态镜头运行状态" :pending="busy" :task="{status:videoRunning?'running':'',message:project.status==='video_stopping'?'正在停止后续处理；已提交的服务端任务可能继续运行':'当前批次正在处理，可切换镜头查看各自状态'}" :summary="videoBatchSummary"/>
-   <p v-if="project.error" class="studio-notice error">{{project.error}}</p>
+   <p v-if="project.error" class="studio-notice error">{{readableShotError(project.error)}}</p>
   </template>
   <div v-if="project.video_waiting_queue?.length&&!videoRunning" class="production-queue-notice"><span>已保存的生成队列待继续，刷新或关闭页面不会丢失。</span><button class="primary-btn" :disabled="busy" @click="resumeVideoQueue">继续等待队列</button></div>
   <div v-if="project.shots.length" class="dv-grid">
@@ -1124,6 +1136,7 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
     <span class="dv-chip"><small>出图</small><span :title="'本项目出图：'+projectImageRouteSummary">{{projectImageRouteSummary}}</span><button type="button" class="dv-link" aria-label="修改本项目出图" @click="openProjectSettings('image')">修改</button></span>
     <span v-if="dynamicShots.length" class="dv-chip"><small>动态</small><span :title="'动态视频：'+videoRouteMix">{{videoRouteMix}}</span></span>
     <span class="dv-chip"><small>规划</small><span :title="'规划渠道：'+(projectLanguageCloud?'云端语言模型号池':'个人 API 配置')">{{projectLanguageCloud?'云端语言模型号池':'个人 API 配置'}}</span><button type="button" class="dv-link" aria-label="修改规划渠道" @click="openProjectSettings('language')">修改</button></span>
+    <span class="dv-chip"><small>AI 预算</small><span :title="'AI 通过 MCP 提交生成的上限：'+(agentBudgetSummary||'未设上限')">{{agentBudgetSummary||'未设上限'}}</span><button type="button" class="dv-link" aria-label="设置 AI 预算并查看 AI 操作记录" @click="openProjectSettings('agent')">设置</button></span>
     <button type="button" class="dv-corner-btn" :disabled="busy||!canEditStructure" @click="openProjectSettings('language')">重新规划全部画面…</button>
    </section>
    <header v-if="selectedShot" class="dv-head">
@@ -1290,6 +1303,9 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
   <section class="dv-settings" role="dialog" aria-modal="true" aria-label="项目设置">
    <header><div><b>项目设置</b><small>只影响这个动态视频项目之后的规划和生成；已有配音、图片和视频保留。</small></div><button type="button" aria-label="关闭项目设置" @click="projectSettingsOpen=''">×</button></header>
    <div ref="projectSettingsBody" class="dv-settings-body">
+    <div data-settings-section="agent">
+ <AgentBudgetPanel v-if="project" :key="project.id" :project-id="project.id" :open="projectSettingsOpen==='agent'" @summary="agentBudgetSummary=$event" />
+    </div>
     <div data-settings-section="image">
  <ProjectImageRoute v-if="project" ref="imageRouteEditor" :project="project" :pending="props.pendingImageRoute" :disabled="busy||!canEditStructure||videoRunning" :save-route="saveImageRoute" :auto-applied="autoAppliedRoute" />
     </div>
@@ -1469,6 +1485,7 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
 .dv-track{position:relative;display:block;height:48px;cursor:pointer;touch-action:none;border-radius:8px;outline-offset:3px;min-width:0}
 .dv-span{position:absolute;top:0;bottom:0;border-radius:6px;overflow:hidden;opacity:.6;outline:2px solid transparent;outline-offset:-2px;border-bottom:3px solid var(--dv-line);background:var(--dv-soft)}
 .dv-span img{width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}
+.dv-transport.is-portrait .dv-track{height:112px}.dv-transport.is-portrait .dv-span img{object-position:center 30%}
 .dv-span b{position:absolute;left:5px;top:3px;font-size:10px;color:#fff;text-shadow:0 1px 2px #000}
 .dv-span.is-current{opacity:1;outline-color:var(--ocv-accent,#81d9bd)}
 .dv-span.t-ok{border-bottom-color:var(--ocv-accent,#81d9bd)}.dv-span.t-run{border-bottom-color:var(--ocv-accent,#81d9bd);animation:dv-blink 1.4s infinite}.dv-span.t-bad{border-bottom-color:var(--ocv-danger,#ed9292)}.dv-span.t-warn{border-bottom-color:var(--ocv-warning,#d6bc87)}.dv-span.t-static{border-bottom-color:color-mix(in srgb,var(--ocv-text,#eef3f1) 35%,transparent)}

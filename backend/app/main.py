@@ -559,6 +559,8 @@ from .image_route_default import router as image_route_default_router
 app.include_router(image_route_default_router)
 from .ocv_mcp_endpoint import router as ocv_mcp_endpoint_router
 app.include_router(ocv_mcp_endpoint_router)
+from .agent_ops import router as agent_ops_router
+app.include_router(agent_ops_router)
 from .image_profiles import router as image_profiles_router
 app.include_router(image_profiles_router)
 from .subtitle_preview import router as subtitle_preview_router

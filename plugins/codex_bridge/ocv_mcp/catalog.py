@@ -136,6 +136,9 @@ sources|GET|/sources|read|列出可导入的配音来源。
 from_project|POST|/from-project|edit|从既有配音任务创建动态项目。
 by_audio|GET|/by-audio-task/{job_id}|read|按配音任务查询动态项目。
 get|GET|/{identity}|read|读取动态项目、镜头、最终字幕、任务状态和 revision。
+wait|GET|/{identity}/wait|read|等待本项目发生变化再返回（最多 55 秒，query.timeout 默认 45），只返回变化的镜头、项目状态与新日志；首次不带 since 立即返回当前状态和 token，之后把 token 作为 query.since 传回。query.ids 逗号分隔只盯指定镜头。等待出图、视频、导出时用它代替反复轮询；timed_out=true 表示期间没有变化，可直接再次调用。
+agent_budget|GET|/{identity}/agent-budget|read|读取用户为本项目设定的 AI 预算（出图张数、付费动态镜头数、规划/改写任务数）、已用与剩余；null 表示不限。预算只能由用户在 OCV 界面修改，超出时提交会被拒绝。
+agent_activity|GET|/{identity}/agent-activity|read|读取 AI 通过 MCP 在本项目做过的修改与生成记录（时间、操作、镜头、估算用量、结果），也是向用户汇报花费的依据。
 shot_status|GET|/{identity}/shot-status|read|轻量读取各镜状态（几 KB）：类型、出图/视频状态、排队、采用方式、需复核标记、简短错误与本项目渠道；ids 逗号分隔只查指定镜头，since_revision 与当前 revision 相同时只返回 unchanged=true。轮询进度、确认影响范围优先用它，不必读取整个项目。
 edit|PUT|/{identity}|edit|保存完整镜头方案；局部修改优先使用 bridge_patch_apply。
 settings|POST|/{identity}/settings|edit|保存本项目设置，不改全局默认。

@@ -5,7 +5,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'plugins/codex_bridge'))
-from ocv_mcp.adapter import Adapter, operation_cost, project_cost, UNPRICED  # noqa: E402
+from ocv_mcp.adapter import Adapter, ApiError, budget_identity, estimate_units, operation_cost, project_cost, UNPRICED  # noqa: E402
 from ocv_mcp.catalog import OPERATIONS  # noqa: E402
 
 OPS = {op.name: op for op in OPERATIONS}
@@ -69,6 +69,45 @@ class CostTests(unittest.TestCase):
         quiet = Client(STATUS)
         adapter.cost(quiet, OPS['ocv_video_structure'], args)
         self.assertEqual(quiet.paths, [])
+
+
+class BudgetTests(unittest.TestCase):
+    def test_estimates(self):
+        status = {**STATUS, 'shots': STATUS['shots'] + [{'id': 'e', 'kind': 'static', 'image_status': 'failed'}],
+                  'scene_assets': {'pending': 2}}
+        units, _, shots = estimate_units(OPS['ocv_video_images_generate'], {}, status)
+        self.assertEqual(shots, ['a', 'b', 'c', 'd', 'e'])  # STATUS rows carry no image_status, so all count
+        self.assertEqual(units['image_requests'], sum(1 for r in status['shots'] if r.get('image_status') != 'completed'))
+        self.assertEqual(estimate_units(OPS['ocv_video_scene_generate'], {}, status)[0], {'image_requests': 2})
+        self.assertEqual(estimate_units(OPS['ocv_video_generate'], {'body': {}}, STATUS)[0], {'paid_video_shots': 1})
+        self.assertEqual(estimate_units(OPS['ocv_video_plan'], {}, STATUS)[0], {'language_tasks': 1})
+        self.assertEqual(estimate_units(OPS['ocv_bridge_batch_apply'], {'body': {'items': [{'shot_id': 'a'}, {'shot_id': 'b'}]}}, STATUS)[0],
+                         {'image_requests': 2})
+        self.assertEqual(estimate_units(OPS['ocv_video_structure'], {}, STATUS)[0], {})
+
+    def test_identity_scope(self):
+        self.assertEqual(budget_identity(OPS['ocv_video_redraw'], {'path': {'identity': 'p'}}), 'p')
+        self.assertIsNone(budget_identity(OPS['ocv_video_get'], {'path': {'identity': 'p'}}))
+        self.assertIsNone(budget_identity(OPS['ocv_image_studio_create'], {}))
+
+    def test_reserve_rejects_and_fails_closed(self):
+        adapter = Adapter.__new__(Adapter)
+        detail = {'code': 'AGENT_BUDGET_EXCEEDED', 'message': '超出'}
+
+        class Rejecting(Client):
+            def call(self, method, path, **kwargs):
+                if path.endswith('/agent-activity'):
+                    raise ApiError(409, detail)
+                return STATUS
+        args = {'path': {'identity': 'p1', 'shot_id': 'a'}, 'body': {}}
+        self.assertEqual(adapter.reserve(Rejecting(), OPS['ocv_video_redraw'], args, 'plan'), (None, detail))
+
+        class Old(Client):
+            def call(self, method, path, **kwargs):
+                raise ApiError(404, 'Not Found')
+        entry, error = adapter.reserve(Old(), OPS['ocv_video_redraw'], args, 'plan')
+        self.assertIsNone(entry)
+        self.assertEqual(error['code'], 'AGENT_BUDGET_UNAVAILABLE')
 
 
 if __name__ == '__main__':

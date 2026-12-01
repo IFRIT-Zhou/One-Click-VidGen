@@ -1335,7 +1335,7 @@ h3 { font-size: 1.05rem; margin-bottom: 0.5rem; }
   margin-bottom: 6px;
 }
 .subtitle-output-result .artifact-value:hover { text-decoration: underline; }
-.subtitle-preview-video { display: block; width: min(560px, 100%); margin-top: 8px; border-radius: 10px; background: #050b16; }
+.subtitle-preview-video { display: block; width: min(560px, 100%); max-height: min(70vh, 760px); object-fit: contain; margin-top: 8px; border-radius: 10px; background: #050b16; }
 .subtitle-style-panel { overflow: hidden; }
 .inline-switch { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; color: var(--text); white-space: nowrap; }
 .inline-switch input { position: absolute; opacity: 0; pointer-events: none; }

@@ -11,6 +11,11 @@ const ws = inject('ocv')
 const items = computed(() => ws.visualEditor?.items || [])
 const scenes = computed(() => ws.studioSceneAssets || [])
 const current = computed(() => ws.studioSelectedImage)
+// 竖屏作品：时间线与列表缩略图加高，看得清画面内容。以作品设置为准，旧项目按图片实际尺寸判断。
+const detectedPortrait = ref(false)
+watch(() => items.value[0]?.id, () => { detectedPortrait.value = false })
+function measureThumb(event, index) { if(index !== 0) return; const img = event.target; detectedPortrait.value = Boolean(img.naturalWidth && img.naturalHeight > img.naturalWidth * 1.1) }
+const portrait = computed(() => ws.visualPresentation?.video_orientation ? ws.visualPresentation.video_orientation === 'portrait' : detectedPortrait.value)
 const position = computed(() => items.value.findIndex(i => i.id === current.value?.id))
 const total = computed(() => Number(items.value.at(-1)?.timing?.end || 0))
 const ttsRunning = computed(() => ws.ttsEditor?.task?.status === 'running')
@@ -111,7 +116,7 @@ const orphanPanel = computed(() => (ws.visualSubtitleRemoveDialog.open && !inCur
 </script>
 
 <template>
-  <div ref="root" class="wb vw" :class="{ 'is-locked': ttsRunning }">
+  <div ref="root" class="wb vw" :class="{ 'is-locked': ttsRunning, 'is-portrait': portrait }">
     <div ref="sticky" class="wb-sticky">
       <section class="wb-transport vw-transport" aria-label="总配音与画面时间线">
         <button class="wb-play" type="button" :disabled="!ws.studioAudio" :aria-label="playing ? '暂停总配音' : '播放总配音'" @click="toggleMaster">
@@ -122,9 +127,9 @@ const orphanPanel = computed(() => (ws.visualSubtitleRemoveDialog.open && !inCur
         <div ref="track" class="wb-track vw-track" role="slider" tabindex="0" aria-label="总配音进度，每块是一张画面（左右方向键快进快退，空格播放暂停）"
           :aria-valuemin="0" :aria-valuemax="Math.round(length)" :aria-valuenow="Math.round(now)" :aria-valuetext="fmtTime(now)"
           @pointerdown="onDown" @pointermove="scrubbing && seekTo(pointerTime($event))" @pointerup="scrubbing = false" @pointercancel="scrubbing = false" @keydown="onKey">
-          <span v-for="item in items" :key="item.id" class="vw-span" :style="spanStyle(Number(item.timing?.start || 0), Number(item.timing?.end || 0))"
+          <span v-for="(item, index) in items" :key="item.id" class="vw-span" :style="spanStyle(Number(item.timing?.start || 0), Number(item.timing?.end || 0))"
             :class="{ 'is-current': current?.id === item.id, 'is-playing': playing && playingId === item.id, 'is-busy': busy(item), 'is-review': item.audio_timing_adjustment?.needs_review }">
-            <img :src="imgSrc(item)" alt="" draggable="false" loading="lazy" />
+            <img :src="imgSrc(item)" alt="" draggable="false" loading="lazy" @load="measureThumb($event,index)" />
             <i v-for="s in (item.timing?.sentences || []).slice(1)" :key="s.slide_id" class="vw-tick" :style="{ left: ((s.start - item.timing.start) / Math.max(0.01, item.timing.end - item.timing.start) * 100) + '%' }" />
           </span>
           <i class="wb-playhead" :style="{ left: (length ? now / length * 100 : 0) + '%' }" />
@@ -383,6 +388,7 @@ const orphanPanel = computed(() => (ws.visualSubtitleRemoveDialog.open && !inCur
 <style scoped>
 .vw-transport{grid-template-columns:auto auto minmax(0,1fr) auto}
 .vw-track{display:block;height:46px}
+.vw.is-portrait .vw-track{height:112px}.vw.is-portrait .vw-span img{object-position:center 30%}.vw.is-portrait .vw-thumb{aspect-ratio:4/5}.vw.is-portrait .vw-thumb img{object-position:center 30%}
 .vw-span{position:absolute;top:0;bottom:0;border-radius:6px;overflow:hidden;opacity:.55;outline:2px solid transparent;outline-offset:-2px;transition:opacity .15s}
 .vw-span img{width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}
 .vw-span.is-current{opacity:1;outline-color:var(--ocv-accent)}.vw-span.is-playing{opacity:1}

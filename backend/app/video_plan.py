@@ -425,7 +425,14 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
         needed = pending(batch, 'core')
         if needed:
             progress(f'Agent 2：设计前段核心场面与按需素材（单图 v2）{offset+1}～{offset+len(batch)}')
-            updates = {row['id']: row for row in design_core_images(context, scenes, needed, references)}
+            core_failure = None
+            try:
+                core_rows = design_core_images(context, scenes, needed, references)
+            except ValueError as exc:
+                core_failure = exc
+                core_rows = getattr(exc, 'accepted_rows', [])
+            updates = {row['id']: row for row in core_rows}
+            needed = [shot for shot in needed if shot['id'] in updates]
             for shot in needed:
                 update = updates[shot['id']]
                 shot.update(action='', reference_ids=update.get('reference_ids', []),
@@ -460,6 +467,11 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
                 [row['id'] for row in references], max_duration=max_duration)
             mark_complete(needed, 'core')
             preserve(f'核心画面设计 {offset+1}～{offset+len(batch)}', batch, offset)
+            if core_failure is not None:
+                message = str(core_failure)
+                for number, shot in enumerate(shots, 1):
+                    message = message.replace(shot['id'], f"第 {number:02d} 镜（{shot['id']}）")
+                raise ValueError(message + '。已保留通过校验的镜头；可继续未完成规划，或针对失败镜头手动修改/重规划。') from core_failure
         needed = pending([shot for shot in batch if shot['kind'] == 'video'], 'motion')
         if needed:
             progress(f'Agent 3：展开动作与反应、核对单图素材 {offset+1}～{offset+len(batch)}')

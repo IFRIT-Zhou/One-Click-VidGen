@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import copy
 import re
 from functools import partial
 from typing import Any, Callable
@@ -208,51 +209,73 @@ intent:"仅调整字幕范围或纠正错归属时填写",progression_plan:"仅�
         payload['method_example'] = medical_example('core')
     response = ask(system, payload)
     available_reference_ids = {item['id'] for item in references}
+    accepted = {}
     for attempt in range(2):
         try:
             rows = _complete_rows(response, expected, "核心画面导演")
+            problems = []
             for original, row in zip(shots, rows):
-                from .video_plan import validate_visual_candidates
-                design = row.get('visual_design', {})
-                if not isinstance(design, dict):
-                    raise ValueError(f"镜头 {row['id']}：visual_design 必须是对象")
-                validate_visual_candidates(design.get('candidates', []), row['id'])
-                presenter = context.get('video_direction', {}).get('presenter') or {}
-                if presenter:
-                    if any(type(design.get(flag)) is not bool for flag in ('presenter_visible', 'presenter_speaking')):
-                        raise ValueError(f"镜头 {row['id']}：请填写 presenter_visible 和 presenter_speaking 布尔值")
-                    if design['presenter_speaking'] and (not design['presenter_visible'] or (presenter.get('source') != 'shot' and presenter.get('reference_id') not in row.get('reference_ids', []))):
-                        raise ValueError(f"镜头 {row['id']}：开口讲解必须可见且绑定指定讲解员参考图")
-                selected = row.get('reference_ids', [])
-                if not isinstance(selected, list) or any(not isinstance(value, str) for value in selected):
-                    raise ValueError(f"镜头 {row['id']}：reference_ids 必须是已提供素材 id 的数组；没有参考素材时填 []")
-                selected = list(dict.fromkeys(selected))
-                unknown = [value for value in selected if value not in available_reference_ids]
-                if unknown or len(selected) > 8:
-                    raise ValueError(f"镜头 {row['id']}：参考素材选择无效。只能从本次 references 的 id 中选择最多8张；"
-                                     + ('本任务没有上传参考素材，必须填 []。' if not references else
-                                        '不可使用角色名、图号、示例或不存在的素材 id。'))
-                row['reference_ids'] = selected
-                from .reference_materials import explicit_reference_labels
-                by_label = {ref.get('label'): ref['id'] for ref in references if ref.get('label')}
-                omitted = [label for label in explicit_reference_labels(row.get('visual_description', ''))
-                           if label in by_label and by_label[label] not in selected]
-                if omitted:
-                    raise ValueError(f"镜头 {row['id']}：提示词引用了{'、'.join(sorted(omitted))}，但 reference_ids 未选择对应素材；请补齐绑定或移除不适用的引用")
-                medical_issues = medical_design_issues(context, row)
-                if medical_issues:
-                    raise ValueError(f"镜头 {row['id']}：" + '；'.join(medical_issues))
-                reconcile_core_attribution(original, row)
-                if dynamic_text_mode(context) == VISUAL_FIRST:
-                    issues = visual_first_long_text_issues(row.get('visual_description', ''))
-                    if issues and attempt == 0:
-                        raise ValueError(f"镜头 {row['id']}：" + '；'.join(issues))
+                try:
+                    from .video_plan import validate_visual_candidates
+                    design = row.get('visual_design', {})
+                    if not isinstance(design, dict):
+                        raise ValueError(f"镜头 {row['id']}：visual_design 必须是对象")
+                    validate_visual_candidates(design.get('candidates', []), row['id'])
+                    presenter = context.get('video_direction', {}).get('presenter') or {}
+                    if presenter:
+                        if any(type(design.get(flag)) is not bool for flag in ('presenter_visible', 'presenter_speaking')):
+                            raise ValueError(f"镜头 {row['id']}：请填写 presenter_visible 和 presenter_speaking 布尔值")
+                        if design['presenter_speaking'] and (not design['presenter_visible'] or (presenter.get('source') != 'shot' and presenter.get('reference_id') not in row.get('reference_ids', []))):
+                            raise ValueError(f"镜头 {row['id']}：开口讲解必须可见且绑定指定讲解员参考图")
+                    selected = row.get('reference_ids', [])
+                    if not isinstance(selected, list) or any(not isinstance(value, str) for value in selected):
+                        raise ValueError(f"镜头 {row['id']}：reference_ids 必须是已提供素材 id 的数组；没有参考素材时填 []")
+                    selected = list(dict.fromkeys(selected))
+                    unknown = [value for value in selected if value not in available_reference_ids]
+                    if unknown or len(selected) > 8:
+                        raise ValueError(f"镜头 {row['id']}：参考素材选择无效。只能从本次 references 的 id 中选择最多8张；"
+                                         + ('本任务没有上传参考素材，必须填 []。' if not references else
+                                            '不可使用角色名、图号、示例或不存在的素材 id。'))
+                    row['reference_ids'] = selected
+                    from .reference_materials import explicit_reference_labels
+                    by_label = {ref.get('label'): ref['id'] for ref in references if ref.get('label')}
+                    omitted = [label for label in explicit_reference_labels(row.get('visual_description', ''))
+                               if label in by_label and by_label[label] not in selected]
+                    if omitted:
+                        raise ValueError(f"镜头 {row['id']}：提示词引用了{'、'.join(sorted(omitted))}，但 reference_ids 未选择对应素材；请补齐绑定或移除不适用的引用")
+                    medical_issues = medical_design_issues(context, row)
+                    if medical_issues:
+                        raise ValueError(f"镜头 {row['id']}：" + '；'.join(medical_issues))
+                    reconcile_core_attribution(original, row)
+                    if dynamic_text_mode(context) == VISUAL_FIRST:
+                        issues = visual_first_long_text_issues(row.get('visual_description', ''))
+                        if issues and attempt == 0:
+                            raise ValueError(f"镜头 {row['id']}：" + '；'.join(issues))
+                    if not str(row.get('visual_description') or '').strip():
+                        raise ValueError(f"镜头 {row['id']} 缺少核心画面设计")
+                    if original.get('design_needs_review') and not str(row.get('intent') or '').strip():
+                        raise ValueError(f"镜头 {row['id']} 缺少新的表达目的")
+                    accepted[row['id']] = copy.deepcopy(row)
+                except ValueError as exc:
+                    if row['id'] not in accepted:
+                        problems.append(str(exc))
+            if problems:
+                failure = ValueError('；'.join(problems))
+                failure.accepted_rows = list(accepted.values())
+                raise failure
+            rows = [accepted[identity] for identity in expected]
             break
         except ValueError as exc:
             if attempt:
+                exc.accepted_rows = list(accepted.values())
                 raise
-            response = ask(system + '\n只修复 validation_errors 指出的参考素材选择、格式、归属、医学设计交接或画中长句问题；保持镜头顺序、事实和表达目标。没有可用素材时清空 reference_ids，使用文字描述人物，不编造参考图。长句改为同一主体承载的具体无字图案或动作，不机械截字。必须返回对象 {shots:[...]}。',
-                           {**payload, 'previous_result': response, 'validation_errors': [str(exc)]})
+            try:
+                response = ask(system + '\n只修复 validation_errors 指出的参考素材选择、格式、归属、医学设计交接或画中长句问题；保持镜头顺序、事实和表达目标。没有可用素材时清空 reference_ids，使用文字描述人物，不编造参考图。长句改为同一主体承载的具体无字图案或动作，不机械截字。必须返回对象 {shots:[...]}。',
+                               {**payload, 'previous_result': response, 'validation_errors': [str(exc)]})
+            except Exception as retry_error:
+                failure = ValueError(f'核心画面定点修订未完成：{retry_error}')
+                failure.accepted_rows = list(accepted.values())
+                raise failure from retry_error
     for row in rows:
         if not isinstance(row.get('visual_description'), str) or not row['visual_description'].strip():
             raise ValueError(f"镜头 {row['id']} 缺少核心画面设计，请重新规划")

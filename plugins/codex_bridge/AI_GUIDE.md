@@ -88,9 +88,11 @@ MCP 首次接手的最短流程：
 
 网络超时、5xx、unknown、重连后提交状态不明：先用原 plan_id 查回执和原生任务，禁止换 request_id 再付费提交一次。确认原请求未生效或已终结，且用户授权重试后，才创建新的尝试。
 
-**查进度用轻量状态，不要反复读整个项目。** 动态项目用 `ocv_video_shot_status`（几 KB）：每镜类型、出图/视频状态、排队、采用方式、需复核标记（attention）、简短错误和本项目渠道。`query.ids` 逗号分隔只查指定镜头；把上次返回的 revision 填进 `query.since_revision`，没有变化时只回 `unchanged=true`。出图约 1 分钟、动态视频可能 5–10 分钟，轮询间隔按此放宽（出图 20–30 秒、视频 60 秒左右），不要秒级刷新。只有需要提示词、字幕原文等完整内容时才用 `ocv_video_get`。
+**查进度用轻量状态，不要反复读整个项目。** 动态项目用 `ocv_video_shot_status`（几 KB）：每镜类型、出图/视频状态、排队、采用方式、需复核标记（attention）、简短错误和本项目渠道。`query.ids` 逗号分隔只查指定镜头；把上次返回的 revision 填进 `query.since_revision`，没有变化时只回 `unchanged=true`。出图约 1 分钟、动态视频可能 5–10 分钟。**等待时优先用 `ocv_video_wait`**：首次不带 since 调用拿到 token，之后传 `query.since=token`，OCV 会在镜头状态、项目状态或日志有变化时立刻返回（最多 55 秒，默认 45），只给变化的镜头和新日志；`timed_out=true` 表示期间无变化，直接再调一次即可。不要秒级刷新，也不要用 `ocv_video_get` 轮询。只有需要提示词、字幕原文等完整内容时才用 `ocv_video_get`。
 
 **费用怎么看。** `ocv_prepare` 回执的 `cost` 按本项目实际渠道说明：本机操作不产生费用；号池按积分扣（集群 H3 可先 `ocv_cloud_quote` 查报价）；你自己的 API 按服务商计费，OCV 只知道请求次数、不知道单价。向用户汇报时照实转述，不要把“未逐项报价”说成免费，也不要编造金额。
+
+**AI 预算。** 用户可以在 OCV 项目设置里为本项目设定 AI 可用的上限（出图张数、付费动态镜头数、规划/改写任务数）。`ocv_prepare` 回执的 `ai_budget` 给出本次估算用量和剩余；超出时提交会返回 `AGENT_BUDGET_EXCEEDED` 且不会发送请求。此时如实告诉用户需要多少、还剩多少，请用户调高预算或缩小范围，**不要拆成多次小请求绕过预算**，也不要自行修改预算（AI 没有这个权限）。你通过 MCP 做的每次修改和生成都会记入 `ocv_video_agent_activity`，汇报花费时以它为准。
 
 `ocv_read` 常返回 `data`；大结果会返回 result_id，使用 `ocv_result` 的 JSON pointer（如 `/shots/0`）和分页。素材下载返回的 MCP 缓存 asset_id 用于 `ocv_preview_asset`，不要把它当成 OCV 上传素材 ID。图片/音频可以内联审核；视频按下载回执交付，不谎称已观看或试听。
 

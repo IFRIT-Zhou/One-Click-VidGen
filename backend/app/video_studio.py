@@ -1242,6 +1242,8 @@ def shot_status(identity: str, request: Request, ids: str = '', since_revision: 
     return {**head, 'unchanged': False, 'shot_count': len(shots), 'counts': counts,
             'export': {k: export.get(k) for k in ('status', 'message', 'updated_at') if k in export},
             'error': _short(record.get('error')) or None, 'routes': routes,
+            'scene_assets': {'total': len(record.get('scene_assets') or []),
+                             'pending': sum(1 for a in record.get('scene_assets') or [] if a.get('image_status') != 'completed')},
             'shots': rows, 'missing_ids': missing}
 
 @router.post('/{identity}/language-route')
@@ -1667,7 +1669,9 @@ def update(identity: str, data: Edit, request: Request):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         record.update(revision=record['revision']+1, status='storyboard_review')
-        discard_planning_resume(record)
+        from .video_planning_recovery import sync_planning_edits
+        if not sync_planning_edits(record):
+            discard_planning_resume(record)
         save(path, record)
         return record
 
@@ -2498,6 +2502,8 @@ def refresh_shot_prompts(identity: str, shot_id: str, data: ShotPromptRefresh, r
         if not uses_vibe(target) and (target.get('action', '') != before_action or target.get('video_prompt', '') != before_video_prompt):
             _invalidate_shot_video(current, target, '本镜动态方案已更新')
         target['prompt_refresh_note'] = note
+        from .video_planning_recovery import sync_planning_edits
+        sync_planning_edits(current)
         current['logs'].append(f'{shot_id}：{note}')
         current['revision'] += 1
         save(path, current)
@@ -2727,7 +2733,11 @@ def plan(identity: str, request: Request, repair_only: bool = False, fresh: bool
         except Exception as exc:
             with LOCK:
                 recover_planning(record)
-                record['error'] = '' if cancelled.is_set() else str(exc)
+                message = str(exc)
+                for number, shot in enumerate(record.get('shots', []), 1):
+                    if f"第 {number:02d} 镜（{shot['id']}）" not in message:
+                        message = message.replace(shot['id'], f"第 {number:02d} 镜（{shot['id']}）")
+                record['error'] = '' if cancelled.is_set() else message
                 if cancelled.is_set():
                     record['logs'].append('规划已停止。')
         finally:
