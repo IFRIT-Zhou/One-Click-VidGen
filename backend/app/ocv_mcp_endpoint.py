@@ -51,6 +51,8 @@ class Settings(BaseModel):
     auto_start: bool = False
     port: int = Field(default=8021, ge=1024, le=65535)
     allow_generation: bool = False
+    # Windows logon: start only the MCP entry (not OCV); the AI calls ocv_start_app when it needs OCV.
+    start_at_login: bool = False
     # Folders the AI may upload from (reference images, audio). Each must be a specific, existing folder.
     upload_roots: list[str] = Field(default_factory=list, max_length=8)
 
@@ -74,6 +76,39 @@ class Settings(BaseModel):
             if str(resolved) not in clean:
                 clean.append(str(resolved))
         return clean
+
+
+STARTUP_NAME = 'OCV AI 连接入口.vbs'
+
+
+def _startup_dir() -> Path | None:
+    profile = os.environ.get('USERPROFILE')  # APPDATA is redirected inside OCV's own processes
+    if os.name != 'nt' or not profile:
+        return None
+    return Path(profile) / 'AppData' / 'Roaming' / 'Microsoft' / 'Windows' / 'Start Menu' / 'Programs' / 'Startup'
+
+
+def _apply_login_start(enabled: bool) -> bool:
+    folder = _startup_dir()
+    if folder is None:
+        return False
+    target = folder / STARTUP_NAME
+    if not enabled:
+        target.unlink(missing_ok=True)
+        return False
+    pythonw = ROOT / 'runtime' / 'python' / 'pythonw.exe'
+    script = ROOT / 'tools' / 'ocv_mcp_autostart.py'
+    if not pythonw.is_file() or not script.is_file():
+        raise RuntimeError('缺少 runtime/python/pythonw.exe 或 tools/ocv_mcp_autostart.py，无法设置开机自动开启')
+    folder.mkdir(parents=True, exist_ok=True)
+    quote = lambda p: '""' + str(p) + '""'
+    target.write_text(f'CreateObject("WScript.Shell").Run "{quote(pythonw)} {quote(script)}", 0, False\r\n', encoding='utf-16')
+    return True
+
+
+def _login_installed() -> bool:
+    folder = _startup_dir()
+    return bool(folder and (folder / STARTUP_NAME).is_file())
 
 
 def _settings() -> dict:
@@ -194,7 +229,8 @@ def _status():
         error = f'无法读取入口状态：{exc}'
     return {'settings': settings, 'entries': entries, 'local_mode': local_auth_enabled(),
             'installed': PYTHON.is_file(), 'token_ready': TOKEN.is_file(),
-            'running': any(e['port'] == settings['port'] for e in entries), 'error': error}
+            'running': any(e['port'] == settings['port'] for e in entries), 'error': error,
+            'login_start_installed': _login_installed()}
 
 
 def _guard(request: Request):
@@ -214,6 +250,10 @@ def save(data: Settings, request: Request):
     _guard(request)
     with _lock:
         _save(data.model_dump())
+        try:
+            _apply_login_start(data.start_at_login)
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(409, f'设置已保存，但开机自动开启没有设好：{exc}') from None
     return _status()
 
 

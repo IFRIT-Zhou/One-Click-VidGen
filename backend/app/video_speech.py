@@ -93,6 +93,10 @@ def confirmed_turns(shot):
             and turn.get('on_screen') in {'dialogue', 'thought'} and turn.get('speaker')]
 
 
+class AttributionConflict(ValueError):
+    pass
+
+
 def reconcile_core_attribution(original, row):
     """Keep inherited hints unless the director explicitly explains a correction."""
     prior = original.get('semantic') or {}
@@ -121,7 +125,16 @@ def reconcile_core_attribution(original, row):
     if prior.get('speech_mode') == 'none' and any(t.get('on_screen') in {'dialogue', 'thought'} for t in actual):
         changed = True
     if changed and not str(row.get('attribution_correction') or '').strip():
-        raise ValueError(f"镜头 {original['id']} 更改了已有发言归属；请沿用，或在 attribution_correction 写明原文或用户设定依据")
+        def describe(turn):
+            return '/'.join(str(turn.get(k) or '未指定') for k in ('speaker', 'on_screen', 'certainty'))
+        differences = []
+        for old in expected:
+            new = next((t for t in actual if compact(t.get('source_text')) == compact(old['source_text'])), {})
+            if not new or describe(old) != describe(new):
+                differences.append(f"“{old['source_text']}”：{describe(old)} → {describe(new) if new else '未保留'}")
+        raise AttributionConflict(f"镜头 {original['id']} 更改了已有发言归属：" +
+            ('；'.join(differences) or f"画面对话模式 {prior.get('speech_mode')} → {semantic.get('speech_mode')}；新增或移除画面对话") +
+            '。请沿用原归属，或在 attribution_correction 写明原文或用户设定依据')
     if changed and prior.get('speech_mode') == 'none' and any(t.get('on_screen') in {'dialogue', 'thought'} for t in actual):
         semantic['speech_mode'] = 'dialogue'
 

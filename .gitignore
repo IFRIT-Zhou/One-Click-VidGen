@@ -103,6 +103,7 @@ launcher/ui-preview.png
 !/tts/README.md
 !tools/migrate_optional_components.ps1
 !tools/start_ocv_mcp_http.ps1
+!tools/ocv_mcp_autostart.py
 
 # First-party optional Vibe renderer source, never its installed runtime/cache.
 !tools/vibe_remotion/

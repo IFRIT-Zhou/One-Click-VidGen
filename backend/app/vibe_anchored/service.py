@@ -6,7 +6,7 @@ camera follows the narration, charts grow, and the last frame is the storyboard 
 Two explicitly chosen modes:
   full   — one language call on the project's language route (element/cue binding) and one
            image request on the project's image route (clean background). No Vibe API key.
-  camera — no model or image calls: the picture stays as it is; camera and ambience only.
+  camera — no model or image calls: the picture stays as it is; a slow steady push-in and light ambience only.
 
 Results go into the regular Vibe preview store, so the existing adopt / undo flow applies.
 Nothing here edits the project record.
@@ -43,6 +43,7 @@ MAX_ACTIVE = 2
 class AnchoredRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     mode: Literal['full', 'camera'] = 'full'
+    camera: Literal['still', 'push', 'follow'] | None = None  # None: still for full, push for camera-only
     image_route_key: str | None = Field(default=None, max_length=200)
     confirm_cost: bool = False
 
@@ -153,7 +154,7 @@ def _collect(project, sid, folder):
         if b > a:
             cues.append({'cue': f'c{i + 1}', 'start': round(a, 3), 'end': round(b, 3), 'text': x.get('text', '')})
     if not cues:
-        raise RuntimeError('本镜没有可用字幕，无法让镜头跟随旁白')
+        raise RuntimeError('本镜没有可用字幕，无法按旁白安排画面')
     (case / 'shot.json').write_text(json.dumps({
         'tag': sid, 'project': project.name, 'shot_id': sid, 'duration': round(end - start, 3), 'cues': cues,
         'source': source, 'audio': str((folder / 'narration.wav').resolve()), 'audio_start': seek,
@@ -161,7 +162,7 @@ def _collect(project, sid, folder):
     return case, stamp, im_hash, record.get('creation_parameters') or {}
 
 
-def _worker(project, sid, job_id, user, mode, image_config, image_route, event):
+def _worker(project, sid, job_id, user, mode, image_config, image_route, event, camera=None):
     path = _job(project, job_id)
     folder = path.parent
     started = time.monotonic()
@@ -205,13 +206,16 @@ def _worker(project, sid, job_id, user, mode, image_config, image_route, event):
             from .background import extract
             extract(case, user, image_config, image_route, cancel_check=event.is_set, on_submitted=submitted)
             plan_path, chart_path = work / 'plan_lang.json', work / 'charts_lang.json'
-            summary = {'charts': [c['kind'] for c in labels]}
+            plan = json.loads(plan_path.read_text(encoding='utf-8'))
+            plan['camera'] = camera or 'still'
+            plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding='utf-8')
+            summary = {'charts': [c['kind'] for c in labels], 'camera': plan['camera']}
         else:
             plan = dict(planner.default_plan(rep['elements'], shot['cues'], shot['duration']),
-                        camera_only=True, source='camera-only')
+                        camera_only=True, camera=camera or 'push', source='camera-only')
             plan_path, chart_path = work / 'plan_camera.json', None
             plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding='utf-8')
-            summary = {'charts': []}
+            summary = {'charts': [], 'camera': plan['camera']}
         check()
         _update(path, stage='render', progress=0.45, message='本机逐帧渲染动效')
         last = [0.0]
@@ -263,7 +267,7 @@ def _worker(project, sid, job_id, user, mode, image_config, image_route, event):
             _update(path, status='stopped', message='已停止')
         else:
             text = str(getattr(exc, 'detail', exc))[:600] or type(exc).__name__
-            hint = '' if mode == 'camera' else '；可改用「仅运镜」（不调用模型）'
+            hint = '' if mode == 'camera' else '；可改用「仅镜头」（不调用模型）'
             _update(path, status='failed', message=f'锚定动效制作失败：{text}{hint}。未修改正式镜头')
     finally:
         with _lock:
@@ -315,12 +319,12 @@ def start(identity: str, shot_id: str, data: AnchoredRequest, request: Request):
         task = {'task_id': job_id, 'shot_id': shot_id, 'engine': ENGINE, 'mode': data.mode,
                 'status': 'queued', 'stage': 'queued', 'progress': 0.0, 'created_at': time.time(),
                 'image_route': image_route, 'usage': {'language_calls': 0, 'image_requests': 0, 'image_task_ids': []},
-                'message': '已排入锚定原图动效' + ('（完整动效）' if data.mode == 'full' else '（仅运镜，不调用模型）')}
+                'message': '已排入锚定原图动效' + ('（完整动效）' if data.mode == 'full' else '（仅镜头，不调用模型）')}
         _write(folder / 'task.json', task)
         _write(_pointer(project, shot_id), {'task_id': job_id})
         event = threading.Event()
         _active[(str(project), shot_id)] = (job_id, event)
-        threading.Thread(target=_worker, args=(project, shot_id, job_id, user, data.mode, image_config, image_route, event),
+        threading.Thread(target=_worker, args=(project, shot_id, job_id, user, data.mode, image_config, image_route, event, data.camera),
                          daemon=True, name=f'vibe-anchored-{shot_id}').start()
     return task
 

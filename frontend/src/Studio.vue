@@ -7,11 +7,11 @@
    <button class="new-button" @click="newProject('dynamic')">▷ 新建动态视频</button>
    <nav><button :class="{active:studioPage==='home'}" @click="goHome"><span>▦</span>项目首页</button><button :class="{active:studioPage==='logs'}" @click="openLogs()" aria-label="任务日志"><span>≋</span>任务日志</button><p>附加功能</p><button @click="newProject('audio')"><span>◉</span>配音工作室</button><button @click="newProject('subtitle')"><span>≡</span>字幕识别</button><button :class="{active:studioPage==='images'}" @click="studioPage='images'"><span>▧</span>图片工作室</button><button :class="{active:studioPage==='comfyui'}" @click="studioPage='comfyui'"><span>⌘</span>ComfyUI 工作台</button></nav>
    <button v-for="job in studioLiveJobs" :key="job.id" class="running running-project-entry" @click="openProject(job)" :aria-label="'返回进行中项目：'+(job.request?.project_name||job.id)" title="返回此项目当前进度页面"><b>{{job.progress}}%</b><span class="dot"/> 任务进行中<progress :value="job.progress" max="100"/><span class="running-project-name">{{job.request?.project_name||job.id}} →</span></button>
-   <div class="rail-bottom"><Announcements :enabled="!!session.user" /><button :class="{active:studioPage==='services'}" @click="studioDrawer='接口与服务'">⚙ <span>接口与服务</span><i v-if="health.ok" class="dot"/></button><button @click="studioPage='plugins';openPluginsPage()">⊞ <span>插件与设置</span></button><a class="legacy-link" href="/legacy.html">返回经典界面 ↗</a><div class="local"><span class="avatar">本</span><div>本地工作空间<small>{{health.ok?'后端已连接':'正在连接后端…'}}</small></div></div>
+   <div class="rail-bottom"><Announcements :enabled="!!session.user" /><button :class="{active:studioPage==='services'}" @click="studioDrawer='接口与服务'">⚙ <span>接口与服务</span><i v-if="health.ok" class="dot"/></button><button :class="{active:studioPage==='agent'}" @click="studioPage='agent'">✦ <span>AI 助手</span></button><button @click="studioPage='plugins';openPluginsPage()">⊞ <span>插件与设置</span></button><a class="legacy-link" href="/legacy.html">返回经典界面 ↗</a><div class="local"><span class="avatar">本</span><div>本地工作空间<small>{{health.ok?'后端已连接':'正在连接后端…'}}</small></div></div>
    </div>
   </aside>
   <main>
-   <header class="studio-topbar"><div>工作空间 <span>/</span> {{studioPage==='services'?'接口与服务':studioPage==='videos'?'动态视频':studioPage==='images'?'图片工作室':studioPage==='comfyui'?'ComfyUI 工作台':studioPage==='home'?'项目首页':studioPage==='logs'?'任务日志':studioPage==='plugins'?'插件与设置':studioTitle}}</div><div class="cloud-account-entry">
+   <header class="studio-topbar"><div>工作空间 <span>/</span> {{studioPage==='agent'?'AI 助手':studioPage==='services'?'接口与服务':studioPage==='videos'?'动态视频':studioPage==='images'?'图片工作室':studioPage==='comfyui'?'ComfyUI 工作台':studioPage==='home'?'项目首页':studioPage==='logs'?'任务日志':studioPage==='plugins'?'插件与设置':studioTitle}}</div><div class="cloud-account-entry">
           <a
             class="cloud-website-entry"
             href="https://oneclickvidgen.com/"
@@ -211,6 +211,11 @@
         待开发功能
       </button>
     </div></section>
+   <section v-else-if="studioPage==='agent'" class="content agent-content">
+    <article class="panel agent-hero"><div class="eyebrow">AI ASSISTANTS</div><h2>AI 助手</h2><p class="muted">让 Cindy、Claude、Codex 等 AI 助手通过 MCP 使用 OCV 制作视频。在这里管理连接、限制 AI 可以花多少，并查看 AI 做过什么。</p></article>
+    <OcvMcpEndpointPanel class="agent-connection" />
+    <AgentBudgetSettings />
+   </section>
    <section v-else-if="studioPage==='plugins'" class="content plugins-content"><section  class="plugins-page stack">
           <article class="panel plugins-hero">
             <div>
@@ -1601,6 +1606,8 @@ import CloudImageQuality from './components/CloudImageQuality.vue'
 import { useWorkspace } from './useWorkspace'
 import { useStudio } from './useStudio'
 import CodexBridgePanel from './components/CodexBridgePanel.vue'
+import OcvMcpEndpointPanel from './components/OcvMcpEndpointPanel.vue'
+import AgentBudgetSettings from './components/AgentBudgetSettings.vue'
 import ModelInstallGuide from './components/ModelInstallGuide.vue'
 import { useStyleLibrary } from './useStyleLibrary'
 import { useAppearance } from './useAppearance'
@@ -1632,7 +1639,7 @@ import DynamicTextModeSelector from './components/DynamicTextModeSelector.vue'
 import ResizableShotWorkspace from './components/ResizableShotWorkspace.vue'
 import WorkspacePanels from './components/WorkspacePanels.vue'
 import { dynamicTextModeLabel } from './dynamicTextMode'
-export default { components: { AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, IcanChannelHint, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, CodexBridgePanel, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { serviceTab:ref('overview'),apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
+export default { components: { AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, IcanChannelHint, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { serviceTab:ref('overview'),apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
 
 // 任务时间：列表里显示相对时间，悬停显示完整时间。后端时间戳为秒。
 function formatJobTime(seconds, full = false) {
@@ -1733,6 +1740,8 @@ function useServicesPage(workspace, studio) {
 .live-studio .studio-sentence-list>div.narration-current{background:rgba(70,180,220,.17);box-shadow:inset 4px 0 #66dcff}.narration-marker{display:block;color:#66dcff;font-size:10px;white-space:nowrap;margin-top:4px}.studio-sentence-list{scroll-behavior:auto}
 .service-header-actions{display:flex;gap:10px;flex-wrap:wrap}.services-page .services-nav{border-bottom:1px solid var(--border,#35423f);gap:6px;padding-bottom:14px}.services-nav button{padding:10px 18px}.services-nav button.active{background:var(--accent,#81d9bd);color:#132720;border-color:var(--accent,#81d9bd)}.live-studio .services-page .api-key-card{display:flex;flex-direction:column;gap:18px}.services-page .api-key-card>*{width:100%;min-width:0}.services-page .api-key-card>.sidebar-label,.services-page .service-config-card>.sidebar-label{font-size:16px;color:var(--text,#eef3f1)}.services-page .service-config-card{display:grid;gap:12px}.services-page .service-config-card>.muted{margin-bottom:6px}.services-nav button:focus-visible{outline:2px solid var(--accent,#81d9bd);outline-offset:2px}.service-tab-mark{margin-left:7px;font-size:10px;vertical-align:1px}.service-tab-mark.ready{color:var(--accent,#81d9bd)}.service-tab-mark.missing{color:var(--warning,#d6bc87)}.service-tab-mark.error{color:var(--danger,#ed9292)}.service-tab-mark.dirty{font-size:11px;padding:1px 6px;border-radius:99px;border:1px solid currentColor;color:var(--warning,#d6bc87);vertical-align:1px}.services-nav button.active .service-tab-mark{color:inherit}.service-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.services-page :deep(.video-model-settings),.services-page :deep(.image-profile-selector){margin:0}
 .services-page{max-width:2400px;margin:0 auto;width:100%}
+/* AI 助手 */
+.live-studio .content.agent-content{display:grid;gap:18px;max-width:1400px}.agent-hero h2{margin:4px 0 6px}.agent-hero p{margin:0}.agent-content .agent-connection{background:var(--panel,#1e2625);padding:20px;border-radius:14px}
 /* 插件与设置：宽屏两栏，外观单独一栏 */
 @media(min-width:1600px){.live-studio .content.plugins-content{max-width:2400px}.plugins-page{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"hero hero" "pref look" "plug look";gap:20px 24px;align-items:start}.plugins-page>*{margin:0!important;min-width:0}.plugins-page>.plugins-hero{grid-area:hero}.plugins-page>.creation-preference-panel{grid-area:pref}.plugins-page>.appearance-panel{grid-area:look}.plugins-page>.plugin-manager-panel{grid-area:plug}}
 

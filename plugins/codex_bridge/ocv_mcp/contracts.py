@@ -5,7 +5,7 @@ import re
 from .catalog import OPERATIONS
 
 # These are SDK tools, not native operation names. Tested against server.TOOLS.
-MCP_TOOL_NAMES = frozenset(('ocv_guide', 'ocv_connection', 'ocv_upload_preflight',
+MCP_TOOL_NAMES = frozenset(('ocv_guide', 'ocv_connection', 'ocv_start_app', 'ocv_upload_preflight',
     'ocv_operations', 'ocv_describe', 'ocv_read', 'ocv_prepare', 'ocv_commit',
     'ocv_receipt', 'ocv_discard', 'ocv_result', 'ocv_preview_asset'))
 OPERATION_NAMES = frozenset(op.name for op in OPERATIONS)

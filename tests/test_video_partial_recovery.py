@@ -50,4 +50,26 @@ class PartialRecoveryTests(unittest.TestCase):
         self.assertEqual(record['planning_state']['completed']['core'],['a','b'])
         self.assertEqual(record['planning_state']['shots'][1]['image_prompt'],'new')
 
+    def test_dispute_does_not_block_next_batch_and_resume_has_feedback(self):
+        scenes = [dict(slide_id=k,text='原文',start=i*3,end=i*3+3) for i,k in enumerate('abcd')]
+        shots = [dict(id=k,kind='static',slide_ids=[k],intent='目的') for k in 'abcd']
+        state = dict(fingerprint=planning_fingerprint(scenes,'','','',[],{}),context={},shots=shots)
+        error = ValueError('镜头 b 归属争议')
+        error.disputes = {'b':str(error)}
+        row = lambda k: dict(id=k, visual_description='山谷')
+        error.accepted_rows = [row('a'),row('c')]
+        saved=[]
+        with patch('backend.app.video_agents.design_core_images',side_effect=[error,[row('d')]]), \
+             patch('backend.app.video_agents.write_image_prompts',side_effect=lambda c,s,b,r,**kw:
+                   [dict(id=x['id'],image_prompt='山谷') for x in b]):
+            with self.assertRaisesRegex(ValueError,'第 02 镜'):
+                plan_storyboard(scenes,'','','',[],lambda _:None,resume_state=state,save_state=saved.append)
+        self.assertEqual(saved[-1]['completed']['image'], ['a','c','d'])
+        spy=Mock(side_effect=ValueError('stop'))
+        with patch('backend.app.video_agents.design_core_images',spy), self.assertRaises(ValueError):
+            plan_storyboard(scenes,'','','',[],lambda _:None,resume_state=saved[-1])
+        remaining=spy.call_args.args[2]
+        self.assertEqual([s['id'] for s in remaining],['b'])
+        self.assertEqual(remaining[0]['prior_planning_issue'],str(error))
+
 if __name__=='__main__': unittest.main()

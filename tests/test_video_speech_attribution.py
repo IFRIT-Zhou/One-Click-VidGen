@@ -92,6 +92,26 @@ class SpeechAttributionTests(unittest.TestCase):
         self.assertEqual(result[0]['semantic']['speech_mode'], 'none')
         self.assertNotIn('video_prompt', calls[0]['shots'][0])
 
+    def test_core_neutral_scene_restores_prior_after_targeted_retry(self):
+        calls = []
+        def ask(system, payload):
+            calls.append(payload)
+            return {'shots': [{'id': 'a', 'visual_description': '山谷远景。',
+                'semantic': {'speech_turns': [{**turn(), 'speaker':'主持人'}]}}]}
+        row, = design_core_images({}, self.scenes, [self.shot], [], ask)
+        self.assertEqual(row['semantic'], self.shot['semantic'])
+        self.assertTrue(row['attribution_review'])
+        for value in ('危险', '观众', '主持人'):
+            self.assertIn(value, calls[1]['validation_errors'][0])
+
+    def test_core_conflicting_speech_not_salvaged(self):
+        def ask(system, payload):
+            return {'shots': [{'id':'a', 'visual_description':'主持人的对话气泡写着“危险”。',
+                'semantic': {'speech_turns': []}}]}
+        with self.assertRaises(ValueError) as failure:
+            design_core_images({}, self.scenes, [self.shot], [], ask)
+        self.assertIn('a', failure.exception.disputes)
+
     def test_prompt_conflict_gets_one_targeted_repair(self):
         calls = []
         def ask(system, payload):

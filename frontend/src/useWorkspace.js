@@ -1,5 +1,6 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { api } from './api'
+import { api, requestJSON } from './api'
+import { chooseDiagnosticMode } from './diagnosticConsent'
 import { ttsEditorFailure } from './ttsEditorState.js'
 import { taskImagePoolEnabled } from './taskImagePool'
 import { guidedServiceParameters, guidedServiceRoutes } from './guidedServiceRoutes.js'
@@ -3030,6 +3031,22 @@ async function exportDiagnosticPackage(job) {
   diagnosticExporting.value = true
   diagnosticMessage.value = ''
   try {
+    const mode = await chooseDiagnosticMode(() => requestJSON('/api/jobs/'+encodeURIComponent(job.id)+'/diagnostic-estimate'))
+    if (!mode) return
+    if (mode.project) {
+      // Use the browser download manager; full projects may exceed the Blob limit.
+      const form = document.createElement('form')
+      form.method = 'POST'
+      form.action = '/api/jobs/' + encodeURIComponent(job.id) + '/full-diagnostic-package?consent=true'
+      if (mode.seconds !== '') form.action += '&clip_second=' + encodeURIComponent(mode.seconds)
+      form.target = '_blank'
+      form.rel = 'noopener'
+      document.body.appendChild(form)
+      form.submit()
+      form.remove()
+      diagnosticMessage.value = '已请求轻量项目复现包，请留意浏览器下载。未自动发送。'
+      return
+    }
     const { blob, filename } = await api.downloadDiagnosticPackage(job.id)
     const objectUrl = URL.createObjectURL(blob)
     const link = document.createElement('a')
@@ -3039,7 +3056,7 @@ async function exportDiagnosticPackage(job) {
     link.click()
     link.remove()
     window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000)
-    diagnosticMessage.value = '问题诊断包已下载：不含 API Key、文案原文、提示词、媒体和模型文件。'
+    diagnosticMessage.value = '精简诊断包已下载。日志可能含文案片段，请在分享前检查。'
   } catch (error) {
     diagnosticMessage.value = error.message || '问题诊断包导出失败。'
   } finally {

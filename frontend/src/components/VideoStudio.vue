@@ -10,7 +10,6 @@ import ShotVideoOptions from './ShotVideoOptions.vue'
 import OperationStatus from './OperationStatus.vue'
 import LanguageModelPresets from './LanguageModelPresets.vue'
 import ProjectImageRoute from './ProjectImageRoute.vue'
-import AgentBudgetPanel from './AgentBudgetPanel.vue'
 import ResizableShotWorkspace from './ResizableShotWorkspace.vue'
 import WorkspacePanels from './WorkspacePanels.vue'
 import ShotResultOverview from './ShotResultOverview.vue'
@@ -304,7 +303,7 @@ const projectReferenceAudio=computed(()=>Boolean(project.value?.creation_paramet
 const videoConfigured=computed(()=>project.value?.creation_parameters?.video_generation_backend==='cloud_h3'?true:localVideo.value?Boolean(project.value?.creation_parameters?.comfyui_profile_id):videoModel.value?.source==='dedicated'&&videoModel.value?.has_api_key)
 const canProcessVideo=shot=>usesVideoModel(shot)&&!shotRenderLocked(shot)&&shot.video_status!=='completed'&&!shot.video_terminal&&shot.video_status!=='failed'&&!(shot.video_status==='unknown'&&!shot.video_resume_available)
 const pendingVideos=computed(()=>dynamicShots.value.filter(canProcessVideo))
-const videoStatusLabel=shot=>shot.vibe_reserved?'Vibe · 待采用':isVibe(shot)&&shot.video_status==='completed'?'已采用 · Vibe':shot.kind!=='video'?'静态画面':shot.video_waiting?'等待提交':shot.video_queued&&videoRunning.value?'已加入队列':shot.video_design_changed&&shot.video_status==='pending'?'设计已更新 · 待重生成':({pending:'等待生成',running:'处理中',completed:'已完成',failed:'生成失败',unknown:'状态待核实',stopped:'已停止'}[shot.video_status]||'等待生成')
+const videoStatusLabel=shot=>shot.vibe_reserved?'Vibe · 待采用':isVibe(shot)&&shot.video_status==='completed'?'已采用 · Vibe':shot.kind==='video'&&shot.video_request?.backend==='agent'&&shot.video_status==='completed'?'已完成 · '+(shot.video_request.agent||'AI')+' 制作':shot.kind!=='video'?'静态画面':shot.video_waiting?'等待提交':shot.video_queued&&videoRunning.value?'已加入队列':shot.video_design_changed&&shot.video_status==='pending'?'设计已更新 · 待重生成':({pending:'等待生成',running:'处理中',completed:'已完成',failed:'生成失败',unknown:'状态待核实',stopped:'已停止'}[shot.video_status]||'等待生成')
 const videoTask=shot=>({status:shot.video_queued&&videoRunning.value?'queued':shot.video_status,message:shot.video_queued&&videoRunning.value?'已加入 OCV 队列，等待处理':shot.video_status==='unknown'?'状态待核实，请继续查询原任务':['failed','stopped'].includes(shot.video_status)?videoStatusLabel(shot):shot.video_progress_message||videoStatusLabel(shot),started_at:shot.video_started_at,finished_at:shot.video_finished_at,error:shot.video_error})
 const videoBatchSummary=computed(()=>`已完成 ${completedVideos.value}/${dynamicShots.value.length} 镜 · 处理中 ${dynamicShots.value.filter(s=>s.video_status==='running').length} 镜 · OCV 排队 ${dynamicShots.value.filter(s=>s.video_queued||s.video_waiting).length} 镜`)
 const requestedSeconds=shot=>Number(shot.video_request?.duration||shot.generation_duration||Math.max(4,Math.ceil(Number(shot.duration)||0)))
@@ -499,6 +498,9 @@ async function showWarning(index){selected.value=index;boundary.value=1;closeBou
 const planningCanResume=computed(()=>Boolean(project.value?.planning_resume_available)&&!dirty.value)
 const planningButtonLabel=computed(()=>planningCanResume.value?'继续未完成规划':project.value?.shots?.length?'重新规划':'重试规划')
 const planningProblemShots=computed(()=>(project.value?.shots||[]).map((shot,index)=>({shot,index})).filter(({shot})=>!shot.image_prompt?.trim()||(shot.kind==='video'&&(!shot.action?.trim()||!shot.video_prompt?.trim()))||String(project.value?.error||'').includes(shot.id)))
+// Failed shots get action buttons; merely unfinished shots are listed compactly (they are handled by "继续未完成规划").
+const planningFailedShots=computed(()=>planningProblemShots.value.filter(({shot})=>String(project.value?.error||'').includes(shot.id)))
+const planningPendingShots=computed(()=>planningProblemShots.value.filter(({shot})=>!String(project.value?.error||'').includes(shot.id)))
 function readableShotError(message){let text=String(message||'');for(const [i,shot] of (project.value?.shots||[]).entries()){const label=`第 ${String(i+1).padStart(2,'0')} 镜（${shot.id}）`;if(!text.includes(label))text=text.replaceAll(shot.id,label)}return text}
 const replanMode=ref('text_assisted'),replanRegroup=ref(false)
 watch(()=>[project.value?.id,project.value?.creation_parameters?.dynamic_text_mode,project.value?.settings?.dynamic_text_mode],()=>{
@@ -548,7 +550,7 @@ async function saveImageRoute(selection){
   emit('image-route-applied',updated.id)
  }catch(e){if(e.status===401)requestCloudLogin();throw e}
 }
-const autoAppliedRoute=ref(''),agentBudgetSummary=ref('')
+const autoAppliedRoute=ref('')
 watch(()=>project.value?.id,()=>{autoAppliedRoute.value=''})
 async function applyDefaultImageRoute(){
  // A project that never chose an image route uses the user's saved default (接口与服务), if any.
@@ -1078,14 +1080,21 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
   <section v-if="project&&view==='storyboard'" class="video-card video-project dv-root">
   <p v-if="project.status==='planning'" class="studio-notice" role="status" aria-live="polite">正在根据配音和字幕规划动静分镜，下方会显示进度；完成后自动展开镜头列表。</p>
   <p v-else-if="!project.shots.length&&(project.error||error)" class="studio-notice">{{planningCanResume?'已有规划进度已保存，点击“继续未完成规划”即可接着处理（会调用 API）。':'分镜规划尚未完成，可以点击“重试规划”重新运行（会调用 API）。'}}</p>
-  <section v-if="project.status==='storyboard_review'&&(project.error||project.planning_resume_available)" class="studio-notice" aria-label="规划恢复">
-   <strong>规划尚未完成，已有结果已保留</strong>
-   <p>可继续未完成步骤，或定位到单镜手动修改后保存；单镜重规划调用语言 API，不自动生成图片和视频。发言归属冲突仍需通过校验。</p>
-   <button v-if="planningCanResume" :disabled="busy" @click="plan">继续未完成规划</button>
-   <span v-for="item in planningProblemShots" :key="item.shot.id">
-    <button :disabled="busy" @click="selected=item.index">定位第 {{String(item.index+1).padStart(2,'0')}} 镜并手动修改</button>
-    <button v-if="item.shot.kind==='video'" :disabled="busy" @click="refreshShotPrompts(item.shot,'full')">只重规划第 {{String(item.index+1).padStart(2,'0')}} 镜</button>
-   </span>
+  <section v-if="project.status==='storyboard_review'&&(project.error||project.planning_resume_available)" class="studio-notice planning-recovery" aria-label="规划恢复">
+   <div class="planning-recovery-head">
+    <div><strong>规划尚未完成，已有结果已保留</strong>
+    <p>可继续未完成步骤，或定位到单镜手动修改后保存；单镜重规划调用语言 API，不自动生成图片和视频。发言归属冲突仍需通过校验。</p></div>
+    <button v-if="planningCanResume" :disabled="busy" @click="plan">继续未完成规划</button>
+   </div>
+   <div v-if="planningFailedShots.length" class="planning-recovery-row"><small>校验未通过</small>
+    <span v-for="item in planningFailedShots" :key="item.shot.id" class="planning-recovery-shot">
+     <button :disabled="busy" @click="selected=item.index">定位第 {{String(item.index+1).padStart(2,'0')}} 镜并手动修改</button>
+     <button v-if="item.shot.kind==='video'" :disabled="busy" @click="refreshShotPrompts(item.shot,'full')">只重规划第 {{String(item.index+1).padStart(2,'0')}} 镜</button>
+    </span>
+   </div>
+   <div v-if="planningPendingShots.length" class="planning-recovery-row"><small>尚未规划 {{planningPendingShots.length}} 镜</small>
+    <button v-for="item in planningPendingShots" :key="item.shot.id" class="planning-recovery-chip" :disabled="busy" :title="'定位第 '+String(item.index+1).padStart(2,'0')+' 镜'" @click="selected=item.index">{{String(item.index+1).padStart(2,'0')}}</button>
+   </div>
   </section>
   <p v-if="project.planning_recovery" class="studio-notice" role="status">{{project.planning_recovery}}</p>
   <div ref="deckElement" class="dv-deck">
@@ -1136,7 +1145,6 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
     <span class="dv-chip"><small>出图</small><span :title="'本项目出图：'+projectImageRouteSummary">{{projectImageRouteSummary}}</span><button type="button" class="dv-link" aria-label="修改本项目出图" @click="openProjectSettings('image')">修改</button></span>
     <span v-if="dynamicShots.length" class="dv-chip"><small>动态</small><span :title="'动态视频：'+videoRouteMix">{{videoRouteMix}}</span></span>
     <span class="dv-chip"><small>规划</small><span :title="'规划渠道：'+(projectLanguageCloud?'云端语言模型号池':'个人 API 配置')">{{projectLanguageCloud?'云端语言模型号池':'个人 API 配置'}}</span><button type="button" class="dv-link" aria-label="修改规划渠道" @click="openProjectSettings('language')">修改</button></span>
-    <span class="dv-chip"><small>AI 预算</small><span :title="'AI 通过 MCP 提交生成的上限：'+(agentBudgetSummary||'未设上限')">{{agentBudgetSummary||'未设上限'}}</span><button type="button" class="dv-link" aria-label="设置 AI 预算并查看 AI 操作记录" @click="openProjectSettings('agent')">设置</button></span>
     <button type="button" class="dv-corner-btn" :disabled="busy||!canEditStructure" @click="openProjectSettings('language')">重新规划全部画面…</button>
    </section>
    <header v-if="selectedShot" class="dv-head">
@@ -1193,7 +1201,7 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
         <summary>本镜视频生成方式 · {{generationOptionsSummary(selectedOptions)}} <span>{{selectedOptionsDirty?'有未保存配置':'下次生成使用'}}</span></summary>
         <p v-if="!videoStageReady" class="muted">可以在核心图阶段提前设好：普通镜头用本地模型、重点镜头用云端 API。保存后，确认核心分镜图并生成动态视频时按这里的配置执行。</p>
         <ShotVideoOptions v-if="selectedShot.kind==='video'" v-model="selectedOptions" :profiles="comfyProfiles" :loading="comfyLoading" :disabled="shotOptionsLocked" :dirty="selectedOptionsDirty" :saved="Boolean(selectedShot.video_generation_options)" :save-disabled="shotOptionsLocked" :api-ready="Boolean(apiVideoReady)" :api-resolution="videoModel?.resolution||'720p'" :ratio="project.settings.ratio||'16:9'" :seconds="requestedSeconds(selectedShot)" :image-src="imageUrl(selectedShot)" @refresh="loadComfyProfiles" @save="saveShotOptions" @apply-all="applyAllShotOptions"/>
-        <p v-if="selectedShot.video_request" class="muted">当前片段实际使用：{{isVibe(selectedShot)?'Vibe 本地图层合成':selectedShot.video_request.backend==='cloud_h3'?'集群 H3':selectedShot.video_request.backend==='comfyui'?'ComfyUI · '+(comfyProfiles.find(item=>item.id===selectedShot.video_request.profile_id)?.name||selectedShot.video_request.profile_id):'视频 API'}} · {{requestedResolution(selectedShot)}}。修改配置不会改变已有片段。</p>
+        <p v-if="selectedShot.video_request" class="muted">当前片段实际使用：{{isVibe(selectedShot)?'Vibe 本地图层合成':selectedShot.video_request.backend==='agent'?(selectedShot.video_request.agent||'AI')+' 自行制作'+(selectedShot.video_request.method?'（'+selectedShot.video_request.method+'）':''):selectedShot.video_request.backend==='cloud_h3'?'集群 H3':selectedShot.video_request.backend==='comfyui'?'ComfyUI · '+(comfyProfiles.find(item=>item.id===selectedShot.video_request.profile_id)?.name||selectedShot.video_request.profile_id):'视频 API'}} · {{requestedResolution(selectedShot)}}。修改配置不会改变已有片段。</p>
         <p v-if="selectedLocalVideo&&comfyError" class="studio-notice error">工作流读取失败：{{comfyError}}</p>
        </details>
      <div v-if="videoStageReady&&selectedShot.kind==='video'&&(!shotRenderLocked(selectedShot)||shotAwaitingCheck(selectedShot))" class="motion-shot-actions">
@@ -1303,9 +1311,6 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
   <section class="dv-settings" role="dialog" aria-modal="true" aria-label="项目设置">
    <header><div><b>项目设置</b><small>只影响这个动态视频项目之后的规划和生成；已有配音、图片和视频保留。</small></div><button type="button" aria-label="关闭项目设置" @click="projectSettingsOpen=''">×</button></header>
    <div ref="projectSettingsBody" class="dv-settings-body">
-    <div data-settings-section="agent">
- <AgentBudgetPanel v-if="project" :key="project.id" :project-id="project.id" :open="projectSettingsOpen==='agent'" @summary="agentBudgetSummary=$event" />
-    </div>
     <div data-settings-section="image">
  <ProjectImageRoute v-if="project" ref="imageRouteEditor" :project="project" :pending="props.pendingImageRoute" :disabled="busy||!canEditStructure||videoRunning" :save-route="saveImageRoute" :auto-applied="autoAppliedRoute" />
     </div>
@@ -1554,4 +1559,16 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
 }
 @container (min-width:2000px){.dv-grid{grid-template-columns:300px minmax(0,1fr);gap:20px}}
 @media(prefers-reduced-motion:reduce){.dv-span.t-run{animation:none}}
+</style>
+<style scoped>
+.planning-recovery{flex-direction:column;align-items:stretch;gap:10px}
+.planning-recovery-head{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.planning-recovery-head>div{flex:1 1 320px;min-width:0}
+.planning-recovery-head p{margin:2px 0 0}
+.planning-recovery .planning-recovery-head>button{margin-left:auto}
+.planning-recovery-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
+.planning-recovery-row>small{flex:0 0 auto;opacity:.75;margin-right:4px}
+.planning-recovery-shot{display:inline-flex;flex-wrap:wrap;gap:6px;padding-right:6px}
+.planning-recovery .planning-recovery-row button{margin-left:0;padding:5px 10px}
+.planning-recovery .planning-recovery-row .planning-recovery-chip{padding:3px 8px;min-width:34px;font-variant-numeric:tabular-nums}
 </style>

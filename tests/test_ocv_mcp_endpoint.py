@@ -97,6 +97,23 @@ class EndpointTests(unittest.TestCase):
         cmd = psutil.Process(entry['pid']).cmdline()
         self.assertEqual(cmd[cmd.index('--allow-upload-root') + 1], str(folder.resolve()))
 
+    def test_login_start_writes_and_removes_startup_launcher(self):
+        startup = Path(tempfile.mkdtemp())
+        (ep.ROOT / 'runtime' / 'python').mkdir(parents=True)
+        (ep.ROOT / 'runtime' / 'python' / 'pythonw.exe').write_text('')
+        (ep.ROOT / 'tools').mkdir()
+        (ep.ROOT / 'tools' / 'ocv_mcp_autostart.py').write_text('')
+        with patch.object(ep, '_startup_dir', return_value=startup):
+            r = self.client.put('/api/ocv-mcp-endpoint', json={'port': self.port, 'start_at_login': True})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertTrue(r.json()['login_start_installed'])
+            text = (startup / ep.STARTUP_NAME).read_text(encoding='utf-16')
+            self.assertIn('ocv_mcp_autostart.py', text)
+            self.assertIn('pythonw.exe', text)
+            r = self.client.put('/api/ocv-mcp-endpoint', json={'port': self.port, 'start_at_login': False})
+            self.assertFalse(r.json()['login_start_installed'])
+            self.assertFalse((startup / ep.STARTUP_NAME).exists())
+
     def test_account_mode_is_refused(self):
         self.local = False
         self.assertEqual(self.client.post('/api/ocv-mcp-endpoint/start').status_code, 409)

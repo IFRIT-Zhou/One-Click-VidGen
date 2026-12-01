@@ -291,11 +291,12 @@ def _write_related_reports(archive, job):
     return manifest
 
 
-def create_diagnostic_package(job: Any) -> Path:
+def create_diagnostic_package(job: Any, *, private_dir: Path | None = None, clip_second=None) -> Path:
     """Create a shareable zip without API keys, prompts, media, or model files."""
     DIAGNOSTICS_DIR.mkdir(parents=True, exist_ok=True)
     timestamp = time.strftime("%Y%m%d_%H%M%S")
-    package_path = DIAGNOSTICS_DIR / f"问题诊断包_{getattr(job, 'id', 'unknown')}_{timestamp}.zip"
+    prefix = '轻量项目复现包' if private_dir else '问题诊断包'
+    package_path = (private_dir or DIAGNOSTICS_DIR) / f"{prefix}_{job.id}_{timestamp}.zip"
     system_report = {
         "diagnostic_schema_version": 2,
         "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -319,9 +320,12 @@ def create_diagnostic_package(job: Any) -> Path:
         system_report['release'] = {key: channel.get(key) for key in ('release_id', 'release_order')}
     except (OSError, ValueError):
         system_report['release'] = {'release_id': 'unknown'}
+    if private_dir:
+        system_report['privacy'] = '含原文、提示词和所用参考图，不含整段音视频；主动选择的问题片段可能包含人脸和声音。'
     with zipfile.ZipFile(package_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(
             "README.txt",
+            "轻量项目复现包：包含原始项目资料，仅向可信接收者分享。\n" if private_dir else
             "One-Click VidGen 问题诊断包\n\n"
             "此压缩包用于定位运行问题。配置和关联 JSON 使用脱敏结构摘要，不打包媒体、模型、原文/提示词文件或 .env。\n"
             "任务和运行日志可能包含文案片段；密钥会尽力脱敏，分享前请确认日志内容。\n"
@@ -332,8 +336,11 @@ def create_diagnostic_package(job: Any) -> Path:
         archive.writestr("任务日志.txt", "\n".join(redact_text(line) for line in (getattr(job, "logs", []) or [])))
         exported_logs = _write_runtime_logs(archive)
         related = _write_related_reports(archive, job)
+        if private_dir:
+            from .diagnostic_project import write_project
+            write_project(archive, PROJECT_ROOT, job, clip_second)
         archive.writestr("导出清单.json", json.dumps({"diagnostic_schema_version": 2,
                          "runtime_logs": exported_logs, "related_reports": related,
-                         "privacy": "关联 JSON 为白名单结构摘要，原文、提示词、用途说明及媒体不导出"}, ensure_ascii=False, indent=2))
+                         "privacy": system_report['privacy']}, ensure_ascii=False, indent=2))
     _cleanup_old_packages()
     return package_path

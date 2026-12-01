@@ -24,6 +24,10 @@ def group(prefix, base, rows):
 
 group('', '/api', '''
 runtime|GET|/runtime-state|read|读取 OCV 当前运行状态。
+agent_toolbox|GET|/agent/toolbox|read|本机可用的制作工具：FFmpeg/ffprobe 路径、OCV 自带 Python 及已装库（numpy、OpenCV、Pillow 等）、Node 与 Remotion、中文字体、显卡，以及 OCV 锚定动效渲染器的命令行用法。自己做动效前先看它。
+video_projects|GET|/agent/video-projects|read|轻量分页列出动态视频项目（新的在前）：id、名称、状态、revision、比例、镜头数、动态镜头数、时长、是否已导出；query.search 按名称或 ID 搜索，query.offset/limit（≤100）翻页。找项目优先用它，不要用 ocv_video_list（会返回全部项目的完整数据）。
+agent_budget|GET|/agent/budget|read|读取用户设定的 AI 预算：每天上限与累计上限（出图张数（总）、其中 Vibe 动效出图张数、付费动态视频镜头数、规划/改写任务数、整期制作期数），已用与剩余；null 表示不限。对 AI 通过 MCP 做的所有生成生效，不分项目。预算只能由用户在 OCV「插件与设置 → AI 预算」修改，超出时提交会被拒绝。
+agent_activity|GET|/agent/activity|read|读取 AI 通过 MCP 做过的修改与生成记录（时间、项目、操作、估算用量、结果）；query.project 只看某个项目。向用户汇报做了什么、花了多少时以它为准。
 creation_options|GET|/settings|read|读取可用本地音色、情绪与创作模式；仅返回公开制作选项。
 presets|GET|/parameter-presets|read|读取参数预设。
 preset_get|GET|/parameter-presets/{name}|read|读取指定参数预设。
@@ -130,15 +134,13 @@ bgm|GET|/jobs/{job_id}/visual-bgm/{filename}|read|下载当前图文任务的背
 ''')
 
 group('video_', '/api/video-studio', '''
-list|GET||read|列出动态项目。
+list|GET||read|列出动态项目的完整数据（可能非常大）；只需要找项目时改用 ocv_video_projects。
 create|POST||edit|从字幕创建动态草案，不自动生成。
 sources|GET|/sources|read|列出可导入的配音来源。
 from_project|POST|/from-project|edit|从既有配音任务创建动态项目。
 by_audio|GET|/by-audio-task/{job_id}|read|按配音任务查询动态项目。
 get|GET|/{identity}|read|读取动态项目、镜头、最终字幕、任务状态和 revision。
-wait|GET|/{identity}/wait|read|等待本项目发生变化再返回（最多 55 秒，query.timeout 默认 45），只返回变化的镜头、项目状态与新日志；首次不带 since 立即返回当前状态和 token，之后把 token 作为 query.since 传回。query.ids 逗号分隔只盯指定镜头。等待出图、视频、导出时用它代替反复轮询；timed_out=true 表示期间没有变化，可直接再次调用。
-agent_budget|GET|/{identity}/agent-budget|read|读取用户为本项目设定的 AI 预算（出图张数、付费动态镜头数、规划/改写任务数）、已用与剩余；null 表示不限。预算只能由用户在 OCV 界面修改，超出时提交会被拒绝。
-agent_activity|GET|/{identity}/agent-activity|read|读取 AI 通过 MCP 在本项目做过的修改与生成记录（时间、操作、镜头、估算用量、结果），也是向用户汇报花费的依据。
+wait|GET|/{identity}/wait|read|等待本项目发生变化再返回（最多 55 秒，query.timeout 默认 45），只返回变化的镜头、项目状态与新日志；首次不带 since 立即返回当前状态和 cursor，之后把 cursor 作为 query.since 传回。query.ids 逗号分隔只盯指定镜头。等待出图、视频、导出时用它代替反复轮询；timed_out=true 表示期间没有变化，可直接再次调用。
 shot_status|GET|/{identity}/shot-status|read|轻量读取各镜状态（几 KB）：类型、出图/视频状态、排队、采用方式、需复核标记、简短错误与本项目渠道；ids 逗号分隔只查指定镜头，since_revision 与当前 revision 相同时只返回 unchanged=true。轮询进度、确认影响范围优先用它，不必读取整个项目。
 edit|PUT|/{identity}|edit|保存完整镜头方案；局部修改优先使用 bridge_patch_apply。
 settings|POST|/{identity}/settings|edit|保存本项目设置，不改全局默认。
@@ -170,6 +172,14 @@ vibe_cloud_continue_steps|POST|/{identity}/shots/{shot_id}/vibe-cloud-jobs/{task
 vibe_cloud_stop|POST|/{identity}/shots/{shot_id}/vibe-cloud-jobs/{task_id}/stop|edit|仅请求停止指定镜头指定云端动效任务，不再发起新调用；已提交的远端请求可能仍运行或计费，保留已有素材，不停止其他任务。
 vibe_adopt|POST|/{identity}/shots/{shot_id}/vibe-adopt|edit|得到用户明确确认后，采用当前核对过的无声 Vibe 片段参与正式导出；保留项目配音与原镜头历史。
 vibe_undo|POST|/{identity}/shots/{shot_id}/vibe-undo|edit|用户明确确认后撤回指定的当前 Vibe 采用，恢复前一个正式镜头。
+agent_kit|POST|/{identity}/shots/{shot_id}/agent-kit|read|生成本镜「AI 制作包」并返回 kit.json：核心分镜图原图、本镜配音切片 WAV、字幕及其在本镜内的起止时间、目标分辨率/帧率/时长、画面意图与提示词、前后镜衔接画面、制作要求和上传方法。文件放在本机专用工作文件夹（files.folder），只写该文件夹，不改项目。自己做动效（代码动画、Remotion、FFmpeg 等）时先调用它。
+agent_clean_background|POST|/{identity}/shots/{shot_id}/agent-kit/clean-background|generate|用本项目图像模型从核心分镜图里“定点删除”你要用动画重建的元素（文字、按钮、箭头、图标、图表等），并按周围原背景补全，得到干净底图 inputs/clean_background.png（锚定渲染器会自动使用）。body：remove（每项 description、归一化 box [左,上,右,下]、文字项写 text）、keep（必须留在底图的人物/插画主体）、notes、confirm_cost=true（征得用户同意，1 次出图，计入 AI 预算的出图与 Vibe 动效出图）。异步执行，用 ocv_video_agent_clean_background_status 查结果。要让元素动起来、底下又不是纯色时，用它代替本地抹除。
+agent_clean_background_status|GET|/{identity}/shots/{shot_id}/agent-kit/clean-background|read|查询本镜干净背景的生成状态（queued/running/completed/failed/stopped）与文件路径。
+agent_clip_upload|POST|/{identity}/shots/{shot_id}/agent-clip|edit|把你自己做好的动态片段放进本镜：local_path 填制作包 output/ 里的 MP4（该文件夹无需另行授权），form 填 revision、agent（你的名字）、method（一句话做法）。OCV 先验收时长、比例、黑屏、画面冻结，不合格返回原因且项目不变；通过后放入镜头（静态镜头会转为动态），原片进入历史，可在「成片采用」切回。|upload
+vibe_anchored_info|GET|/{identity}/shots/{shot_id}/vibe-anchored-info|read|只读查看锚定原图动效「完整动效」将使用的本项目语言渠道与图像渠道（含 image_route.key），不调用模型。
+vibe_anchored_create|POST|/{identity}/shots/{shot_id}/vibe-anchored-jobs|generate|锚定原图动效：直接用本镜已确认的分镜图做动效，开头 1–2 秒内逐步搭好画面，柱状条生长、数字滚动、曲线描出，随旁白高亮正在讲的内容，末帧与原图逐像素一致，本机渲染。mode="full" 调用 1 次本项目语言模型 + 1 次本项目图像模型提取干净背景（可能计费），需用户同意后传 confirm_cost=true，可传 vibe_anchored_info 的 image_route.key 作 image_route_key；mode="camera" 仅镜头，画面不变，只有镜头运动（默认缓慢推近），不调用任何模型、不收费，适合插画/照片类画面。camera 可选：still 镜头固定（完整动效默认，扁平海报最合适）、push 缓慢推近（仅镜头默认）、follow 跟随旁白看向讲到的内容（动得较多，只在用户想要时用）。只生成预览，不替换正式镜头；同镜与云端 Vibe 任务互斥。
+vibe_anchored_latest|GET|/{identity}/shots/{shot_id}/vibe-anchored-job/latest|read|查询本镜最近一次锚定原图动效任务：status、stage、progress、message、usage，完成后 preview 含 preview_id。等待时配合 ocv_video_wait 或隔 15–30 秒查询，不要重复创建。
+vibe_anchored_stop|POST|/{identity}/shots/{shot_id}/vibe-anchored-jobs/{task_id}/stop|edit|停止本镜指定的锚定原图动效任务；已提交的背景出图可能仍计费，结果留在图片工作室。
 vibe_preview_create|POST|/{identity}/shots/{shot_id}/vibe-previews|generate|把本镜的 OCV 图层包按已保存字幕和动作方案在本机渲染为单镜预览；返回带配音和无声版。不外发、不调用计费模型、不替换正式镜头。
 vibe_preview_file|GET|/{identity}/vibe-previews/{preview_id}/{asset_id}|read|用生成时返回的 preview_id 下载本机产物。asset_id 选 proof（关键帧拼图 JPEG）、preview（带原配音 MP4）或 silent（无声 MP4）。|download
 reference_upload|POST|/{identity}/redraw-references|edit|上传额外分镜参考图。|upload

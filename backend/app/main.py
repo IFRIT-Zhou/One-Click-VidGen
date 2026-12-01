@@ -561,6 +561,11 @@ from .ocv_mcp_endpoint import router as ocv_mcp_endpoint_router
 app.include_router(ocv_mcp_endpoint_router)
 from .agent_ops import router as agent_ops_router
 app.include_router(agent_ops_router)
+from .agent_budget import router as agent_budget_router
+app.include_router(agent_budget_router)
+from .agent_shot_kit import router as agent_shot_kit_router, toolbox_router as agent_toolbox_router
+app.include_router(agent_shot_kit_router)
+app.include_router(agent_toolbox_router)
 from .image_profiles import router as image_profiles_router
 app.include_router(image_profiles_router)
 from .subtitle_preview import router as subtitle_preview_router
@@ -3004,6 +3009,40 @@ def download_job_diagnostic_package(job_id: str, request: Request) -> FileRespon
         filename=package_path.name,
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.post("/api/jobs/{job_id}/full-diagnostic-package")
+def download_full_diagnostic(job_id: str, request: Request, consent: bool = False, clip_second: int | None = None) -> FileResponse:
+    import tempfile
+    from starlette.background import BackgroundTask
+    user = require_user(request)
+    job = store.get(job_id)
+    if not job or job.user_id != int(user["id"]):
+        raise HTTPException(status_code=404, detail="job not found")
+    if request.headers.get('sec-fetch-site') == 'cross-site':
+        raise HTTPException(status_code=403, detail="请从工作台导出诊断包")
+    if not consent:
+        raise HTTPException(status_code=400, detail="需明确同意包含项目私密资料")
+    if clip_second is not None and not 0 <= clip_second <= 86400:
+        raise HTTPException(status_code=400, detail="片段时间无效")
+    temp = tempfile.TemporaryDirectory(prefix="ocv-full-diagnostic-")
+    try:
+        path = create_diagnostic_package(job, private_dir=Path(temp.name), clip_second=clip_second)
+        return FileResponse(path, filename=path.name, media_type="application/zip",
+            headers={"Cache-Control": "no-store"}, background=BackgroundTask(temp.cleanup))
+    except Exception:
+        temp.cleanup()
+        raise
+
+
+@app.get("/api/jobs/{job_id}/diagnostic-estimate")
+def diagnostic_estimate(job_id: str, request: Request):
+    from .diagnostic_project import write_project
+    user = require_user(request)
+    job = store.get(job_id)
+    if not job or job.user_id != int(user['id']):
+        raise HTTPException(status_code=404, detail="job not found")
+    return {'project_bytes':write_project(None, PROJECT_ROOT, job)}
 
 
 @app.get("/api/jobs/{job_id}/assets")

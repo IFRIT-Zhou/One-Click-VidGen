@@ -3,7 +3,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { requestJSON } from '../api'
 
-const state = ref(null), draft = ref({ auto_start: false, port: 8021, allow_generation: false, upload_roots: [] })
+const state = ref(null), draft = ref({ auto_start: false, start_at_login: false, port: 8021, allow_generation: false, upload_roots: [] })
 const rootsText = computed({ get: () => (draft.value.upload_roots || []).join('\n'), set: v => { draft.value.upload_roots = v.split('\n').map(s => s.trim()).filter(Boolean) } })
 const busy = ref(''), message = ref(''), error = ref('')
 const running = computed(() => !!state.value?.running)
@@ -47,6 +47,7 @@ onMounted(refresh)
       <p v-else-if="!state.installed" class="mcp-warn">还没有安装 MCP 运行环境：请在 OCV 根目录运行 <code>tools/setup_ocv_mcp.ps1</code>，完成后点「刷新」。</p>
       <div class="mcp-fields">
         <label class="mcp-check"><input v-model="draft.auto_start" type="checkbox" :disabled="locked || !!busy"> 随 OCV 自动开启</label>
+        <label class="mcp-check" title="电脑开机登录后自动开启入口（不启动 OCV 本身）；AI 需要时会自己把 OCV 启动起来"><input v-model="draft.start_at_login" type="checkbox" :disabled="locked || !!busy"> 开机自动开启（AI 可自行启动 OCV）</label>
         <label>端口 <input v-model.number="draft.port" type="number" min="1024" max="65535" :disabled="locked || !!busy"></label>
         <label class="mcp-check"><input v-model="draft.allow_generation" type="checkbox" :disabled="locked || !!busy"> 允许 AI 提交生成（可能扣费）</label>
       </div>

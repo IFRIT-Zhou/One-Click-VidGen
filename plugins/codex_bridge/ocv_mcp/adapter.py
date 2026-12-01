@@ -82,13 +82,41 @@ LANGUAGE_TASK_OPS = {'ocv_video_plan', 'ocv_video_refresh_prompts', 'ocv_video_a
                      'ocv_video_vibe_cloud_continue_review', 'ocv_video_vibe_cloud_continue_steps'}
 
 
+# Operations whose estimate needs the dynamic project's per-shot status.
+VIDEO_STATUS_OPS = {'ocv_video_images_generate', 'ocv_video_review', 'ocv_video_scene_generate',
+                    'ocv_video_generate', 'ocv_video_queue_resume'}
+SIMPLE_UNITS = {
+    'ocv_job_create': ({'full_jobs': 1}, '整期制作按 1 期计（实际出图数要规划后才知道）'),
+    'ocv_job_resume': ({'full_jobs': 1}, '恢复整期任务按 1 期计'),
+    'ocv_visual_redraw': ({'image_requests': 1}, '重绘 1 张'),
+    'ocv_image_studio_create': ({'image_requests': 1}, '图片工作室 1 张'),
+    'ocv_image_studio_layer_matte': ({'image_requests': 1}, '辅助分割 1 次出图'),
+    'ocv_image_studio_layer_plate_refine': ({'image_requests': 1}, '修补底板 1 次出图'),
+    'ocv_reference_analyze': ({'language_tasks': 1}, '视觉模型分析 1 次'),
+    'ocv_video_agent_clean_background': ({'image_requests': 1, 'vibe_image_requests': 1}, '提取干净背景 1 张（计入出图与 Vibe 动效出图）'),
+    'ocv_tts_suggest_boundaries': ({'language_tasks': 1}, '断句模型 1 次'),
+}
+
+
+def budget_scope(op, arguments):
+    """(project id, kind) for an AI write, used to label the activity log; ('', '') when not project-bound.
+    Every non-read operation is logged and checked against the global AI budget, project or not."""
+    path = arguments.get('path') or {}
+    if op.path.startswith('/api/video-studio/{identity}') or op.path.startswith('/api/codex-bridge/projects/{identity}'):
+        return str(path.get('identity') or ''), 'video'
+    if op.path.startswith('/api/image-studio/{identity}'):
+        return str(path.get('identity') or ''), 'image_studio'
+    if 'job_id' in path:
+        return str(path['job_id']), 'job'
+    return '', ''
+
+
 def budget_identity(op, arguments):
-    """Video project id for project-scoped writes (video studio and bridge projects); None otherwise."""
+    """Video project id for status-based estimates; None for other operations."""
     if op.access == 'read':
         return None
-    if op.path.startswith('/api/video-studio/{identity}') or op.path.startswith('/api/codex-bridge/projects/{identity}'):
-        return (arguments.get('path') or {}).get('identity')
-    return None
+    project, kind = budget_scope(op, arguments)
+    return project if kind == 'video' and project else None
 
 
 def estimate_units(op, arguments, status):
@@ -118,13 +146,28 @@ def estimate_units(op, arguments, status):
         if body.get('engine', 'local') == 'local':
             return {}, '', [path.get('shot_id')] if path.get('shot_id') else []
         return {'language_tasks': 1}, '模型设计 1 次', [path.get('shot_id')] if path.get('shot_id') else []
+    if name == 'ocv_video_vibe_anchored_create':
+        if body.get('mode', 'full') == 'camera':
+            return {}, '仅镜头：不调用模型、不出图', [path.get('shot_id')] if path.get('shot_id') else []
+        return ({'language_tasks': 1, 'image_requests': 1, 'vibe_image_requests': 1},
+                '完整动效：1 次规划 + 1 张背景（同时计入出图总数与 Vibe 动效出图）', [path.get('shot_id')] if path.get('shot_id') else [])
     if name == 'ocv_video_vibe_cloud_create':
         units = {'language_tasks': 1}
         if body.get('max_image_requests'):
-            units['image_requests'] = int(body['max_image_requests'])
-        return units, '图片按授权上限计', [path.get('shot_id')] if path.get('shot_id') else []
+            units['image_requests'] = units['vibe_image_requests'] = int(body['max_image_requests'])
+        return units, '图片按授权上限计，同时计入出图（总）与 Vibe 动效出图', [path.get('shot_id')] if path.get('shot_id') else []
+    if name == 'ocv_video_vibe_cloud_continue_steps' and body.get('confirm_remaining_images') is True:
+        used, limit = body.get('expected_image_requests'), body.get('expected_image_limit')
+        left = max(0, limit - used) if type(used) is int and type(limit) is int else 1
+        units = {'language_tasks': 1}
+        if left:
+            units['image_requests'] = units['vibe_image_requests'] = left
+        return units, '续接沿用原剩余图片额度，按剩余张数计', [path.get('shot_id')] if path.get('shot_id') else []
     if name in LANGUAGE_TASK_OPS:
         return {'language_tasks': 1}, '按 1 次任务计（一次规划可能包含多次模型调用）', [path.get('shot_id')] if path.get('shot_id') else []
+    if name in SIMPLE_UNITS:
+        units, note = SIMPLE_UNITS[name]
+        return dict(units), note, [path.get('shot_id')] if path.get('shot_id') else []
     return {}, '', [path.get('shot_id')] if path.get('shot_id') else []
 
 
@@ -196,6 +239,13 @@ def operation_cost(op, arguments, schema=None):
         return ('本镜核心图、已绑定参考图和最终字幕时间戳将发送到独立 Vibe API，设计及视觉核查可能计费；'
                 '继承原分镜配色与背景风格，最多两轮修正；本轮不自动抠图、不调用图像模型，图像请求上限为 0；'
                 '视频在本机渲染，不自动采用，不自动切换渠道')
+    if op.name == 'ocv_video_agent_clean_background':
+        return '调用 1 次本项目图像模型（定点删除并补全背景），可能计费；只写本镜制作包，不改项目'
+    if op.name == 'ocv_video_vibe_anchored_create':
+        if body.get('mode', 'full') == 'camera':
+            return '仅镜头：本机渲染，不调用任何模型，不产生费用'
+        return ('完整动效：调用 1 次本项目语言模型（判断旁白对应的画面元素）和 1 次本项目图像模型（提取干净背景），可能计费；'
+                '识别与渲染都在本机，不需要 Vibe 专用 API；只生成预览，不替换正式镜头')
     if op.name == 'ocv_video_vibe_design':
         if body.get('engine', 'local') == 'local':
             return '仅本机提取和编排，不外发、不调用计费模型'
@@ -324,6 +374,8 @@ class Adapter:
         self.transport_factory = transport_factory or (lambda: HttpSession(base_url, cookie_file))
         self.state = State(state_dir)
         self.upload_roots = tuple(Path(p).resolve(strict=True) for p in upload_roots)
+        # OCV's own AI work folders (agent kits): always allowed, they only hold files OCV or the AI made there.
+        self.work_root = (Path(__file__).resolve().parents[3] / 'workspace' / 'agent_work')
         self.upload_files = frozenset(Path(p).resolve(strict=True) for p in upload_files)
         self.started_at = time.time()
         if any(not p.is_file() or p.suffix.lower() not in UPLOAD_EXTENSIONS for p in self.upload_files):
@@ -396,6 +448,7 @@ class Adapter:
                 'delete_enabled': self.allow_delete, 'unavailable_operations': self.unavailable,
                 'ui_automation': False, 'remote_connections': False,
                 'upload_roots': [str(p) for p in self.upload_roots],
+                'agent_work_root': str(self.work_root),
                 'upload_files': [str(p) for p in sorted(self.upload_files)],
                 'upload_policy_loaded_at': self.started_at,
                 'upload_policy_fingerprint': digest([sorted(map(str, self.upload_roots)), sorted(map(str, self.upload_files))]),
@@ -475,7 +528,8 @@ class Adapter:
         if not raw.is_absolute():
             raise ValueError('上传路径必须是绝对路径')
         file = raw.resolve(strict=True)
-        if file not in self.upload_files and not any(root in file.parents for root in self.upload_roots):
+        in_work = self.work_root.exists() and self.work_root.resolve() in file.parents
+        if file not in self.upload_files and not in_work and not any(root in file.parents for root in self.upload_roots):
             raise ValueError('文件不在用户授权的上传目录内')
         if not file.is_file() or file.suffix.lower() not in UPLOAD_EXTENSIONS:
             raise ValueError('不支持该上传文件类型')
@@ -619,53 +673,67 @@ class Adapter:
         except Exception:  # noqa: BLE001
             return None
 
+    def _estimate(self, client, op, arguments):
+        """(units, note, shots, ok). ok=False when a status-based estimate could not be read."""
+        status = None
+        if op.name in VIDEO_STATUS_OPS:
+            identity = budget_identity(op, arguments)
+            status = self._status(client, identity) if identity else None
+            if not isinstance(status, dict) or not isinstance(status.get('shots'), list):
+                return {}, '', [], False
+        units, note, shots = estimate_units(op, arguments, status)
+        return units, note, shots, True
+
     def budget_preview(self, client, op, arguments):
-        identity = budget_identity(op, arguments)
-        if not identity:
+        if op.access == 'read':
             return None
-        units, note, _ = estimate_units(op, arguments, self._status(client, identity))
+        units, note, _, ok = self._estimate(client, op, arguments)
         try:
-            budget = client.call('GET', '/api/video-studio/' + quote(str(identity), safe='') + '/agent-budget')
-        except Exception:  # noqa: BLE001 - older OCV without AI budget
-            return {'estimate': units, 'note': note}
-        if not isinstance(budget, dict) or not isinstance(budget.get('remaining'), dict):
-            return {'estimate': units, 'note': note}
-        over = [k for k, v in units.items() if budget['remaining'].get(k) is not None and v > budget['remaining'][k]]
-        return {'estimate': units, 'note': note, 'remaining': budget['remaining'], 'limits': budget['limits'],
+            budget = client.call('GET', '/api/agent/budget')
+        except Exception:  # noqa: BLE001 - older OCV without the global AI budget
+            budget = None
+        if not ok or not isinstance(budget, dict) or not isinstance(budget.get('remaining'), dict):
+            return {'estimate': units, 'note': note or ('无法读取镜头状态，提交时会再次核验' if not ok else '')}
+        over = [f'{p}:{k}' for p, rows in budget['remaining'].items() for k, v in units.items()
+                if isinstance(rows, dict) and rows.get(k) is not None and v > rows[k]]
+        return {'estimate': units, 'note': note, 'remaining': budget['remaining'], 'limits': budget.get('limits'),
                 'would_exceed': over,
                 'message': ('提交时将因超出 AI 预算被拒绝；请用户调高预算或缩小范围' if over else
-                            '在预算内' if budget['limited'] else '本项目未设 AI 预算上限')}
+                            '在预算内' if budget.get('limited') else '用户未设 AI 预算上限')}
 
     def reserve(self, client, op, arguments, plan_id):
-        """Record the AI action and enforce the user's budget. Returns (entry_id or None, rejection or None)."""
-        identity = budget_identity(op, arguments)
-        if not identity:
+        """Record the AI action and enforce the user's global budget. Returns (entry_id or None, rejection or None).
+        Paid operations are refused when the budget cannot be verified; plain edits are still allowed (unlogged)."""
+        if op.access == 'read':
             return None, None
-        unavailable = {'code': 'AGENT_BUDGET_UNAVAILABLE', 'message': '无法核验项目 AI 预算，未提交操作；请确认后台已更新并重启后重试。'}
+        project, kind = budget_scope(op, arguments)
+        unavailable = {'code': 'AGENT_BUDGET_UNAVAILABLE',
+                       'message': '无法核验 AI 预算，未提交可能收费的操作；请确认 OCV 后台已更新并重启后重试。'}
+        paid = op.access == 'generate'
         try:
-            status = self._status(client, identity)
-            if not isinstance(status, dict) or not isinstance(status.get('shots'), list):
-                return None, unavailable
-            units, note, shots = estimate_units(op, arguments, status)
-            row = client.call('POST', '/api/video-studio/' + quote(str(identity), safe='') + '/agent-activity',
+            units, note, shots, ok = self._estimate(client, op, arguments)
+            if not ok:
+                return None, unavailable if paid else None
+            row = client.call('POST', '/api/agent/activity',
                               json={'operation': op.name, 'label': op.description[:300], 'units': units,
-                                    'shot_ids': [str(s) for s in shots][:200], 'plan_id': plan_id, 'estimate_note': note})
+                                    'project': project[:120], 'project_kind': kind,
+                                    'shot_ids': [str(s) for s in shots if s][:200], 'plan_id': plan_id,
+                                    'estimate_note': note[:300]})
             if not isinstance(row, dict) or not row.get('entry_id'):
-                return None, unavailable
+                return None, unavailable if paid else None
             return row['entry_id'], None
         except ApiError as exc:
             if exc.status == 409 and isinstance(exc.detail, dict) and exc.detail.get('code') == 'AGENT_BUDGET_EXCEEDED':
                 return None, exc.detail
-            return None, unavailable
-        except Exception:
-            return None, unavailable
+            return None, unavailable if paid else None
+        except Exception:  # noqa: BLE001
+            return None, unavailable if paid else None
 
     def outcome(self, client, op, arguments, entry_id, status, message=''):
         if not entry_id:
             return
-        identity = budget_identity(op, arguments)
         try:
-            client.call('POST', '/api/video-studio/' + quote(str(identity), safe='') + f'/agent-activity/{entry_id}/result',
+            client.call('POST', f'/api/agent/activity/{entry_id}/result',
                         json={'status': status, 'message': str(message)[:500]})
         except Exception:  # noqa: BLE001 - activity log is best effort
             pass

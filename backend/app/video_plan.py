@@ -132,7 +132,7 @@ def normalize_shots(raw, scenes, reference_ids=(), *, max_duration=15):
             clean['parent_shot_id'] = parent
         for field in ('intent', 'user_intent', 'action', 'image_prompt', 'video_prompt', 'visual_description',
                       'motion_basis', 'progression_plan', 'planning_kind', 'kind_adjustment',
-                      'attribution_correction'):
+                      'attribution_correction', 'attribution_review'):
             value = row.get(field, '')
             if not isinstance(value, str) or len(value) > 20000:
                 raise ValueError('镜头文案字段无效或过长')
@@ -420,6 +420,8 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
     # Keep structured responses below the shared output budget, including
     # providers that spend part of that budget on reasoning.
     design_batch_size = 3
+    deferred = []
+    history = state.setdefault('core_attribution_issues', {})
     for offset in range(0, len(shots), design_batch_size):
         batch = shots[offset:offset+design_batch_size]
         needed = pending(batch, 'core')
@@ -427,7 +429,9 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
             progress(f'Agent 2：设计前段核心场面与按需素材（单图 v2）{offset+1}～{offset+len(batch)}')
             core_failure = None
             try:
-                core_rows = design_core_images(context, scenes, needed, references)
+                core_rows = design_core_images(context, scenes, [
+                    dict(s, prior_planning_issue=history[s['id']]) if s['id'] in history else s for s in needed
+                ], references)
             except ValueError as exc:
                 core_failure = exc
                 core_rows = getattr(exc, 'accepted_rows', [])
@@ -435,6 +439,8 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
             needed = [shot for shot in needed if shot['id'] in updates]
             for shot in needed:
                 update = updates[shot['id']]
+                history.pop(shot['id'], None)
+                shot['attribution_review'] = update.get('attribution_review', '')
                 shot.update(action='', reference_ids=update.get('reference_ids', []),
                             visual_description=update.get('visual_description', ''),
                             visual_design=update.get('visual_design', {}))
@@ -471,8 +477,13 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
                 message = str(core_failure)
                 for number, shot in enumerate(shots, 1):
                     message = message.replace(shot['id'], f"第 {number:02d} 镜（{shot['id']}）")
-                raise ValueError(message + '。已保留通过校验的镜头；可继续未完成规划，或针对失败镜头手动修改/重规划。') from core_failure
-        needed = pending([shot for shot in batch if shot['kind'] == 'video'], 'motion')
+                if not getattr(core_failure, 'disputes', None):
+                    raise ValueError(message + '。已保留通过校验的镜头；可继续未完成规划，或针对失败镜头手动修改/重规划。') from core_failure
+                history.update(core_failure.disputes)
+                deferred.append(message)
+                preserve('归属待核对，继续其他镜头')
+        ready = [shot for shot in batch if shot['id'] in completed.get('core', [])]
+        needed = pending([shot for shot in ready if shot['kind'] == 'video'], 'motion')
         if needed:
             progress(f'Agent 3：展开动作与反应、核对单图素材 {offset+1}～{offset+len(batch)}')
             updates = {row['id']: row for row in direct_motion(context, needed, references)}
@@ -493,8 +504,10 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
                     update = updates[shot['id']]
                     shot[field] = update[field]
                     shot[field + '_warnings'] = update.get(field + '_warnings', [])
+                    if field == 'image_prompt' and shot.get('attribution_review'):
+                        shot[field + '_warnings'] = [*shot[field + '_warnings'], shot['attribution_review']]
             preserve(stage, batch, offset)
-        needed = pending(batch, 'image')
+        needed = pending(ready, 'image')
         if needed:
             progress(f'Agent 4：定稿单张核心分镜图提示词 {offset+1}～{offset+len(batch)}')
             image_rows = write_image_prompts(context, style, needed, references,
@@ -503,7 +516,7 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
             accept_prompts(image_rows, 'image_prompt', f'图像提示词定稿 {offset+1}～{offset+len(batch)}')
             if any(has_prompt_warning(row.get('image_prompt_warnings')) for row in image_rows):
                 progress('核心图提示词已保留；部分文字与阶段记录有差异，请在分镜确认时查看核对提示。')
-        needed = pending([shot for shot in batch if shot['kind'] == 'video'], 'video')
+        needed = pending([shot for shot in ready if shot['kind'] == 'video'], 'video')
         if needed:
             progress(f'Agent 5：定稿视频提示词 {offset+1}～{offset+len(batch)}')
             video_rows = write_video_prompts(context, needed, references,
@@ -512,9 +525,11 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
             accept_prompts(video_rows, 'video_prompt', f'视频提示词定稿 {offset+1}～{offset+len(batch)}')
             if any(has_prompt_warning(row.get('video_prompt_warnings')) for row in video_rows):
                 progress('视频提示词已保留；部分文字与阶段记录有差异，请在分镜确认时查看核对提示。')
-        for shot in batch:
+        for shot in ready:
             shot['design_needs_review'] = False
         preserve(f'提示词定稿 {offset+1}～{offset+len(batch)}', batch, offset)
+    if deferred:
+        raise ValueError('；'.join(deferred) + '。其他批次已继续规划并保存，请只修订有争议的镜头。')
     progress('程序校验：核对字幕覆盖、时长、图号与提示词合同')
     normalized = normalize_shots(shots, scenes, [r['id'] for r in references], max_duration=max_duration)
     reference_ids = {r['id'] for r in references}

@@ -4,6 +4,8 @@ import asyncio
 import base64
 import json
 import logging
+
+import httpx
 from pathlib import Path
 
 from mcp.server.lowlevel import Server
@@ -13,6 +15,7 @@ from mcp import types
 
 from . import VERSION
 from .adapter import Adapter, clean
+from . import app_control
 from .contracts import object_schema, OperationError
 from .guidance import BOOTSTRAP, TOPICS, read_guide
 
@@ -32,7 +35,9 @@ ARGUMENTS = {'type': 'object', 'description': '严格遵循 ocv_describe 的 inp
 TOOLS = [
     tool('ocv_guide', '新对话先读 start：面向 AI 的 OCV 能力与操作说明。正文只在 content 文本中返回一次，structuredContent 仅含章节索引等元数据；不连接后端、不改项目。',
          {'topic': {'type': 'string', 'enum': [*TOPICS, 'all'], 'default': 'start'}}),
-    tool('ocv_connection', '检查连接、身份、可用权限与版本兼容性；刷新操作目录。初次接手请先读 ocv_guide。'),
+    tool('ocv_connection', '检查连接、身份、可用权限与版本兼容性；刷新操作目录。初次接手请先读 ocv_guide。OCV 没有运行时返回 ocv_running=false，可调用 ocv_start_app。'),
+    tool('ocv_start_app', 'OCV 没有运行时把它启动起来（后台运行、无窗口，与用户的启动脚本相同），等待后台就绪后返回；'
+         'OCV 已在运行时什么也不做。不会停止、重启或替换正在运行的 OCV，也不会触发任何生成或收费。', read=False),
     tool('ocv_upload_preflight', '独立 MCP 工具，直接调用，不是 operation。只检查本地文件的上传授权、类型和大小，不上传也不创建计划。',
          {'local_path': {'type': 'string', 'minLength': 1, 'maxLength': 4096}}, ['local_path']),
     tool('ocv_operations', '按制作环节列出可用操作，不一次加载所有契约。',
@@ -88,6 +93,10 @@ def create_server(adapter, *, minimal_tools=False):
                     return types.CallToolResult(content=[types.AudioContent(type='audio', data=data, mimeType=mime)])
                 return types.CallToolResult(content=[types.TextContent(type='text', text=json.dumps(
                     {'path': str(path), 'mime_type': mime, 'note': '请使用本地播放器预览'}, ensure_ascii=False))])
+            if name == 'ocv_start_app':
+                result = await asyncio.to_thread(app_control.start, adapter.base_url)
+                return types.CallToolResult(content=[types.TextContent(type='text', text=json.dumps(result, ensure_ascii=False))],
+                                            structuredContent=result)
             method = {'ocv_connection': adapter.status, 'ocv_operations': adapter.operations,
                       'ocv_upload_preflight': adapter.upload_preflight,
                       'ocv_describe': adapter.describe, 'ocv_read': adapter.read,
@@ -104,6 +113,15 @@ def create_server(adapter, *, minimal_tools=False):
                                         structuredContent={'error': clean(exc.detail)}, isError=True)
         except Exception as exc:
             error = clean(str(exc))
+            offline = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)) or 'actively refused' in error \
+                or '由于目标计算机积极拒绝' in error or 'Connection refused' in error
+            if name != 'ocv_start_app' and offline:
+                state = await asyncio.to_thread(app_control.status, adapter.base_url)
+                if not state['ocv_running']:
+                    hint = {'error': error, 'ocv_running': False,
+                            'next_action': 'OCV 当前没有运行：调用 ocv_start_app 启动后再重试（不需要用户手动打开）。'}
+                    return types.CallToolResult(content=[types.TextContent(type='text', text=json.dumps(hint, ensure_ascii=False))],
+                                                structuredContent=hint, isError=True)
             return types.CallToolResult(content=[types.TextContent(type='text', text=error)], isError=True)
 
     @server.list_resources()

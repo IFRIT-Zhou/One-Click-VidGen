@@ -9,6 +9,7 @@ import subprocess
 import threading
 import tempfile
 import base64
+from contextvars import ContextVar
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -119,9 +120,24 @@ def layout_preview(identity: str, data: LayoutPreviewRequest, request: Request):
                     engine='动态视频 / FFmpeg', width=layout['width'], height=layout['height'])
 
 
+_export_trace = ContextVar('ocv_dynamic_export_trace', default=None)
+
+
 def _run(command, label, timeout=None):
     completed = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', errors='replace',
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0, check=False, timeout=timeout)
+    trace = _export_trace.get()
+    if trace:
+        from .diagnostics import redact_text
+        warnings = [line for line in (completed.stderr or '').splitlines()
+                    if re.search('warning|error|non.monoton|deprecated|invalid', line, re.I)]
+        try:
+            with trace.open('a', encoding='utf-8') as log:
+                log.write(json.dumps(dict(stage=label, argv=[redact_text(s) for s in command],
+                    exit_code=completed.returncode, warnings=[redact_text(s[:500]) for s in warnings[-8:]]),
+                    ensure_ascii=False)+'\n')
+        except OSError:
+            pass  # Support evidence must not make an otherwise valid export fail.
     if completed.returncode:
         detail = (completed.stderr or completed.stdout or 'unknown error').strip()[-3000:]
         raise RuntimeError(f'{label}失败：{detail}')
@@ -208,6 +224,19 @@ def _vibe_export_issue(record):
 
 
 def _render(path, record):
+    trace = path / 'last_export_trace.log'
+    try:
+        trace.write_text('', encoding='utf-8')
+    except OSError:
+        trace = None
+    token = _export_trace.set(trace)
+    try:
+        return _render_project(path, record)
+    finally:
+        _export_trace.reset(token)
+
+
+def _render_project(path, record):
     if issue := _vibe_export_issue(record):
         raise ValueError(issue)
     path = path.resolve()

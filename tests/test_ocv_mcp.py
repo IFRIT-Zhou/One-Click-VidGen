@@ -59,12 +59,12 @@ class FakeBackend:
         if path.endswith('/shot-status'):
             self.bookkeeping.append((method, path))
             return {'revision': self.revision, 'shots': [], 'routes': {}}
-        if path.endswith('/agent-budget'):
+        if path == '/api/agent/budget':
             self.bookkeeping.append((method, path))
-            return {'limits': {}, 'used': {}, 'remaining': {}, 'limited': False}
-        if '/agent-activity' in path:
+            return {'limits': {}, 'used': {}, 'remaining': {'daily': {}, 'total': {}}, 'limited': False}
+        if path.startswith('/api/agent/activity'):
             self.bookkeeping.append((method, path, kwargs.get('json')))
-            return {'entry_id': 'e' * 32} if path.endswith('/agent-activity') else {'ok': True}
+            return {'entry_id': 'e' * 32} if path == '/api/agent/activity' else {'ok': True}
         self.calls.append((method, path, kwargs))
         if self.wait:
             self.wait.wait(4)
@@ -264,7 +264,7 @@ class McpAdapterTests(unittest.TestCase):
     def test_ai_budget_rejection_blocks_dispatch_and_logs_outcome(self):
         original = self.backend.call
         def call(method, path, **kwargs):
-            if method == 'POST' and path.endswith('/agent-activity'):
+            if method == 'POST' and path == '/api/agent/activity':
                 self.backend.bookkeeping.append((method, path, kwargs.get('json')))
                 raise ApiError(409, {'code': 'AGENT_BUDGET_EXCEEDED', 'message': '超出用户为本项目设定的 AI 预算'})
             return original(method, path, **kwargs)
@@ -281,7 +281,8 @@ class McpAdapterTests(unittest.TestCase):
         self.adapter.commit(ok['plan_id'], confirmed=True)
         self.completed(ok['plan_id'])
         posts = [b for b in self.backend.bookkeeping if b[0] == 'POST']
-        self.assertTrue(any(b[1].endswith('/agent-activity') and b[2]['operation'] == 'ocv_video_export' for b in posts))
+        self.assertTrue(any(b[1] == '/api/agent/activity' and b[2]['operation'] == 'ocv_video_export'
+                            and b[2]['project'] == 'a'*32 and b[2]['project_kind'] == 'video' for b in posts))
         self.assertTrue(any(b[1].endswith('/result') for b in posts))
 
     def test_confirmation_required(self):
@@ -861,7 +862,7 @@ class StdioProtocolTests(unittest.TestCase):
                             initialized = await session.initialize()
                             self.assertIn('ocv_guide', initialized.instructions)
                             tool_names = {tool.name for tool in (await session.list_tools()).tools}
-                            self.assertEqual(len(tool_names), 12)
+                            self.assertEqual(len(tool_names), 13)  # + ocv_start_app
                             self.assertIn('ocv_guide', tool_names)
                             with patch.object(backend, 'call', side_effect=AssertionError('guide must be offline')):
                                 doc = await session.call_tool('ocv_guide', {})

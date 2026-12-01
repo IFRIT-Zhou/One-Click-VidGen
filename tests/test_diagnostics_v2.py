@@ -10,6 +10,33 @@ from backend.app import diagnostics as d
 
 
 class DiagnosticsV2Tests(unittest.TestCase):
+    def test_opt_in_project_files_are_owner_scoped(self):
+        from backend.app.diagnostic_project import write_project
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def put(name, value):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(value, encoding='utf-8')
+            for name in ('workspace/jobs/a/script.txt','workspace/jobs/b/script.txt',
+                         'workspace/editor/user_1/uploads/ref.wav','workspace/editor/user_1/uploads/other.wav',
+                         'workspace/editor/user_2/uploads/ref.wav','workspace/jobs/a/.env'):
+                put(name,'private')
+            for folder,jid in [('one','a'),('two','b')]:
+                put('output/'+folder+'/other/画面修改清单.json',json.dumps({'job_id':jid}))
+                put('workspace/video_studio/1/'+folder+'/record.json',json.dumps({'source_project':{'id':jid}}))
+            job=SimpleNamespace(user_id=1,id='a',request={'script':'private','api_key':'SECRET','tts_voice_id':'upload:ref.wav'})
+            with zipfile.ZipFile(root/'pack.zip','w') as archive:
+                write_project(archive,root,job)
+            with zipfile.ZipFile(root/'pack.zip') as archive:
+                names='\n'.join(archive.namelist())
+                for included in ('jobs/a/script.txt','output/one','video_studio/1/one','媒体摘要.json'):
+                    self.assertIn(included,names)
+                self.assertIn('workspace/editor/user_1/uploads/ref.wav',json.loads(archive.read('项目资料/媒体摘要.json')))
+                for excluded in ('jobs/b','output/two','video_studio/1/two','user_2','ref.wav','other.wav','.env'):
+                    self.assertNotIn(excluded,names)
+                self.assertNotIn(b'SECRET',archive.read('项目资料/项目请求.json'))
+
     def test_crash_text_redacts_bearer_and_json_credentials(self):
         for value, secret in [('Authorization: Bearer abc.def.secret', 'abc.def.secret'),
                               ('{"api_key":"private-value"}', 'private-value')]:

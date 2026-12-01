@@ -36,7 +36,8 @@ const taskStrategy=computed(()=>layeredTaskStrategy(cloudTask.value))
 const layeredBudgetInvalid=computed(()=>!Number.isInteger(modelCallBudget.value)||modelCallBudget.value<6||modelCallBudget.value>50||!Number.isInteger(imageRequestBudget.value)||imageRequestBudget.value<0||imageRequestBudget.value>4)
 function selectEngine(value){engine.value=value;engineTouched=true;if(value==='anchored'&&!anchoredInfo.value)loadAnchoredInfo()}
 // 锚定原图动效: the storyboard itself is built and filmed; final frame = the storyboard.
-const anchoredTask=ref(null),anchoredMode=ref('full'),anchoredInfo=ref(null)
+const anchoredTask=ref(null),anchoredMode=ref('full'),anchoredCamera=ref(''),anchoredInfo=ref(null)
+watch(anchoredMode,()=>{anchoredCamera.value=''})
 let anchoredTimer=null
 const anchoredRunning=computed(()=>['queued','running'].includes(anchoredTask.value?.status))
 const anchoredStageLabels={queued:'等待执行',collect:'读取本镜素材',analyze:'本机识别画面元素',director:'模型对应旁白与画面',background:'提取干净背景',render:'本机渲染',completed:'预览已完成',stopped:'已停止'}
@@ -73,7 +74,7 @@ async function startAnchored(){
   if(full&&!window.confirm('「完整动效」会调用 1 次本项目语言模型和 1 次本项目图像模型（提取干净背景），可能计费。开始制作？'))return
   const s=scope();error.value='';hint.value='';busy.value='anchored'
   try{
-    const body={mode:anchoredMode.value,confirm_cost:full}
+    const body={mode:anchoredMode.value,confirm_cost:full,camera:anchoredCamera.value||(full?'still':'push')}
     if(full&&anchoredInfo.value?.image_route?.key)body.image_route_key=anchoredInfo.value.image_route.key
     const result=await post('vibe-anchored-jobs',body)
     if(!current(s))return
@@ -128,7 +129,7 @@ const movie=computed(()=>previewFileUrl(props.projectId,receipt.value,'preview')
 const silent=computed(()=>previewFileUrl(props.projectId,receipt.value,'silent'))
 const proof=computed(()=>receipt.value?.proof_url?previewFileUrl(props.projectId,receipt.value,'proof'):'')
 const rendererLabel=computed(()=>String(receipt.value?.renderer||'').includes('remotion')?'Remotion 渲染':receipt.value?.engine==='cloud'&&receipt.value?.renderer?'旧版基础渲染':'')
-const previewLabel=computed(()=>receipt.value?.engine==='anchored'?(receipt.value.anchored_mode==='camera'?'锚定原图 · 仅运镜':'锚定原图动效'):receipt.value?.template_mode==='layered'?'原图分层':receipt.value?.template_mode==='shotcraft'?'云端模板':receipt.value?.engine==='cloud'?'云端设计':'本地程序生成')
+const previewLabel=computed(()=>receipt.value?.engine==='anchored'?(receipt.value.anchored_mode==='camera'?'锚定原图 · 仅镜头':'锚定原图动效'):receipt.value?.template_mode==='layered'?'原图分层':receipt.value?.template_mode==='shotcraft'?'云端模板':receipt.value?.engine==='cloud'?'云端设计':'本地程序生成')
 let gone=false,pollTimer=null,scopeVersion=0
 const scope=()=>({base:base.value,version:scopeVersion})
 const current=s=>!gone&&s.version===scopeVersion&&s.base===base.value
@@ -391,7 +392,8 @@ async function copyBrief(){
       <p v-if="!ready">本镜还没有完成的核心图。可以先预留，生成核心图后再设计动效。</p>
       <div v-if="ready" class="vibe-designer">
         <div class="vibe-actions"><label>制作方式 <select :value="engine" :disabled="!!busy" @change="selectEngine($event.target.value)"><option value="anchored">锚定原图动效（推荐）</option><option value="local">本地 · 程序生成基础动效</option><option value="cloud">云端 · 模板动效</option><option value="layered">云端 · 原图分层动效（试用）</option></select></label>
-          <label v-if="engine==='anchored'">动效档位 <select v-model="anchoredMode" :disabled="!!busy"><option value="full">完整动效 · 逐步搭建 + 图表生长</option><option value="camera">仅运镜 · 画面不变，镜头跟随旁白</option></select></label>
+          <label v-if="engine==='anchored'">动效档位 <select v-model="anchoredMode" :disabled="!!busy"><option value="full">完整动效 · 逐步搭建 + 图表生长</option><option value="camera">仅镜头 · 画面不变，只有镜头运动</option></select></label>
+          <label v-if="engine==='anchored'">镜头 <select v-model="anchoredCamera" :disabled="!!busy"><option value="">{{anchoredMode==='full'?'固定不动（推荐，适合扁平海报）':'缓慢推近（推荐）'}}</option><option v-if="anchoredMode!=='full'" value="still">固定不动</option><option v-if="anchoredMode==='full'" value="push">缓慢推近</option><option value="follow">跟随旁白看向讲到的内容（动得较多）</option></select></label>
           <label v-if="engine!=='anchored'&&(engine!=='local'||transition==='layered')">入场节奏 <select v-model="pace" :disabled="!!busy"><option value="normal">标准</option><option value="slow">舒缓</option><option value="brisk">轻快</option></select></label>
           <template v-if="engine==='local'"><label>入场转场 <select v-model="transition" :disabled="!!busy"><option value="layered">分层渐入 · 字幕辅助</option><option value="brush">画笔显现 · 模拟手绘</option><option value="dissolve">叠化</option><option value="black">闪黑</option><option value="white">闪白</option><option value="left">从左移入</option><option value="right">从右移入</option><option value="up">从上移入</option><option value="down">从下移入</option></select></label><label>转场时长 <input v-model.number="transitionSeconds" type="number" min="0.1" max="3" step="0.1" :disabled="!!busy" style="width:85px"> 秒</label></template></div>
         <p v-if="engine==='local'" class="muted">仅作用于本镜开头，上一镜已采用画面的末帧作为下层；首镜使用中性底色。不加出场动画、不改变配音时间轴。{{transition==='layered'?'至少 60% 的区块优先在前 1 秒内就位，其余可跟随字幕。':'整张原图完成入场后保持，不使用音频卡点。'}}</p>
@@ -399,10 +401,10 @@ async function copyBrief(){
         <label v-if="engine!=='anchored'">动效要求 <small>选填</small><input v-model="instruction" :disabled="!!busy" maxlength="500" placeholder="例如：左边慢一点，最后多留半秒"></label>
         <p v-if="engine==='local'">纯本地处理，不调用 AI 模型、无模型费用。分层渐入适合简单版式，其余转场直接保留完整原图。<button type="button" class="vibe-gallery-link" :disabled="!!busy" @click="selectEngine('cloud')">浏览 12 款云端动效 →</button></p>
         <template v-else-if="engine==='anchored'">
-          <p>直接用这张已确认的分镜图做动效：开头 1–2 秒内把画面逐步搭好，柱状条生长、数字滚动、曲线描出，随后镜头跟着旁白看向正在讲的内容；最后一帧与原图完全一致，小字保持清晰，不加背景音乐。</p>
+          <p>直接用这张已确认的分镜图做动效：开头 1–2 秒内把画面逐步搭好，柱状条生长、数字滚动、曲线描出，讲到哪里就轻轻高亮哪里，镜头默认固定不动（可在「镜头」里改成缓慢推近或跟随旁白）；最后一帧与原图完全一致，小字保持清晰，不加背景音乐。</p>
           <p v-if="anchoredMode==='full'">会调用 <strong>1 次</strong>「{{anchoredInfo?.language_label||'本项目语言模型'}}」判断旁白对应的画面元素，和 <strong>1 次</strong>本项目图像模型（{{anchoredInfo?.image_route?.label||'读取中…'}}）提取干净背景，可能计费；不需要另配 Vibe 专用 API。识别、渲染都在本机完成。</p>
-          <p v-else>不调用任何模型、无费用：画面保持原样，只有缓慢运镜、镜头跟随旁白和浮动光点。适合插画、照片类画面（如书架、场景图）。</p>
-          <p v-if="anchoredMode==='full'&&anchoredInfo?.image_route_error" class="vibe-error" role="alert">{{anchoredInfo.image_route_error}}（可改用「仅运镜」）</p>
+          <p v-else>不调用任何模型、无费用：画面保持原样，只有镜头运动（默认缓慢推近）和浮动光点。适合插画、照片类画面（如书架、场景图）。</p>
+          <p v-if="anchoredMode==='full'&&anchoredInfo?.image_route_error" class="vibe-error" role="alert">{{anchoredInfo.image_route_error}}（可改用「仅镜头」）</p>
         </template>
         <template v-else-if="engine==='layered'">
           <p>参考本镜海报构图，按最终配音编排可控图层；照片和原始数据图沿用原素材。默认优先保留复杂主体与背景的完整关系，不要求每个物件都单独抠图。</p>
@@ -427,7 +429,7 @@ async function copyBrief(){
           <p>{{cloudConfig?.configured?'当前模型：'+cloudConfig.model:'请在「接口与服务 → Vibe 动效」配置专用 API。'}} 专用模型和背景提取可能计费，最多修正 2 轮；支持原图矩形保真裁切，不自动抠图；先使用本项目图像模型提取一次干净装饰背景，图像请求可能计费。</p>
         </template>
         <div class="vibe-actions">
-          <button class="primary-btn" type="button" :disabled="!!busy||cloudRunning||anchoredRunning||unsaved||designLocked||(engine==='cloud'&&templateSelectionInvalid)||(engine==='layered'&&layeredBudgetInvalid)||(engine==='anchored'&&anchoredMode==='full'&&!!anchoredInfo?.image_route_error)" @click="autoDesign">{{cloudRunning||anchoredRunning?'本镜制作中…':busy==='cloud-submit'?'正在提交任务…':engine==='anchored'?(anchoredMode==='full'?'制作完整动效并预览':'制作运镜预览'):receipt?'重新设计并预览':'自动设计并预览'}}</button>
+          <button class="primary-btn" type="button" :disabled="!!busy||cloudRunning||anchoredRunning||unsaved||designLocked||(engine==='cloud'&&templateSelectionInvalid)||(engine==='layered'&&layeredBudgetInvalid)||(engine==='anchored'&&anchoredMode==='full'&&!!anchoredInfo?.image_route_error)" @click="autoDesign">{{cloudRunning||anchoredRunning?'本镜制作中…':busy==='cloud-submit'?'正在提交任务…':engine==='anchored'?(anchoredMode==='full'?'制作完整动效并预览':'制作镜头预览'):receipt?'重新设计并预览':'自动设计并预览'}}</button>
           <button v-if="anchoredRunning" type="button" :disabled="busy==='anchored-stop'" @click="stopAnchored">{{busy==='anchored-stop'?'正在停止…':'停止本镜制作'}}</button>
           <button v-if="cloudRunning" type="button" :disabled="busy==='stop'||cloudTask.status==='stopping'" @click="stopCloud">{{busy==='stop'||cloudTask.status==='stopping'?'正在停止…':'停止本镜制作'}}</button>
         </div>

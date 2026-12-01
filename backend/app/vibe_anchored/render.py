@@ -102,6 +102,8 @@ class Stage:
         self.orig = np.array(Image.open(case / shot['source']).convert('RGB'))
         H, W = self.orig.shape[:2]
         self.W, self.H = W, H
+        self.camera_style = plan.get('camera') if plan.get('camera') in {'still', 'push', 'follow'} else (
+            'push' if plan.get('camera_only') else 'still')
         if plan.get('camera_only'):
             self._camera_only(rep, plan)
             return
@@ -362,6 +364,8 @@ class Stage:
                 kept_layers.append(L)
             self.layers = kept_layers
             self.dropped = dropped
+        if not self.clean:
+            self._guard_local_fill()
         # The repainted background is only used where a foreground layer will cover it.
         cover = np.zeros((H, W), np.float32)
         for L in (self.layers if self.clean else []):
@@ -455,6 +459,41 @@ class Stage:
         self.layers.sort(key=lambda L: (order.get(L['kind'], 2),
                                         -self.elements.get(L['id'], {}).get('depth', 0)))
         self.settle = self.duration - 1.0
+
+    def _guard_local_fill(self):
+        """Without a clean background, never show a smeared patch before an element appears.
+
+        Around each moving element: if the background is plain (one colour), fill the hole with that colour;
+        otherwise the hole cannot be rebuilt honestly, so the element stays put in the picture (not animated).
+        """
+        H, W = self.H, self.W
+        guarded = ('text', 'deco', 'icon', 'icons', 'count', 'subject', 'person')
+        union = np.zeros((H, W), np.uint8)
+        for L in self.layers:
+            x0, y0, x1, y1 = L['box']
+            union[y0:y1, x0:x1] |= (L['a'][..., 0] > 0.05).astype(np.uint8)
+        union = cv2.dilate(union, np.ones((9, 9), np.uint8))
+        kept, dropped = [], list(getattr(self, 'dropped', []))
+        for L in self.layers:
+            if L['kind'] not in guarded:
+                kept.append(L)
+                continue
+            x0, y0, x1, y1 = L['box']
+            region = cv2.dilate((L['a'][..., 0] > 0.05).astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+            pad = max(10, int(0.15 * max(x1 - x0, y1 - y0)))
+            rx0, ry0, rx1, ry1 = max(0, x0 - pad), max(0, y0 - pad), min(W, x1 + pad), min(H, y1 + pad)
+            ring = np.ones((ry1 - ry0, rx1 - rx0), bool)
+            ring[y0 - ry0:y1 - ry0, x0 - rx0:x1 - rx0] = False
+            ring &= union[ry0:ry1, rx0:rx1] == 0
+            px = self.orig[ry0:ry1, rx0:rx1][ring].astype(np.float32)
+            patch = self.bg[y0:y1, x0:x1]
+            if px.shape[0] >= 50 and float(px.std(axis=0).max()) < 9:
+                patch[region] = np.median(px, axis=0)  # plain background: a clean flat fill
+                kept.append(L)
+            else:
+                patch[region] = self.orig_f[y0:y1, x0:x1][region]  # busy background: keep it static
+                dropped.append(L['id'])
+        self.layers, self.dropped = kept, dropped
 
     def _fill(self, img, mask, rep):
         """Remove masked pixels: inside text boxes use the box-border interpolation, elsewhere inpaint."""
@@ -703,10 +742,18 @@ class Stage:
         if t > self.settle:
             m = smooth((t - self.settle) / 0.5)
             canvas = canvas * (1 - m) + self.orig_f * m
-        cx, cy, zoom = self.camera_at(t)
+        # Camera style is the user's choice: still (default, best for flat posters), push (one slow steady
+        # push-in, no jumps or sway) or follow (look at what the narration talks about, with a gentle push).
+        style = getattr(self, 'camera_style', 'still')
         live = 1 - smooth((t - self.settle + 0.6) / 0.6)
-        push = 0.045 * smooth((t - self.build_end) / max(0.5, self.settle - 0.6 - self.build_end)) * live
-        zoom *= 1 + push + 0.008 * (0.5 + 0.5 * math.sin(t * 0.7)) * live
+        if style == 'follow':
+            cx, cy, zoom = self.camera_at(t)
+            push = 0.045 * smooth((t - self.build_end) / max(0.5, self.settle - 0.6 - self.build_end)) * live
+            zoom *= 1 + push + 0.008 * (0.5 + 0.5 * math.sin(t * 0.7)) * live
+        elif style == 'push':
+            cx, cy, zoom = W / 2, H / 2, 1 + 0.035 * smooth(t / max(0.5, self.settle)) * live
+        else:
+            cx, cy, zoom = W / 2, H / 2, 1.0
         M = np.array([[zoom * OUT_W / W, 0, OUT_W / 2 - cx * zoom * OUT_W / W],
                       [0, zoom * OUT_H / H, OUT_H / 2 - cy * zoom * OUT_H / H]], np.float32)
         img = np.clip(canvas, 0, 255).astype(np.uint8)

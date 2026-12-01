@@ -22,7 +22,7 @@ from .video_text_policy import (VISUAL_FIRST, dynamic_text_mode, text_mode_contr
 from .video_image_prompt import assemble_image_body, without_leading_intent, image_finalization_shots
 from .video_prompt_notices import prompt_notice_level
 from .video_medical_director import (is_medical, medical_contract, medical_design_issues, medical_example)
-from .video_speech import (inherit_attribution, reconcile_core_attribution,
+from .video_speech import (AttributionConflict, inherit_attribution, reconcile_core_attribution,
                            plan_owner_issues, prompt_owner_issues)
 
 
@@ -201,6 +201,7 @@ intent:"仅调整字幕范围或纠正错归属时填写",progression_plan:"仅�
     from .video_split_agent import split_direction
     system += split_direction(context, shots)
     system += presenter_contract(context)
+    system += '观点归属、旁白朗读和本镜出场人物分别决定。固定解说员不代表全程出镜。除非用户明确要求全程出镜，按画面需要选择人物图；无人讲解的示意镜头不选解说员图。若有 prior_planning_issue，针对上次冲突修改，不重复此前方案。'
     payload = {"story_context": context, "scenes": scenes, "shots": shots, "references": references,
                "method_example": (VISUAL_FIRST_CORE_DESIGN_EXAMPLE
                                   if dynamic_text_mode(context) == VISUAL_FIRST else CORE_DESIGN_EXAMPLE)}
@@ -214,6 +215,7 @@ intent:"仅调整字幕范围或纠正错归属时填写",progression_plan:"仅�
         try:
             rows = _complete_rows(response, expected, "核心画面导演")
             problems = []
+            disputes = {}
             for original, row in zip(shots, rows):
                 try:
                     from .video_plan import validate_visual_candidates
@@ -225,12 +227,18 @@ intent:"仅调整字幕范围或纠正错归属时填写",progression_plan:"仅�
                     if presenter:
                         if any(type(design.get(flag)) is not bool for flag in ('presenter_visible', 'presenter_speaking')):
                             raise ValueError(f"镜头 {row['id']}：请填写 presenter_visible 和 presenter_speaking 布尔值")
-                        if design['presenter_speaking'] and (not design['presenter_visible'] or (presenter.get('source') != 'shot' and presenter.get('reference_id') not in row.get('reference_ids', []))):
+                        if design['presenter_speaking'] and not design['presenter_visible']:
                             raise ValueError(f"镜头 {row['id']}：开口讲解必须可见且绑定指定讲解员参考图")
                     selected = row.get('reference_ids', [])
                     if not isinstance(selected, list) or any(not isinstance(value, str) for value in selected):
                         raise ValueError(f"镜头 {row['id']}：reference_ids 必须是已提供素材 id 的数组；没有参考素材时填 []")
                     selected = list(dict.fromkeys(selected))
+                    if presenter and presenter.get('reference_id') in available_reference_ids:
+                        ref = presenter['reference_id']
+                        if design['presenter_visible'] and ref not in selected:
+                            selected.append(ref)
+                        elif not design['presenter_visible'] and ref in selected:
+                            selected.remove(ref)
                     unknown = [value for value in selected if value not in available_reference_ids]
                     if unknown or len(selected) > 8:
                         raise ValueError(f"镜头 {row['id']}：参考素材选择无效。只能从本次 references 的 id 中选择最多8张；"
@@ -246,7 +254,21 @@ intent:"仅调整字幕范围或纠正错归属时填写",progression_plan:"仅�
                     medical_issues = medical_design_issues(context, row)
                     if medical_issues:
                         raise ValueError(f"镜头 {row['id']}：" + '；'.join(medical_issues))
-                    reconcile_core_attribution(original, row)
+                    row.pop('attribution_review', None)
+                    try:
+                        reconcile_core_attribution(original, row)
+                    except AttributionConflict as exc:
+                        # Only salvage a neutral depiction. Do not keep creative fields
+                        # that stage 2 rewrote on the basis of an unsupported attribution.
+                        depiction = str(row.get('visual_description', '')) + json.dumps(list(design.values()), ensure_ascii=False)
+                        if (not attempt or original.get('design_needs_review') or design.get('presenter_speaking')
+                                or prompt_owner_issues(original, depiction)
+                                or re.search(r'气泡|对白|对话|开口|说[道出话]|口型|发言|转述|念出|心想|台词|speech|dialogue|speaking|says', depiction, re.I)):
+                            raise
+                        row['semantic'] = copy.deepcopy(original.get('semantic', {}))
+                        for field in ('intent', 'progression_plan', 'attribution_correction'):
+                            row.pop(field, None)
+                        row['attribution_review'] = '发言归属冲突：已沿用原归属，画面未采用变更，请核对本镜。'
                     if dynamic_text_mode(context) == VISUAL_FIRST:
                         issues = visual_first_long_text_issues(row.get('visual_description', ''))
                         if issues and attempt == 0:
@@ -259,9 +281,13 @@ intent:"仅调整字幕范围或纠正错归属时填写",progression_plan:"仅�
                 except ValueError as exc:
                     if row['id'] not in accepted:
                         problems.append(str(exc))
+                        if isinstance(exc, AttributionConflict):
+                            disputes[row['id']] = str(exc)
             if problems:
                 failure = ValueError('；'.join(problems))
                 failure.accepted_rows = list(accepted.values())
+                if len(disputes) == len(problems):
+                    failure.disputes = disputes
                 raise failure
             rows = [accepted[identity] for identity in expected]
             break

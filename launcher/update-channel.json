@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.01.5",
-  "release_order": 2026120105,
-  "display_version": "2026.12.01 分镜恢复与智能体协作更新",
+  "release_id": "2026.12.02.1",
+  "release_order": 2026120201,
+  "display_version": "2026.12.02 分镜规划恢复与轻量复现包",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.01.5/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.02.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "分镜规划失败显示具体镜号，保留同批有效结果，支持续接未完成镜头、单镜手动修改及动态镜头重规划，继续保留发言归属校验。合入智能体等待、项目 AI 调用预算与活动记录、竖屏预览和时间线优化；预算接口不可用时安全停止提交。包含此前分步模式、配音状态及分段参考图归档修复。请在任务结束后更新并重启，保留原任务与缓存。",
-  "content_fingerprint": "3d80f850ff913e4951e3e9e5ae269a88227941c8a0e1b34ccfdcf11080d1aed2"
+  "notes": "分镜归属冲突定点纠错与局部恢复；可选轻量项目复现包。合入智能体预算、动效工具、启动控制和规划恢复区布局修复。请在任务结束后更新并重启。",
+  "content_fingerprint": "f40f20003618c2ae7672526836ef78a28068631e682608a040adfa20e812868a"
 }
