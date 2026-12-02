@@ -499,8 +499,9 @@ def write_video_prompts(context: dict[str, Any], shots: list[dict[str, Any]],
         '按 beats 顺序逐阶段写清动作、反应和气泡/图案的出现与消失；保留 participants 名称、texts 的精确原文、\n'
         'owner 名称与 container。前一阶段短字未在下一阶段列出，就明确它消失；保留的则延续，不能累计所有气泡。\n')
     system = """你是视频提示词定稿 Agent 5，不是导演。将既定 motion_plan 和 action 整理成视频模型最终提示词，
-不得改变表达目的或重新设计剧情，只整理计划里的主体、动作和后续景物。开头说明本镜应保持的人物、
-画风和场景，全部从当前任务取值。仅可引用 numbered_references 中实际存在的单镜图号。
+不得改变表达目的或重新设计剧情，只整理计划里的主体、动作和后续景物。开头说明人物与场景的连续性，
+continuity_prompt 的画风、配色、材质和人物外观沿用图1，不复述项目默认画风，不猜图像外观。
+明确要求的外观变化写入对应阶段的动作。仅可引用 numbered_references 中实际存在的单镜图号。
 图1固定为核心分镜图，其余按本镜 reference_ids 顺序从图2编号，不使用项目素材列表的图号。
 引用额外素材时写成“图2（素材真实id）”，以 numbered_references 的 id 与 number 对应关系为准。
 程序会在保存前加上固定的单图参考指导语，不要自行改写它，也不要重复解释参考图与首帧的关系。

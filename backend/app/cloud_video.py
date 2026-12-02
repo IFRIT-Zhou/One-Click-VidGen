@@ -294,7 +294,8 @@ def _worker(path,user_id,identities,resolved,event):
                     stage='H3 提示词转换（语言模型）'
                     update(identity,video_progress_message='正在转换 H3 提示词（语言模型），尚未提交视频任务')
                     with studio.project_language_scope(user_id,studio.planning_parameters(record)):
-                        prompt,_=vg.convert_for_h3(shot,int(shot['generation_duration']),image_path=studio._storyboard_image_path(path,shot))
+                        prompt,_=vg.convert_for_h3(shot,int(shot['generation_duration']),image_path=studio._storyboard_image_path(path,shot),
+                            project_default_style=(record.get('creation_parameters') or {}).get('visual_style_prompt') or '')
                 if event.is_set(): break
                 stage='本地请求准备'
                 with studio.LOCK:

@@ -12,6 +12,7 @@ VIDEO_DIRECTOR_REVISION = 'single_core_v2_20261003_medical_direction'
 SINGLE_REFERENCE_GUIDE = (
     '图1是单张复合内容参考，不是必须照搬的首帧，也不表示所有内容同时存在。'
     '按提示词把图中的元素拆成先后阶段，输出始终是普通全屏视频。'
+    '画风、配色、材质与人物外观沿用图1；分阶段出现指内容和动作，明确要求的外观变化按指定阶段呈现。'
 )
 
 NO_AUTO_SUBTITLES = (

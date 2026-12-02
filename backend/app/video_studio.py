@@ -146,6 +146,10 @@ def _preserve_generation_options(record, shots, split_source=None):
         for key in ('presenter_override', 'presenter_plan_status'):
             if key in old:
                 shot[key] = copy.deepcopy(old[key])
+        if shot['id'] in previous:
+            for key in ('presenter_previous_motion', 'presenter_generated_motion'):
+                if key in old:
+                    shot[key] = copy.deepcopy(old[key])
         parameters = {**record.get('creation_parameters', {})}
         backend = (shot.get('video_generation_options') or {}).get('backend')
         if backend:
@@ -2352,6 +2356,8 @@ def configure_shot_presenter(identity: str, shot_id: str, data: PresenterEdit, r
             raise HTTPException(400, '请先将本镜设为动态镜头')
         snapshot = copy.deepcopy(shot)
         parameters = copy.deepcopy(planning_parameters(record))
+        if not data.enabled and (shot.get('presenter_override') or {}).get('enabled') is False:
+            return record
         if data.enabled:
             options = shot.get('video_generation_options') or {}
             if options.get('backend', parameters.get('video_generation_backend', 'api')) != 'comfyui':
@@ -2376,6 +2382,19 @@ def configure_shot_presenter(identity: str, shot_id: str, data: PresenterEdit, r
             with project_language_scope(user['id'], parameters):
                 inspection = inspect_speaker(image_path, data.speaker.strip())
             updated = prepare_presenter(snapshot, inspection)
+            if not (snapshot.get('presenter_override') or {}).get('enabled'):
+                updated['presenter_previous_motion'] = {
+                    key: copy.deepcopy(snapshot.get(key)) for key in ('action', 'video_prompt', 'motion_plan')}
+            elif snapshot.get('presenter_generated_motion'):
+                # Rechecking the speaker must not bury a manual edit made since the last check.
+                previous = updated.setdefault('presenter_previous_motion', {})
+                for key in ('action', 'video_prompt'):
+                    if snapshot.get(key) != snapshot['presenter_generated_motion'].get(key):
+                        previous[key] = snapshot.get(key)
+                        previous['motion_plan'] = snapshot.get('motion_plan')
+                if snapshot.get('motion_plan'):
+                    previous['motion_plan'] = copy.deepcopy(snapshot['motion_plan'])
+            updated['presenter_generated_motion'] = {key: updated.get(key) for key in ('action','video_prompt')}
         else:
             updated = copy.deepcopy(snapshot)
             updated['presenter_override'] = {'enabled': False}
@@ -2383,9 +2402,14 @@ def configure_shot_presenter(identity: str, shot_id: str, data: PresenterEdit, r
             updated['reference_audio_enabled'] = False
             updated['reference_audio_lipsync'] = False
             updated['visual_design'] = {**updated.get('visual_design', {}), 'presenter_speaking': False}
-            updated['action'] = '保留核心图人物和构图，自然停留和轻微眨眼；人物不讲话，以画外配音讲述。'
-            updated['video_prompt'] = '图1是本镜核心分镜参考图。' + updated['action'] + '不新增字幕、光效、音乐或人声。'
-            updated.pop('motion_plan', None)
+            previous = snapshot.get('presenter_previous_motion') or {}
+            generated = snapshot.get('presenter_generated_motion') or {}
+            for key in ('action','video_prompt'):
+                if key in previous and snapshot.get(key) == generated.get(key):
+                    updated[key] = previous[key] or ''
+            if previous.get('motion_plan') and not snapshot.get('motion_plan') and all(
+                    snapshot.get(k) == generated.get(k) for k in ('action','video_prompt')):
+                updated['motion_plan'] = previous['motion_plan']
         with LOCK:
             current = read(path)
             target = _find_shot(current, shot_id)
@@ -2393,14 +2417,28 @@ def configure_shot_presenter(identity: str, shot_id: str, data: PresenterEdit, r
                 raise HTTPException(409, '项目配置或本镜已变化，请刷新后重试；未提交本次修改')
             if data.enabled and hashlib.sha256(image_path.read_bytes()).hexdigest() != image_digest:
                 raise HTTPException(409, '核心图已变化，请重新核对人物')
-            _invalidate_shot_video(current, target, '讲解员对口型方案已修改')
+            options = snapshot.get('video_generation_options') or {}
+            cloud = options.get('backend', parameters.get('video_generation_backend')) == 'cloud_h3'
+            invalidate = data.enabled or not cloud or any(updated.get(k) != snapshot.get(k)
+                for k in ('action','video_prompt','motion_plan'))
+            if invalidate:
+                _invalidate_shot_video(current, target, '讲解员对口型方案已修改')
             for key in ('action', 'video_prompt', 'presenter_override', 'presenter_plan_status',
                         'reference_audio_enabled', 'reference_audio_lipsync', 'visual_design'):
-                target[key] = updated[key]
-            for key in ('motion_plan', 'h3_prompt', 'h3_prompt_source', 'h3_prompt_fingerprint', 'h3_source_fingerprint'):
-                target.pop(key, None)
+                if key in updated:
+                    target[key] = updated[key]
+            for key in ('motion_plan','presenter_previous_motion','presenter_generated_motion'):
+                if key in updated and (data.enabled or key == 'motion_plan'):
+                    target[key] = updated[key]
+                else:
+                    target.pop(key, None)
+            if invalidate:
+                for key in ('h3_prompt', 'h3_prompt_source', 'h3_prompt_fingerprint', 'h3_source_fingerprint'):
+                    target.pop(key, None)
             target['prompt_refresh_note'] = ('对口型方案已就绪；已核对核心图人物，将注入本镜最终配音。请手动生成视频。'
-                                             if data.enabled else '已关闭本镜对口型，更新为画外配音方案；请手动生成视频。')
+                                             if data.enabled else '已关闭本镜对口型；保留本镜动态设计，不自动重新生成视频。')
+            if not data.enabled and (snapshot.get('presenter_override') or {}).get('enabled') and not previous:
+                target['prompt_refresh_note'] = '已关闭对口型。旧版本未备份原动作，已保留当前提示词；生成前请核对本镜是否仍有讲话动作。'
             current.setdefault('logs', []).append(f'{shot_id}：{target["prompt_refresh_note"]}')
             current['revision'] += 1
             save(path, current)

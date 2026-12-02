@@ -702,7 +702,8 @@ def _start_local_worker(path, record, identities, user_id, profile_id, use_h3_ag
                             h3_prompt, h3_source = convert_for_h3(
                                 source_shot, duration, reference_audio=shot_reference_audio,
                                 lipsync=bool(shot_reference_audio and shot_lipsync),
-                                image_path=studio._storyboard_image_path(path, source_shot))
+                                image_path=studio._storyboard_image_path(path, source_shot),
+                                project_default_style=(source_record.get('creation_parameters') or {}).get('visual_style_prompt') or '')
                     if cancelled.is_set():
                         raise ComfyUIStopped('H3 提示词准备完成前已停止；尚未启动本地生成。')
                     with studio.LOCK:

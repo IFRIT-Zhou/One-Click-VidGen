@@ -88,6 +88,20 @@ class H3PromptAuthorityTests(unittest.TestCase):
         shot['video_prompt'] = 'Clouds only.'
         self.assertNotEqual(before, agent.source_fingerprint(shot, 10))
 
+    def test_inherited_style_is_context_not_a_rewrite_of_timed_instructions(self):
+        source = '保持手绘漫画风。先让光点沿箭头移动，随后画面逐渐变成素描。'
+        shot = {'video_prompt': source}
+        with patch.object(agent, 'generate_gemini_text', return_value=json.dumps({'h3_prompt': INLINE})) as generate:
+            _, key = agent.convert_for_h3(shot, 10, project_default_style='科教手绘漫画风')
+        args = generate.call_args.kwargs
+        payload = json.loads(args['user_prompt'])
+        self.assertEqual(payload['model_neutral_video_prompt'], source)
+        self.assertEqual(payload['project_default_style'], '科教手绘漫画风')
+        self.assertIn('take precedence over static textual descriptions', args['system_prompt'])
+        self.assertIn('as a timed event', args['system_prompt'])
+        self.assertNotEqual(key, agent.source_fingerprint(shot, 10))
+        self.assertEqual(shot, {'video_prompt': source})
+
     def test_contour_emphasis_must_not_become_glow(self):
         bad = INLINE.replace('The white-robed man stays still',
             'The target is highlighted with a subtle glow. The white-robed man stays still')

@@ -60,12 +60,16 @@ class H3PromptIncomplete(ValueError):
 _SYSTEM = r"""You are OCV H3 Prompt Agent. Your only job is to convert one already-approved,
 model-neutral video prompt into the official MiniMax H3 full-reference (Ref2VA) prompt format.
 Do not redesign the storyboard, alter narration boundaries, add new facts, or change the core image.
-The model_neutral_video_prompt is the sole approved creative instruction, including manual edits.
-The attached image supplies visual reference, not permission to override explicit source instructions.
-Preserve explicitly specified clothing, props, actions, framing and camera movement. Do not infer
-extra props or actions from a character's identity. Do not restore older storyboard concepts.
-When image details conflict with explicit source instructions, describe the requested result;
-retain only compatible image details. Never invent split screens, time periods or extra characters.
+The model_neutral_video_prompt is the sole approved creative instruction for actions, timing,
+staged reveals, framing and camera movement, including manual edits. For baseline APPEARANCE
+(rendering style, palette, material, lighting, faces, hair and clothing), the pixels of <Picture 1>
+take precedence over static textual descriptions. project_default_style is inherited context only.
+Never describe a visible digital display as hand-drawn just because the source says to keep a comic
+style. In subject_definitions and retention_analysis describe what is actually visible.
+Keep an explicitly requested visual transition (e.g. gradually becoming hand-drawn or changing
+from night to day) as a timed event, not as a description of the original image. This appearance
+rule does not lock the first frame or make all stages appear together. If no image is attached,
+do not claim to have seen pixels; use the source text. Never invent extra props or characters.
 
 Follow the official h3-prompt-writing skill contract:
 1. Write exactly these six sections, in exactly this order:
@@ -450,7 +454,7 @@ def _validate(prompt: str, duration: int, *, reference_audio: bool = False,
 
 
 def source_fingerprint(shot: dict[str, Any], duration: int, *, reference_audio: bool = False,
-                       lipsync: bool = False, image_digest: str = '') -> str:
+                       lipsync: bool = False, image_digest: str = '', project_default_style: str = '') -> str:
     source = {
         "video_prompt": str(shot.get("video_prompt") or ""),
         "approved_visible_texts": approved_visible_texts(shot.get("motion_plan")),
@@ -462,7 +466,8 @@ def source_fingerprint(shot: dict[str, Any], duration: int, *, reference_audio: 
         "audio_digest": shot.get('reference_audio_digest', '') if reference_audio else '',
         "audio_interval": [shot.get('start'), shot.get('duration')] if reference_audio else [],
         "skill": H3_SKILL_SOURCE,
-        "contract": 15,
+        "project_default_style": project_default_style,
+        "contract": 16,
     }
     return hashlib.sha256(json.dumps(source, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -490,11 +495,11 @@ def _unapproved_emphasis_issues(prompt: str, source: str) -> list[str]:
 
 
 def convert_for_h3(shot: dict[str, Any], duration: int, *, reference_audio: bool = False,
-                   lipsync: bool = False, image_path: Path | None = None) -> tuple[str, str]:
+                   lipsync: bool = False, image_path: Path | None = None, project_default_style: str = '') -> tuple[str, str]:
     """Return ``(H3 prompt, source fingerprint)`` for one frozen storyboard shot."""
     image_data, image_digest = _image_data(image_path)
     fingerprint = source_fingerprint(shot, duration, reference_audio=reference_audio, lipsync=lipsync,
-                                     image_digest=image_digest)
+                                     image_digest=image_digest, project_default_style=project_default_style)
     cached = str(shot.get("h3_prompt") or "").strip()
     if cached and shot.get("h3_prompt_source") == fingerprint:
         try:
@@ -510,6 +515,7 @@ def convert_for_h3(shot: dict[str, Any], duration: int, *, reference_audio: bool
     payload = {
         "requested_duration_seconds": duration,
         "model_neutral_video_prompt": generic,
+        "project_default_style": project_default_style,
         "approved_visible_texts": approved_visible_texts(shot.get("motion_plan")),
         "reference_audio_supplied": reference_audio,
         "reference_audio_requires_lipsync": bool(reference_audio and lipsync),

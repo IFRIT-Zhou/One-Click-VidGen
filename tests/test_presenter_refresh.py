@@ -48,6 +48,7 @@ class PresenterRefreshTests(unittest.TestCase):
             core = root / 'image.png'
             Image.new('RGB', (32, 32)).save(core)
             shot = {'id': 's', 'kind': 'video', 'image_status': 'completed', 'image': 'image.png',
+                    'action': '翻开书', 'video_prompt': '缓慢推近书页', 'motion_plan': {'action': '翻页'},
                     'video': 'old.mp4', 'video_status': 'completed', 'source_subtitles': [{'text': '不变'}], 'duration': 6}
             record = {'id': 'p', 'revision': 1, 'status': 'completed', 'shots': [shot, {'id': 'other'}],
                       'creation_parameters': {'video_generation_backend': 'comfyui'}, 'logs': [], 'references': []}
@@ -59,11 +60,37 @@ class PresenterRefreshTests(unittest.TestCase):
                  patch('backend.app.comfyui_bridge.video_profile', return_value={'mappings': {'audio': {'node_id': '1', 'input_name': 'audio'}}}), \
                  patch.object(studio, 'project_language_scope'), patch('backend.app.presenter_refresh.inspect_speaker', return_value={'speaker_description': '医生'}):
                 result = studio.configure_shot_presenter('p', 's', studio.PresenterEdit(revision=1), SimpleNamespace())
+                studio.configure_shot_presenter('p', 's', studio.PresenterEdit(revision=2, enabled=False), SimpleNamespace())
+                for key in ('action', 'video_prompt', 'motion_plan'):
+                    self.assertEqual(shot[key], before['shots'][0][key])
+                studio.configure_shot_presenter('p', 's', studio.PresenterEdit(revision=3), SimpleNamespace())
+                shot.update(video_prompt='书页缓缓合上', motion_plan={'action': '合书'})
+                studio.configure_shot_presenter('p', 's', studio.PresenterEdit(revision=4), SimpleNamespace())
+                studio.configure_shot_presenter('p', 's', studio.PresenterEdit(revision=5, enabled=False), SimpleNamespace())
+                self.assertEqual(shot['video_prompt'], '书页缓缓合上')
+                self.assertEqual(shot['motion_plan'], {'action': '合书'})
             self.assertEqual(result['shots'][1], before['shots'][1])
             self.assertEqual(shot['image'], before['shots'][0]['image'])
             self.assertEqual(shot['source_subtitles'], before['shots'][0]['source_subtitles'])
             self.assertEqual(shot['video_history'][0]['video'], 'old.mp4')
             self.assertFalse(studio.IMAGE_EDITS)
+
+    def test_cloud_disable_preserves_motion_and_paid_result(self):
+        shot = {'id': 's', 'kind': 'video', 'action': '推镜', 'video_prompt': '跟随人物',
+                'motion_plan': {'movement': 'pan'}, 'video': 'paid.mp4', 'h3_prompt': 'optimized',
+                'video_status': 'completed'}
+        before = copy.deepcopy(shot)
+        record = {'id': 'p', 'revision': 1, 'status': 'video_review', 'shots': [shot], 'logs': []}
+        with patch.object(studio, 'require_user', return_value={'id': 1}), patch.object(studio, 'directory'), \
+             patch.object(studio, 'read', return_value=record), patch.object(studio, 'save') as save, \
+             patch.object(studio, 'shot_editable', return_value=shot), \
+             patch.object(studio, 'planning_parameters', return_value={'video_generation_backend': 'cloud_h3'}):
+            for revision in (1, 2):
+                studio.configure_shot_presenter('p', 's', studio.PresenterEdit(revision=revision, enabled=False), SimpleNamespace())
+            save.assert_called_once()
+        for key, value in before.items():
+            self.assertEqual(shot[key], value)
+        self.assertFalse(shot['presenter_override']['enabled'])
 
 if __name__ == '__main__':
     unittest.main()

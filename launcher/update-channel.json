@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.02.1",
-  "release_order": 2026120201,
-  "display_version": "2026.12.02 分镜规划恢复与轻量复现包",
+  "release_id": "2026.12.02.2",
+  "release_order": 2026120202,
+  "display_version": "2026.12.02.2 对口型与 H3 动态提示词修复",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.02.1/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.02.2/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "分镜归属冲突定点纠错与局部恢复；可选轻量项目复现包。合入智能体预算、动效工具、启动控制和规划恢复区布局修复。请在任务结束后更新并重启。",
-  "content_fingerprint": "f40f20003618c2ae7672526836ef78a28068631e682608a040adfa20e812868a"
+  "notes": "开关对口型保留本镜动态设计和手动编辑；本地和集群 H3 优化提示词时，基础外观以核心图为准，动作和分阶段变化以文字为准。不自动重跑旧镜头。请在任务结束后更新并重启。",
+  "content_fingerprint": "29b2a51da80ce355ac71ed36bf75cc6f59075ec4259980e7f18d7fdd404658de"
 }
