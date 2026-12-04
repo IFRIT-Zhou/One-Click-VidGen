@@ -172,6 +172,47 @@ def set_budget(data: BudgetEdit, request: Request):
         return _view(state)
 
 
+# ---------------------------------------------------------------- working preferences (for the AI only)
+
+CONFIRM_MODES = {
+    'each_step': '每个关键节点都停下来请用户确认：配音定稿、分镜方案、出图结果、导出成片前。',
+    'before_cost': '只在提交收费生成（出图、出视频、付费规划等）前请用户确认，其余步骤放手做。',
+    'autopilot': '一键直出：用户已预先同意在「AI 预算」范围内自动完成全部步骤，不必中途停下；超出预算仍会被拒绝。',
+}
+
+
+class Preferences(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    confirm_mode: str = Field(default='each_step', pattern=r'^(each_step|before_cost|autopilot)$')
+    note: str = Field(default='', max_length=1000, description='用户的其他工作习惯，原话或简述')
+
+
+def _preferences(user_id) -> dict:
+    try:
+        raw = json.loads((_dir(user_id) / 'preferences.json').read_text(encoding='utf-8'))
+        updated = raw.pop('updated_at', None)
+        data = Preferences.model_validate(raw).model_dump()
+    except (OSError, ValueError, AttributeError):
+        data, updated = Preferences().model_dump(), None
+    return {**data, 'meaning': CONFIRM_MODES[data['confirm_mode']], 'set_by_user': updated is not None,
+            'updated_at': updated}
+
+
+@router.get('/preferences')
+def get_preferences(request: Request):
+    """How the user wants the AI to work (confirmation checkpoints). Default: confirm at each checkpoint."""
+    return _preferences(require_user(request)['id'])
+
+
+@router.put('/preferences')
+def set_preferences(data: Preferences, request: Request):
+    """Saved by the AI only after the user said so; the hard spending limit stays the UI-only budget."""
+    user = require_user(request)['id']
+    with _lock:
+        _write_json(_dir(user) / 'preferences.json', {**data.model_dump(), 'updated_at': time.time()})
+    return _preferences(user)
+
+
 @router.post('/budget/reset-usage')
 def reset_usage(request: Request, data: Reset | None = None):
     user = require_user(request)['id']

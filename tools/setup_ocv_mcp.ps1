@@ -1,11 +1,12 @@
-param(
+﻿param(
     [switch]$AllowGeneration,
     [switch]$AllowDelete,
     [switch]$ReadOnly,
     [string[]]$UploadRoots = @(),
     [string[]]$UploadFiles = @(),
     [string]$CookieFile = '',
-    [switch]$SkipInstall
+    [switch]$SkipInstall,
+    [switch]$NoRegister
 )
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -22,7 +23,7 @@ if (-not $SkipInstall) {
     & $python -m pip install -r (Join-Path $root 'plugins\codex_bridge\mcp-requirements.txt')
     if ($LASTEXITCODE -ne 0) { throw 'MCP 依赖安装失败；OCV 原环境未修改。' }
 }
-$serverArgs = @($server)
+$serverArgs = @($server, '--use-app-settings')  # also honour permissions saved on OCV's AI 助手 page
 if ($AllowGeneration) { $serverArgs += '--allow-generation' }
 if ($AllowDelete) { $serverArgs += '--allow-delete' }
 if ($ReadOnly) { $serverArgs += '--read-only' }
@@ -41,8 +42,14 @@ foreach ($uploadFile in $UploadFiles) {
 }
 $config = @{ mcpServers = @{ ocv = @{ command = $python; args = $serverArgs } } }
 $destination = Join-Path $environment 'client-config.json'
-# Generated client configuration only, never changes another app's settings.
 $config | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $destination -Encoding UTF8
 Write-Output "MCP 独立环境就绪。客户端配置：$destination"
+if (-not $NoRegister) {
+    # Register with installed AI tools (Claude Code / Codex / Cursor / Claude Desktop): only adds an "ocv"
+    # entry, keeps an existing one, backs up edited files. Use -NoRegister to skip.
+    # Same final arguments as client-config.json, so -ReadOnly etc. are kept in every registration.
+    & $python @serverArgs --register
+    if ($LASTEXITCODE -ne 0) { Write-Output '部分 AI 工具登记失败，见上方说明；可稍后运行 mcp_server.py --register 重试。' }
+}
 Write-Output '没有启动 OCV、没有修改任何制作项目，也没有提交模型任务。'
 Write-Output '只读检查：使用上述 Python 运行 mcp_server.py --check（先启动 OCV）。'

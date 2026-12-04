@@ -566,6 +566,8 @@ app.include_router(agent_budget_router)
 from .agent_shot_kit import router as agent_shot_kit_router, toolbox_router as agent_toolbox_router
 app.include_router(agent_shot_kit_router)
 app.include_router(agent_toolbox_router)
+from .agent_review import router as agent_review_router
+app.include_router(agent_review_router)
 from .image_profiles import router as image_profiles_router
 app.include_router(image_profiles_router)
 from .subtitle_preview import router as subtitle_preview_router

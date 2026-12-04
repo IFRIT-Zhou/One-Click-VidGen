@@ -32,6 +32,17 @@ class AgentBudgetTests(unittest.TestCase):
     def limits(self, daily=None, total=None):
         return self.client.put('/api/agent/budget', json={'daily': daily or {}, 'total': total or {}}).json()
 
+    def test_preferences_default_save_and_reject_unknown(self):
+        first = self.client.get('/api/agent/preferences').json()
+        self.assertEqual(first['confirm_mode'], 'each_step')
+        self.assertFalse(first['set_by_user'])
+        saved = self.client.put('/api/agent/preferences', json={'confirm_mode': 'autopilot', 'note': '以后直接出片'}).json()
+        self.assertEqual(saved['confirm_mode'], 'autopilot')
+        self.assertTrue(saved['set_by_user'])
+        self.assertIn('预算', saved['meaning'])
+        self.assertEqual(self.client.get('/api/agent/preferences').json()['note'], '以后直接出片')
+        self.assertEqual(self.client.put('/api/agent/preferences', json={'confirm_mode': 'yolo'}).status_code, 422)
+
     def test_unlimited_by_default_and_logged_with_project(self):
         self.assertFalse(self.client.get('/api/agent/budget').json()['limited'])
         r = self.reserve(image_requests=3).json()

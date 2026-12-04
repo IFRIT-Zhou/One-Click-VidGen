@@ -6,6 +6,15 @@
 集群 GPU 加速、Qwen-TTS 云端配音以及已有音频；流水线包括字幕识别与校对、Agent
 0/1/2 全文理解与语义分镜、第三方图像接口生图、画面精修、时序调整、BGM 和视频合成。
 
+## 给 AI 智能体 / For AI agents
+
+OCV 提供本地 MCP 服务，Claude Code、Codex、Cursor 等智能体可直接制作视频（配音、字幕、分镜、出图出视频、导出）。
+便携版手动制作直接打开 Launcher，无需安装 MCP。仅在需要 AI 接入时运行 `tools\setup_ocv_mcp.ps1`，登记后重新打开 AI 对话即可使用；
+OCV 未运行时智能体可自行启动它。详见 [AGENTS.md](./AGENTS.md)。
+
+OCV exposes a local MCP server so AI agents can produce narrated explainer videos. Run the setup once and it registers
+itself with the AI tools installed on the machine — see [AGENTS.md](./AGENTS.md).
+
 2026.10.08 更新：[Codex 制作桥使用指南](plugins/codex_bridge/README.md)、
 [模型安装指引](docs/MODEL_INSTALL_GUIDE.md)、[可选组件目录与安装](docs/OPTIONAL_COMPONENTS.md)、[内置引擎节点目录](comfyui/README.md)。
 内置引擎独立运行环境由组件包提供，普通源码更新不包含运行环境和模型。

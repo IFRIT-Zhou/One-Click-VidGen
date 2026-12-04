@@ -11,3 +11,7 @@
 SHA-256：`d53b1e8ad2cdb815fb2cb604ed3123372f5a28c6f447571244aca36fc62a286f`
 
 不分发安装器生成的本机入口脚本、安装路径记录或缓存。
+
+`tomli/` 为 tomli 2.2.1 官方发布包的未修改纯 Python 源码，遵循 MIT License，许可证与元数据保留在 `tomli-2.2.1.dist-info/`。供 OCV MCP（plugins/codex_bridge/ocv_mcp/server.py）在 Python 3.10 且独立环境未安装 tomli 时读取 Codex 配置；Launcher 更新不会重装 runtime/ocv_mcp 的依赖，因此随源码提供。
+
+上游：https://github.com/hukkin/tomli

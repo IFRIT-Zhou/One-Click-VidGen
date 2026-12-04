@@ -1,8 +1,8 @@
-"""OCV MCP 本机入口（给 Cindy 等支持 Streamable HTTP 的 AI 客户端用）。
+"""OCV MCP 本机入口（给 Cindy 等只支持网址连接的 AI 客户端用；Claude Code/Codex 等直接运行 mcp_server.py，见 local_client_config）。
 
 只负责开关现有的 plugins/codex_bridge/mcp_server.py --transport http 进程，不改它的协议或权限逻辑：
 - 只绑定 127.0.0.1，Bearer 令牌鉴权（令牌在 runtime/ocv_mcp/http-token.txt）；
-- 「随 OCV 启动」打开时，后端启动后自动拉起入口；入口独立运行，OCV 关闭不会自动停止它；
+- 「随 OCV 启动」打开时，后端启动后自动拉起入口；OCV 关闭（Launcher、stop_dev.bat 或异常退出）约 10 秒后入口自行关闭；
 - 停止只结束命令行确认为本入口（mcp_server.py + http + 该端口）的进程；
 - 仅本机免登录模式开放：入口以本地用户身份操作 OCV，账号模式不能共享给他人。
 """
@@ -35,6 +35,10 @@ _lock = threading.Lock()
 
 def _startup():
     try:
+        _remove_login_launcher()
+    except Exception:  # noqa: BLE001 - leftover cleanup must never block the entry
+        logging.exception('Could not remove the retired OCV MCP logon launcher')
+    try:
         settings = _settings()
         if settings['auto_start'] and local_auth_enabled() and not _listening(settings['port']):
             # Give the OCV backend a moment to bind 8010; the entry connects lazily anyway.
@@ -51,8 +55,6 @@ class Settings(BaseModel):
     auto_start: bool = False
     port: int = Field(default=8021, ge=1024, le=65535)
     allow_generation: bool = False
-    # Windows logon: start only the MCP entry (not OCV); the AI calls ocv_start_app when it needs OCV.
-    start_at_login: bool = False
     # Folders the AI may upload from (reference images, audio). Each must be a specific, existing folder.
     upload_roots: list[str] = Field(default_factory=list, max_length=8)
 
@@ -78,42 +80,36 @@ class Settings(BaseModel):
         return clean
 
 
+# Earlier builds could install a logon launcher; it is no longer offered. Remove a leftover copy.
 STARTUP_NAME = 'OCV AI 连接入口.vbs'
 
 
-def _startup_dir() -> Path | None:
+def _remove_login_launcher():
     profile = os.environ.get('USERPROFILE')  # APPDATA is redirected inside OCV's own processes
-    if os.name != 'nt' or not profile:
-        return None
-    return Path(profile) / 'AppData' / 'Roaming' / 'Microsoft' / 'Windows' / 'Start Menu' / 'Programs' / 'Startup'
+    if os.name == 'nt' and profile:
+        (Path(profile) / 'AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup' / STARTUP_NAME).unlink(missing_ok=True)
 
 
-def _apply_login_start(enabled: bool) -> bool:
-    folder = _startup_dir()
-    if folder is None:
-        return False
-    target = folder / STARTUP_NAME
-    if not enabled:
-        target.unlink(missing_ok=True)
-        return False
-    pythonw = ROOT / 'runtime' / 'python' / 'pythonw.exe'
-    script = ROOT / 'tools' / 'ocv_mcp_autostart.py'
-    if not pythonw.is_file() or not script.is_file():
-        raise RuntimeError('缺少 runtime/python/pythonw.exe 或 tools/ocv_mcp_autostart.py，无法设置开机自动开启')
-    folder.mkdir(parents=True, exist_ok=True)
-    quote = lambda p: '""' + str(p) + '""'
-    target.write_text(f'CreateObject("WScript.Shell").Run "{quote(pythonw)} {quote(script)}", 0, False\r\n', encoding='utf-16')
-    return True
-
-
-def _login_installed() -> bool:
-    folder = _startup_dir()
-    return bool(folder and (folder / STARTUP_NAME).is_file())
+def local_client_config() -> dict:
+    """For AI tools that launch MCP servers themselves (Claude Code, Codex, Cursor…): nothing runs in the background."""
+    args = [str(SERVER), '--use-app-settings']
+    quoted = ' '.join(f'"{a}"' for a in [str(PYTHON), *args])
+    toml_args = ', '.join(json.dumps(a, ensure_ascii=False) for a in args)
+    return {
+        'command': str(PYTHON), 'args': args,
+        'claude_code': f'claude mcp add --scope user ocv -- {quoted}',
+        'codex': f'[mcp_servers.ocv]\ncommand = {json.dumps(str(PYTHON), ensure_ascii=False)}\nargs = [{toml_args}]\nstartup_timeout_sec = 30\n',
+        'json': json.dumps({'mcpServers': {'ocv': {'command': str(PYTHON), 'args': args}}}, ensure_ascii=False, indent=2),
+    }
 
 
 def _settings() -> dict:
     try:
-        return Settings.model_validate(json.loads(SETTINGS.read_text(encoding='utf-8'))).model_dump()
+        data = json.loads(SETTINGS.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):  # null / [] / a bare value: fall back to safe defaults
+            return Settings().model_dump()
+        data.pop('start_at_login', None)  # retired option
+        return Settings.model_validate(data).model_dump()
     except (OSError, ValueError):
         return Settings().model_dump()
 
@@ -183,25 +179,17 @@ def _start(settings: dict) -> int:
         raise RuntimeError(f'端口 {port} 已被其他程序占用，请换一个端口。')
     _ensure_token()
     args = [str(PYTHON), str(SERVER), '--transport', 'http', '--http-port', str(port),
-            '--http-token-file', str(TOKEN), '--state-dir', str(MCP_DIR / f'http-state-{port}')]
+            '--http-token-file', str(TOKEN), '--state-dir', str(MCP_DIR / f'http-state-{port}'), '--exit-with-ocv']
     if settings['allow_generation']:
         args.append('--allow-generation')
     for root in settings.get('upload_roots') or []:
         if Path(root).is_dir():
             args += ['--allow-upload-root', root]
     log = open(MCP_DIR / f'entry-{port}.log', 'ab')  # noqa: SIM115 - handed to the child
-    base = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
-    # Outlive OCV: leave the launcher's job object when allowed, otherwise start normally.
-    attempts = [base | subprocess.CREATE_BREAKAWAY_FROM_JOB, base] if os.name == 'nt' else [0]
-    try:
-        for i, flags in enumerate(attempts):
-            try:
-                subprocess.Popen(args, cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                 creationflags=flags, close_fds=True, start_new_session=os.name != 'nt')
-                break
-            except OSError:
-                if i == len(attempts) - 1:
-                    raise
+    flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
+    try:  # The entry watches OCV and closes itself when OCV stops (--exit-with-ocv).
+        subprocess.Popen(args, cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         creationflags=flags, close_fds=True, start_new_session=os.name != 'nt')
     finally:
         log.close()
     for _ in range(40):
@@ -230,7 +218,7 @@ def _status():
     return {'settings': settings, 'entries': entries, 'local_mode': local_auth_enabled(),
             'installed': PYTHON.is_file(), 'token_ready': TOKEN.is_file(),
             'running': any(e['port'] == settings['port'] for e in entries), 'error': error,
-            'login_start_installed': _login_installed()}
+            'local_client': local_client_config()}
 
 
 def _guard(request: Request):
@@ -250,10 +238,6 @@ def save(data: Settings, request: Request):
     _guard(request)
     with _lock:
         _save(data.model_dump())
-        try:
-            _apply_login_start(data.start_at_login)
-        except (OSError, RuntimeError) as exc:
-            raise HTTPException(409, f'设置已保存，但开机自动开启没有设好：{exc}') from None
     return _status()
 
 
@@ -288,6 +272,21 @@ def stop(request: Request):
             except psutil.Error:
                 continue
     return {**_status(), 'stopped': stopped}
+
+
+@router.post('/register-clients')
+def register_clients(request: Request):
+    """Explicit user action: add OCV to the AI tools installed on this computer (same as setup's last step)."""
+    _guard(request)
+    if not PYTHON.is_file():
+        raise HTTPException(409, '还没有安装 MCP 运行环境：请在 OCV 根目录运行 tools/setup_ocv_mcp.ps1。')
+    try:
+        done = subprocess.run([str(PYTHON), str(SERVER), '--register', '--json'], cwd=str(ROOT), capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=150, env={**os.environ, 'PYTHONUTF8': '1'},
+                              creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        return json.loads(done.stdout.decode('utf-8'))
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise HTTPException(409, f'登记没有完成：{exc}') from None
 
 
 @router.post('/connection-info')

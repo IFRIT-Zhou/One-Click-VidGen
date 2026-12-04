@@ -167,6 +167,7 @@ function Test-ProtectedRelativePath {
             'plugins\codex_bridge\ocv_mcp\catalog.py', 'plugins\codex_bridge\ocv_mcp\contracts.py',
             'plugins\codex_bridge\ocv_mcp\guidance.py', 'plugins\codex_bridge\ocv_mcp\server.py',
             'plugins\codex_bridge\ocv_mcp\state.py',
+            'plugins\codex_bridge\README_HTTP.md',
             'plugins\codex_bridge\skills\ocv-production-bridge\SKILL.md',
             'plugins\codex_bridge\skills\ocv-production-bridge\agents\openai.yaml'
         )

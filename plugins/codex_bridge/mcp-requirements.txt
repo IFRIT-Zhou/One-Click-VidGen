@@ -1,2 +1,3 @@
 # Isolated environment only. Never install into OCV's production interpreter.
 mcp==1.26.0
+tomli==2.2.1; python_version < "3.11"

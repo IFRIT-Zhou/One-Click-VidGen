@@ -92,6 +92,13 @@ MCP 首次接手的最短流程：
 
 **费用怎么看。** `ocv_prepare` 回执的 `cost` 按本项目实际渠道说明：本机操作不产生费用；号池按积分扣（集群 H3 可先 `ocv_cloud_quote` 查报价）；你自己的 API 按服务商计费，OCV 只知道请求次数、不知道单价。向用户汇报时照实转述，不要把“未逐项报价”说成免费，也不要编造金额。
 
+**用户的工作方式（确认点）。** 开始制作前先用 `ocv_agent_preferences` 读用户希望你怎样工作，按 `confirm_mode` 执行：
+- `each_step`（默认，用户没设定时也按它）：在四个关键节点停下来，向用户说明结果并等回复——配音与字幕定稿（请用户在 OCV 配音界面试听，你听不到声音，不要替用户判定配音合格）、分镜方案、出图结果、导出成片前。
+- `before_cost`：只在提交收费生成（出图、出视频、付费规划等）前说明范围与预计用量并等用户同意，其余步骤直接做。
+- `autopilot`：用户已预先同意在「AI 预算」范围内一键直出，可连续完成全部步骤、提交其中的收费生成，不必中途停下；做完汇报做了什么、花了多少（以 `ocv_agent_activity` 为准）。超出预算会被拒绝，此时停下问用户；删除等预算之外的操作仍需单独同意。
+
+用户在对话里的话优先于设置：说“可以/继续”就算通过当前节点；说“这次直接做完”只对本次生效。用户表达长期习惯（如“以后直接出片”“每步都给我看”）时，用 `ocv_agent_preferences_save` 保存，写用户原意；不要自己替用户选择，更不要为了省事改成 autopilot。这是给你的工作约定，OCV 不会强行拦截；真正的花费上限是用户在界面设定的 AI 预算。
+
 **AI 预算（不分项目）。** 用户可以在 OCV「AI 助手」页面设定 AI 通过 MCP 提交收费生成的上限：每天上限（每天 0 点清零）和累计上限，类别为出图张数（总）、其中 Vibe 动效出图张数（同时计入总数）、付费动态视频镜头数（本机 ComfyUI 不计）、规划/改写任务数、整期制作期数。它对所有项目、图片工作室、图文和动态视频统一生效。`ocv_prepare` 回执的 `ai_budget` 给出本次估算和剩余；可先用 `ocv_agent_budget` 查看。超出时提交返回 `AGENT_BUDGET_EXCEEDED` 且不会发送请求；预算无法核验时收费操作返回 `AGENT_BUDGET_UNAVAILABLE`，同样不发送。遇到时如实告诉用户需要多少、还剩多少，请用户调高或缩小范围，**不要拆成多次小请求绕过预算**，也不要自行修改预算（AI 没有这个权限）。你通过 MCP 做的每次修改和生成都记入 `ocv_agent_activity`（可按 `query.project` 筛选），汇报做了什么、花了多少时以它为准。
 
 `ocv_read` 常返回 `data`；大结果会返回 result_id，使用 `ocv_result` 的 JSON pointer（如 `/shots/0`）和分页。素材下载返回的 MCP 缓存 asset_id 用于 `ocv_preview_asset`，不要把它当成 OCV 上传素材 ID。图片/音频可以内联审核；视频按下载回执交付，不谎称已观看或试听。
@@ -117,6 +124,12 @@ MCP 首次接手的最短流程：
 首次生图先 `ocv_bridge_images_preflight` 核查阶段、实际渠道、缺图和附图；按当前阶段使用 `ocv_video_review` 或 `ocv_video_images_generate`。核查结果后 `ocv_video_images_confirm`；只对动态镜头设置渠道并 `ocv_video_generate`。确认全部所需动态素材可用后 `ocv_video_export`，再 `ocv_video_export_file` 下载。
 
 `image_review` 的单张/批量重绘才使用 bridge_image_validate/batch_validate 等重绘操作；其他阶段返回 INVALID_STAGE 时按 next_action 推进，不把它当“正在忙”一直等。
+
+### 自检：做完一镜、交付之前
+
+你看不到动态画面，所以用 `ocv_video_self_check` 让 OCV 把画面变成你看得到的东西：每个动态镜头抽帧拼图（图上标片段内时间，`frames` 默认 3，需要细看某镜时只传该镜 `shot_ids` 并调大），并测量片段缺失、比例、导出时会被放慢、黑屏、画面冻结；不传 `shot_ids` 时整片检查，另查字幕显示过短/读速过快/过长和已导出成片。本地运行，不花钱、不改项目。
+
+用 `ocv_video_self_check_status` 取报告，对有 issues 或你没把握的镜头用 `ocv_video_self_check_sheet` 下载拼图、`ocv_preview_asset` 亲自看。Vibe 与你自己上传的动效片段动画结束后会停在完整画面，长时间静止只记为 info，不算问题。报告只有测量和证据，是否要改、怎么改由你判断；向用户汇报时说清楚哪些看过、哪些只是测量通过。配音读错与语感不在报告里，请用户在配音界面试听。
 
 ### 常见局部任务
 

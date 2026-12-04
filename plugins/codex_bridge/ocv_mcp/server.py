@@ -6,6 +6,16 @@ import json
 import logging
 
 import httpx
+import hmac
+import os
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from contextlib import asynccontextmanager
+from urllib.request import urlopen
 from pathlib import Path
 
 from mcp.server.lowlevel import Server
@@ -15,7 +25,6 @@ from mcp import types
 
 from . import VERSION
 from .adapter import Adapter, clean
-from . import app_control
 from .contracts import object_schema, OperationError
 from .guidance import BOOTSTRAP, TOPICS, read_guide
 
@@ -94,7 +103,7 @@ def create_server(adapter, *, minimal_tools=False):
                 return types.CallToolResult(content=[types.TextContent(type='text', text=json.dumps(
                     {'path': str(path), 'mime_type': mime, 'note': '请使用本地播放器预览'}, ensure_ascii=False))])
             if name == 'ocv_start_app':
-                result = await asyncio.to_thread(app_control.start, adapter.base_url)
+                result = await asyncio.to_thread(app_start, adapter.base_url)
                 return types.CallToolResult(content=[types.TextContent(type='text', text=json.dumps(result, ensure_ascii=False))],
                                             structuredContent=result)
             method = {'ocv_connection': adapter.status, 'ocv_operations': adapter.operations,
@@ -116,7 +125,7 @@ def create_server(adapter, *, minimal_tools=False):
             offline = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)) or 'actively refused' in error \
                 or '由于目标计算机积极拒绝' in error or 'Connection refused' in error
             if name != 'ocv_start_app' and offline:
-                state = await asyncio.to_thread(app_control.status, adapter.base_url)
+                state = await asyncio.to_thread(app_status, adapter.base_url)
                 if not state['ocv_running']:
                     hint = {'error': error, 'ocv_running': False,
                             'next_action': 'OCV 当前没有运行：调用 ocv_start_app 启动后再重试（不需要用户手动打开）。'}
@@ -147,10 +156,419 @@ def create_server(adapter, *, minimal_tools=False):
     return server
 
 
+# ======================================================================
+# The sections below were separate modules (app_control, register, http_transport).
+# They live in this file because Launcher updaters before 2026.12.04 copy only a fixed list of
+# ocv_mcp files (server.py among them); new files there would silently be skipped on update.
+# ======================================================================
+
+# ---------------------------------------------------------------- start OCV for the AI
+OCV_ROOT = Path(__file__).resolve().parents[3]
+START_SCRIPT = OCV_ROOT / 'start_windows.bat'
+LOG = OCV_ROOT / 'runtime_logs' / 'ai_start.log'
+_lock = threading.Lock()
+
+
+def _listening(port, host='127.0.0.1'):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex((host, port)) == 0
+
+
+def _health(base_url):
+    try:
+        with urlopen(base_url.rstrip('/') + '/api/health', timeout=3) as resp:
+            data = json.loads(resp.read().decode('utf-8') or '{}')
+            release = data.get('release') if isinstance(data.get('release'), dict) else {}
+            return {'ok': bool(data.get('ok', True)), 'version': release.get('label') or release.get('release_id')}
+    except Exception:  # noqa: BLE001 - not up yet
+        return None
+
+
+def app_status(base_url='http://127.0.0.1:8010'):
+    port = int(base_url.rsplit(':', 1)[-1].split('/')[0]) if base_url.count(':') >= 2 else 8010
+    health = _health(base_url)
+    return {'ocv_running': bool(health), 'backend_port_open': _listening(port), 'frontend_open': _listening(5173),
+            'health': health, 'ui_url': 'http://127.0.0.1:5173'}
+
+
+def app_start(base_url='http://127.0.0.1:8010', wait_seconds=150):
+    """Start OCV if it is not running and wait until the backend answers."""
+    if os.name != 'nt' or not START_SCRIPT.is_file():
+        return {**app_status(base_url), 'started': False,
+                'message': '这台电脑上找不到 OCV 的 Windows 启动脚本，请用户手动启动 OCV。'}
+    with _lock:
+        current = app_status(base_url)
+        if current['ocv_running']:
+            return {**current, 'started': False, 'message': 'OCV 已在运行，未做任何操作。'}
+        if current['backend_port_open']:
+            # Something holds the port but does not answer yet (starting, or busy): never launch a second copy.
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                time.sleep(2)
+                current = app_status(base_url)
+                if current['ocv_running']:
+                    return {**current, 'started': False, 'message': 'OCV 正在启动或刚完成启动，未重复启动。'}
+            return {**current, 'started': False,
+                    'message': '8010 端口被占用但 OCV 没有响应；未启动第二个实例，请用户检查后再试。'}
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        flags = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        with LOG.open('ab') as log:
+            log.write(f'\n[{time.strftime("%Y-%m-%d %H:%M:%S")}] AI 通过 MCP 启动 OCV\n'.encode('utf-8'))
+            for extra in (0x01000000, 0):  # prefer CREATE_BREAKAWAY_FROM_JOB so OCV outlives this entry
+                try:
+                    subprocess.Popen(['cmd.exe', '/c', str(START_SCRIPT)], cwd=str(OCV_ROOT), stdin=subprocess.DEVNULL,
+                                     stdout=log, stderr=log, creationflags=flags | extra, close_fds=True)
+                    break
+                except OSError:
+                    if not extra:
+                        raise
+        started = time.time()
+        while time.time() - started < wait_seconds:
+            time.sleep(2)
+            current = app_status(base_url)
+            if current['ocv_running']:
+                return {**current, 'started': True, 'seconds': round(time.time() - started),
+                        'message': 'OCV 已启动（后台运行、无窗口）。用户可在浏览器打开 ui_url 查看界面；'
+                                   '关闭请用 OCV 启动器或 stop_dev.bat。'}
+        return {**app_status(base_url), 'started': True, 'seconds': wait_seconds,
+                'message': f'已发出启动，但 {wait_seconds} 秒内后台还没有响应；稍后用 ocv_connection 再查，'
+                           f'不要重复启动。启动日志：{LOG}'}
+
+
+# ---------------------------------------------------------------- register with local AI tools
+def _load_toml():
+    """tomllib (3.11+), installed tomli, or the copy vendored in backend/vendor (Launcher updates never
+    reinstall runtime/ocv_mcp packages, so upgraded installs may lack tomli)."""
+    try:
+        import tomllib
+        return tomllib
+    except ImportError:
+        pass
+    try:
+        import tomli
+        return tomli
+    except ImportError:
+        pass
+    import importlib.util
+    import sys
+    vendor = Path(__file__).resolve().parents[3] / 'backend' / 'vendor' / 'tomli' / '__init__.py'
+    if not vendor.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('tomli', vendor, submodule_search_locations=[str(vendor.parent)])
+    module = importlib.util.module_from_spec(spec)
+    sys.modules['tomli'] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:  # noqa: BLE001 - a broken copy just disables Codex registration
+        sys.modules.pop('tomli', None)
+        return None
+    return module
+
+
+_toml = _load_toml()
+
+REGISTER_NAME = 'ocv'
+
+
+def server_command(root: Path = OCV_ROOT, extra_args: list[str] | None = None) -> tuple[str, list[str]]:
+    """extra_args: the permission flags chosen at setup (e.g. --read-only); registration must keep them."""
+    scripts = 'Scripts' if os.name == 'nt' else 'bin'
+    python = root / 'runtime' / 'ocv_mcp' / scripts / ('python.exe' if os.name == 'nt' else 'python')
+    return str(python), [str(root / 'plugins' / 'codex_bridge' / 'mcp_server.py'), '--use-app-settings', *(extra_args or [])]
+
+
+def _permissions(args) -> list[tuple[str, str]]:
+    """Every option with its value (e.g. --allow-upload-root D:/x), order-independent, paths normalised."""
+    items, current = [], None
+    for raw in [str(a) for a in args]:
+        if raw.startswith('--'):
+            if current:
+                items.append((current, ''))
+            current = raw
+        elif current:
+            value = raw.replace('\\', '/').rstrip('/')
+            items.append((current, value.casefold() if os.name == 'nt' else value))
+            current = None
+    if current:
+        items.append((current, ''))
+    return sorted(items)
+
+
+DIFFERS = '已有的 ocv 登记权限与本次不同（含上传目录等参数值），未改动，旧权限仍然有效；如需按本次设置，请先删除该工具里的 ocv 项再登记'
+UNVERIFIED = '已有 ocv 登记，但无法读取其权限参数：原权限未核实，本次设置未应用；如需按本次设置，请先删除该工具里的 ocv 项再登记'
+
+
+def _existing(row: dict, existing_args: list[str] | None, args: list[str]) -> dict:
+    """An existing entry is never rewritten; report whether its permissions match this setup."""
+    if existing_args is None:
+        return {**row, 'status': 'already_registered', 'unverified': True, 'reason': UNVERIFIED}
+    if _permissions(existing_args) != _permissions(args):
+        return {**row, 'status': 'already_registered', 'differs': True, 'reason': DIFFERS}
+    return {**row, 'status': 'already_registered'}
+
+
+def _home() -> Path:
+    return Path(os.environ.get('USERPROFILE') or Path.home())
+
+
+def _appdata() -> Path:
+    # Inside OCV's own processes APPDATA can be redirected; the real profile folder is reliable.
+    return _home() / 'AppData' / 'Roaming' if os.name == 'nt' else _home() / '.config'
+
+
+def _backup(path: Path) -> str:
+    target = path.with_name(f'{path.name}.ocv-backup-{time.strftime("%Y%m%d-%H%M%S")}')
+    shutil.copy2(path, target)
+    return str(target)
+
+
+def _json_client(label: str, path: Path, present: bool, command: str, args: list[str], dry_run: bool) -> dict:
+    row = {'client': label, 'config': str(path)}
+    if not present:
+        return {**row, 'status': 'not_installed'}
+    data = {}
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding='utf-8-sig') or '{}')
+        except ValueError:
+            return {**row, 'status': 'skipped', 'reason': '配置文件不是有效 JSON，未修改'}
+        if not isinstance(data, dict) or not isinstance(data.get('mcpServers', {}), dict):
+            return {**row, 'status': 'skipped', 'reason': '配置文件结构无法识别，未修改'}
+    if REGISTER_NAME in data.get('mcpServers', {}):
+        entry = data['mcpServers'][REGISTER_NAME]
+        listed = entry.get('args') if isinstance(entry, dict) else None
+        return _existing(row, listed if isinstance(listed, list) else None, args)
+    if dry_run:
+        return {**row, 'status': 'would_register'}
+    backup = _backup(path) if path.is_file() else None
+    data.setdefault('mcpServers', {})[REGISTER_NAME] = {'command': command, 'args': args}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.ocv-tmp')
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(path)
+    return {**row, 'status': 'registered', 'backup': backup}
+
+
+def _codex(command: str, args: list[str], dry_run: bool) -> dict:
+    home = Path(os.environ['CODEX_HOME']) if os.environ.get('CODEX_HOME') else _home() / '.codex'
+    path = home / 'config.toml'
+    row = {'client': 'Codex', 'config': str(path)}
+    if not home.is_dir() and not shutil.which('codex'):
+        return {**row, 'status': 'not_installed'}
+    text = path.read_text(encoding='utf-8-sig') if path.is_file() else ''
+    if _toml is None:
+        return {**row, 'status': 'skipped', 'reason': '缺少 TOML 解析组件，未修改；请重新运行 tools/setup_ocv_mcp.ps1'}
+    try:  # decide with a real TOML parser: [mcp_servers.ocv], [mcp_servers.'ocv'], dotted keys, inline tables…
+        data = _toml.loads(text)
+    except _toml.TOMLDecodeError:
+        return {**row, 'status': 'skipped', 'reason': '配置文件无法解析，未修改'}
+    servers = data.get('mcp_servers')
+    if isinstance(servers, dict) and REGISTER_NAME in servers:
+        entry = servers[REGISTER_NAME]
+        listed = entry.get('args') if isinstance(entry, dict) else None
+        return _existing(row, listed if isinstance(listed, list) and all(isinstance(a, str) for a in listed) else None, args)
+    if servers is not None and not isinstance(servers, dict):
+        return {**row, 'status': 'skipped', 'reason': 'mcp_servers 的写法无法识别，未修改'}
+    section = (f'\n[mcp_servers.{REGISTER_NAME}]\ncommand = {json.dumps(command, ensure_ascii=False)}\n'
+               f'args = [{", ".join(json.dumps(a, ensure_ascii=False) for a in args)}]\nstartup_timeout_sec = 30\n')
+    updated = text + ('\n' if text and not text.endswith('\n') else '') + section
+    try:  # never write a file the next reader cannot parse (e.g. mcp_servers declared as an inline table)
+        check = _toml.loads(updated)['mcp_servers'][REGISTER_NAME]
+        if check.get('args') != args or check.get('command') != command:
+            raise ValueError
+    except (_toml.TOMLDecodeError, KeyError, TypeError, ValueError):
+        return {**row, 'status': 'skipped', 'reason': '按现有写法追加会破坏配置文件，未修改；请在 AI 助手页面复制配置手动添加'}
+    if dry_run:
+        return {**row, 'status': 'would_register'}
+    backup = _backup(path) if path.is_file() else None
+    home.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.ocv-tmp')
+    tmp.write_text(updated, encoding='utf-8')
+    tmp.replace(path)
+    return {**row, 'status': 'registered', 'backup': backup}
+
+
+def _claude_code(command: str, args: list[str], dry_run: bool) -> dict:
+    row = {'client': 'Claude Code', 'config': 'claude mcp（用户级）'}
+    exe = shutil.which('claude')
+    if not exe:
+        return {**row, 'status': 'not_installed'}
+    run = lambda *a: subprocess.run([exe, 'mcp', *a], capture_output=True, text=True, encoding='utf-8',
+                                    errors='replace', timeout=60, stdin=subprocess.DEVNULL)
+    try:
+        found = run('get', REGISTER_NAME)
+        if found.returncode == 0:
+            # `claude mcp get` prints a human-readable summary; paths with spaces make its args ambiguous.
+            return _existing(row, None, args)
+        if dry_run:
+            return {**row, 'status': 'would_register'}
+        result = run('add', '--scope', 'user', REGISTER_NAME, '--', command, *args)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {**row, 'status': 'failed', 'reason': str(exc)[:300]}
+    if result.returncode != 0:
+        return {**row, 'status': 'failed', 'reason': (result.stderr or result.stdout).strip()[:300]}
+    return {**row, 'status': 'registered'}
+
+
+def register_clients(root: Path = OCV_ROOT, dry_run: bool = False, extra_args: list[str] | None = None) -> dict:
+    command, args = server_command(root, extra_args)
+    rows = []
+    for fn in (lambda: _claude_code(command, args, dry_run),
+               lambda: _codex(command, args, dry_run),
+               lambda: _json_client('Cursor', _home() / '.cursor' / 'mcp.json',
+                                    (_home() / '.cursor').is_dir(), command, args, dry_run),
+               lambda: _json_client('Claude 桌面版', _appdata() / 'Claude' / 'claude_desktop_config.json',
+                                    (_appdata() / 'Claude').is_dir(), command, args, dry_run)):
+        try:
+            rows.append(fn())
+        except OSError as exc:  # one client failing must not stop the others
+            rows.append({'client': '?', 'status': 'failed', 'reason': str(exc)[:300]})
+    done = [r['client'] for r in rows if r['status'] in {'registered', 'already_registered', 'would_register'}
+            and not r.get('differs') and not r.get('unverified')]
+    return {
+        'command': command, 'args': args, 'dry_run': dry_run, 'clients': rows,
+        'next_step': (f'演练：将登记到 {"、".join(done)}，未修改任何文件。' if dry_run and done else
+                      f'已登记到：{"、".join(done)}。请重新打开对话（或重启该 AI 工具）后即可使用 OCV 工具；'
+                      'OCV 没开时 AI 可调用 ocv_start_app 启动它。' if done else
+                      '本次没有新的登记生效，请看下方“需要注意”。' if any(r.get('differs') or r.get('unverified') for r in rows) else
+                      '没有检测到可自动登记的 AI 工具（Claude Code、Codex、Cursor、Claude 桌面版）。'
+                      '可在 OCV「AI 助手」页面复制配置手动添加。'),
+        'attention': [f'{r["client"]}：{r["reason"]}' for r in rows if r.get('differs') or r.get('unverified')],
+        'not_covered': 'Cindy 只支持在其设置界面填写网址与令牌，需在 OCV「AI 助手」页面复制后手动添加。',
+    }
+
+
+def register_summary(result: dict) -> str:
+    names = {'registered': '已登记', 'already_registered': '已存在，保持不变', 'would_register': '将登记（演练）',
+             'not_installed': '未安装', 'skipped': '跳过', 'failed': '失败'}
+    lines = ['OCV MCP 登记结果：']
+    for row in result['clients']:
+        extra = row.get('reason') or (f'备份：{row["backup"]}' if row.get('backup') else '')
+        lines.append(f'  - {row["client"]}：{names.get(row["status"], row["status"])}' + (f'（{extra}）' if extra else ''))
+    lines += [result['next_step'], *(['需要注意：', *result.get('attention', [])] if result.get('attention') else []),
+              result['not_covered']]
+    return '\n'.join(lines)
+
+
+# ---------------------------------------------------------------- authenticated loopback HTTP
+def create_http_app(server, token):
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+    from starlette.applications import Starlette
+    from starlette.responses import Response
+    from starlette.routing import Route
+    if len(token) < 32 or not token.isascii() or any(c.isspace() for c in token):
+        raise ValueError('HTTP token must be at least 32 ASCII characters without whitespace')
+    manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True)
+
+    class Endpoint:
+        async def __call__(self, scope, receive, send):
+            headers = dict(scope.get('headers', []))
+            # Not a browser API: reject cross-origin requests even with a token.
+            if b'origin' in headers:
+                await Response(status_code=403)(scope, receive, send)
+                return
+            if not hmac.compare_digest(headers.get(b'authorization', b''),
+                                       ('Bearer ' + token).encode('ascii')):
+                await Response(status_code=401, headers={'WWW-Authenticate': 'Bearer'})(scope, receive, send)
+                return
+            # Log protocol names only, never headers, IDs, arguments or responses.
+            started = time.monotonic()
+            method = 'unknown'
+            status = None
+            body = bytearray()
+            known = {'initialize', 'notifications/initialized', 'tools/list', 'tools/call',
+                     'resources/list', 'resources/read', 'resources/templates/list',
+                     'prompts/list', 'ping', 'notifications/cancelled'}
+            async def receive_logged():
+                nonlocal method
+                message = await receive()
+                if message['type'] == 'http.request':
+                    if len(body) <= 65536:
+                        body.extend(message.get('body', b''))
+                    if not message.get('more_body', False):
+                        try:
+                            value = json.loads(body)
+                            candidate = value.get('method') if isinstance(value, dict) else None
+                            method = candidate if candidate in known else 'other'
+                        except (ValueError, UnicodeError):
+                            method = 'unparsed'
+                        body.clear()
+                        logging.warning('MCP HTTP received method=%s', method)
+                return message
+            async def send_logged(message):
+                nonlocal status
+                if message['type'] == 'http.response.start':
+                    status = message['status']
+                await send(message)
+            try:
+                await manager.handle_request(scope, receive_logged, send_logged)
+            finally:
+                logging.warning('MCP HTTP completed method=%s status=%s elapsed=%.3fs',
+                                method, status, time.monotonic() - started)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        async with manager.run():
+            yield
+
+    return Starlette(routes=[Route('/mcp', Endpoint(), methods=['POST', 'GET', 'DELETE'])],
+                     lifespan=lifespan)
+
+
+
 async def serve(adapter):
     server = create_server(adapter)
     async with stdio_server() as (reader, writer):
         await server.run(reader, writer, server.create_initialization_options())
+
+
+def watch_ocv(base_url, interval=2.0, misses_allowed=5):
+    """The OCV-started HTTP entry closes together with OCV (Launcher / stop_dev.bat / crash)."""
+    import os
+    import threading
+    import time
+    from urllib.parse import urlparse
+    port = urlparse(base_url).port or 8010
+
+    def loop():
+        misses = 0
+        while True:
+            time.sleep(interval)
+            misses = 0 if _listening(port) else misses + 1
+            if misses >= misses_allowed:
+                logging.warning('OCV backend stopped; closing the MCP HTTP entry')
+                os._exit(0)
+    threading.Thread(target=loop, name='ocv-watch', daemon=True).start()
+
+
+def app_settings(root: Path) -> dict:
+    """Permissions the user saved in OCV (AI 助手 page). Missing/broken file means nothing extra is allowed."""
+    try:
+        data = json.loads((root / 'workspace/settings/ocv_mcp_endpoint.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    # Same boundaries as the OCV settings page: specific existing folders only, never a whole drive,
+    # the user's home folder or the OCV root. Anything else is dropped (never widened).
+    blocked = {Path.home().resolve(), root.resolve()}
+    roots = []
+    raw = data.get('upload_roots')
+    for text in (raw if isinstance(raw, list) else [])[:8]:
+        if not isinstance(text, str) or not text.strip():
+            continue
+        path = Path(text.strip().strip('"'))
+        if not path.is_absolute():
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved.parent == resolved or resolved in blocked or not resolved.is_dir() or resolved in roots:
+            continue
+        roots.append(resolved)
+    return {'allow_generation': data.get('allow_generation') is True, 'upload_roots': roots}
 
 
 def main():
@@ -172,7 +590,37 @@ def main():
     parser.add_argument('--allow-generation', action='store_true')
     parser.add_argument('--allow-delete', action='store_true')
     parser.add_argument('--check', action='store_true', help='Read-only connectivity check, not stdio service')
+    parser.add_argument('--use-app-settings', action='store_true',
+                        help='Also apply the generation permission and upload folders saved on OCV\'s AI 助手 page')
+    parser.add_argument('--exit-with-ocv', action='store_true',
+                        help='HTTP only: stop this entry once the OCV backend has been gone for ~10 seconds')
+    parser.add_argument('--register', action='store_true',
+                        help='Register this MCP server with the AI tools installed here (Claude Code, Codex, Cursor, Claude Desktop) and exit')
+    parser.add_argument('--dry-run', action='store_true', help='With --register: only report what would change')
+    parser.add_argument('--json', action='store_true', help='With --register: print JSON instead of a summary')
+    parser.add_argument('--start-app', action='store_true',
+                        help='Start OCV hidden if it is not running (same as the ocv_start_app tool), print JSON and exit')
     args = parser.parse_args()
+    if args.register:
+        extra = [*(['--read-only'] if args.read_only else []), *(['--allow-generation'] if args.allow_generation else []),
+                 *(['--allow-delete'] if args.allow_delete else [])]
+        for folder in args.allow_upload_root:
+            extra += ['--allow-upload-root', str(folder)]
+        for file in args.allow_upload_file:
+            extra += ['--allow-upload-file', str(file)]
+        if args.cookie_file:
+            extra += ['--cookie-file', str(args.cookie_file)]
+        result = register_clients(dry_run=args.dry_run, extra_args=extra)
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else register_summary(result))
+        raise SystemExit(1 if any(r['status'] == 'failed' for r in result['clients']) else 0)
+    if args.start_app:
+        result = app_start(args.base_url)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        raise SystemExit(0 if result.get('ocv_running') else 1)
+    if args.use_app_settings:
+        saved = app_settings(root)
+        args.allow_generation = args.allow_generation or saved['allow_generation']
+        args.allow_upload_root = [*args.allow_upload_root, *saved['upload_roots']]
     logging.basicConfig(level=logging.WARNING)  # stderr only; stdout belongs to MCP.
     adapter = Adapter(args.base_url, args.state_dir, cookie_file=args.cookie_file,
                       upload_roots=args.allow_upload_root, upload_files=args.allow_upload_file, read_only=args.read_only or args.http_minimal_tools,
@@ -189,10 +637,11 @@ def main():
     elif args.transport == 'http':
         if not args.http_token_file or not 1 <= args.http_port <= 65535:
             parser.error('HTTP requires --http-token-file and a valid --http-port')
-        from .http_transport import create_http_app
         import uvicorn
         token = args.http_token_file.read_text(encoding='utf-8-sig').strip()
         app = create_http_app(create_server(adapter, minimal_tools=args.http_minimal_tools), token)
+        if args.exit_with_ocv:
+            watch_ocv(args.base_url)
         uvicorn.run(app, host='127.0.0.1', port=args.http_port,
                     access_log=False, proxy_headers=False)
     else:

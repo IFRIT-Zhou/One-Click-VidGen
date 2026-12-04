@@ -2,8 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'plugins/codex_bridge'))
-from ocv_mcp.http_transport import create_http_app
-from ocv_mcp.server import create_server
+from ocv_mcp.server import create_http_app, create_server
 from starlette.testclient import TestClient
 
 

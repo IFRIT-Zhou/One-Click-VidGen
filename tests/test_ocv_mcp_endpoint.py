@@ -14,7 +14,7 @@ from backend.app import ocv_mcp_endpoint as ep
 
 FAKE = '''import argparse, socket, time
 p = argparse.ArgumentParser(); p.add_argument('--transport'); p.add_argument('--http-port', type=int)
-p.add_argument('--http-token-file'); p.add_argument('--state-dir'); p.add_argument('--allow-generation', action='store_true'); p.add_argument('--allow-upload-root', action='append')
+p.add_argument('--http-token-file'); p.add_argument('--state-dir'); p.add_argument('--allow-generation', action='store_true'); p.add_argument('--allow-upload-root', action='append'); p.add_argument('--exit-with-ocv', action='store_true')
 a = p.parse_args(); s = socket.socket(); s.bind(('127.0.0.1', a.http_port)); s.listen(); time.sleep(120)
 '''
 
@@ -97,22 +97,36 @@ class EndpointTests(unittest.TestCase):
         cmd = psutil.Process(entry['pid']).cmdline()
         self.assertEqual(cmd[cmd.index('--allow-upload-root') + 1], str(folder.resolve()))
 
-    def test_login_start_writes_and_removes_startup_launcher(self):
-        startup = Path(tempfile.mkdtemp())
-        (ep.ROOT / 'runtime' / 'python').mkdir(parents=True)
-        (ep.ROOT / 'runtime' / 'python' / 'pythonw.exe').write_text('')
-        (ep.ROOT / 'tools').mkdir()
-        (ep.ROOT / 'tools' / 'ocv_mcp_autostart.py').write_text('')
-        with patch.object(ep, '_startup_dir', return_value=startup):
-            r = self.client.put('/api/ocv-mcp-endpoint', json={'port': self.port, 'start_at_login': True})
-            self.assertEqual(r.status_code, 200, r.text)
-            self.assertTrue(r.json()['login_start_installed'])
-            text = (startup / ep.STARTUP_NAME).read_text(encoding='utf-16')
-            self.assertIn('ocv_mcp_autostart.py', text)
-            self.assertIn('pythonw.exe', text)
-            r = self.client.put('/api/ocv-mcp-endpoint', json={'port': self.port, 'start_at_login': False})
-            self.assertFalse(r.json()['login_start_installed'])
-            self.assertFalse((startup / ep.STARTUP_NAME).exists())
+    def test_retired_login_option_is_tolerated_and_local_config_offered(self):
+        ep.SETTINGS.write_text('{"port": %d, "allow_generation": true, "start_at_login": true}' % self.port, encoding='utf-8')
+        body = self.client.get('/api/ocv-mcp-endpoint').json()
+        self.assertTrue(body['settings']['allow_generation'])
+        self.assertNotIn('start_at_login', body['settings'])
+        local = body['local_client']
+        self.assertEqual(local['args'][-1], '--use-app-settings')
+        self.assertIn('claude mcp add', local['claude_code'])
+        self.assertIn('[mcp_servers.ocv]', local['codex'])
+
+    def test_entry_is_told_to_close_with_ocv(self):
+        ep._save({'auto_start': False, 'port': self.port, 'allow_generation': False})
+        self.assertEqual(self.client.post('/api/ocv-mcp-endpoint/start').status_code, 200)
+        import psutil
+        entry = next(e for e in ep._entries() if e['port'] == self.port)
+        self.assertIn('--exit-with-ocv', psutil.Process(entry['pid']).cmdline())
+
+    def test_cleanup_failure_does_not_block_auto_start(self):
+        ep._save({'auto_start': True, 'port': self.port, 'allow_generation': False})
+        with patch.object(ep, '_remove_login_launcher', side_effect=PermissionError('locked')), \
+                patch.object(ep.threading, 'Timer', lambda delay, fn: type('T', (), {'start': lambda self: fn()})()):
+            ep._startup()
+        self.assertTrue(ep._listening(self.port))
+
+    def test_non_object_settings_fall_back_to_safe_defaults(self):
+        for text in ('null', '[]', '7'):
+            ep.SETTINGS.write_text(text, encoding='utf-8')
+            settings = self.client.get('/api/ocv-mcp-endpoint').json()['settings']
+            self.assertFalse(settings['allow_generation'])
+            self.assertEqual(settings['upload_roots'], [])
 
     def test_account_mode_is_refused(self):
         self.local = False

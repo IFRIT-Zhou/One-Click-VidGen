@@ -26,7 +26,16 @@ PRIVATE = ['plugins/codex_bridge/disabled', 'plugins/codex_bridge/cookies.txt',
            'workspace/codex_bridge/draft.json']
 
 
+AI_ENTRY_FILES = ['plugins/codex_bridge/' + name for name in
+                  ('ocv_mcp/server.py', 'README_HTTP.md')]
+
+
 class DistributionTests(unittest.TestCase):
+    def test_ai_entry_files_ship_in_portable(self):
+        for path in AI_ENTRY_FILES:
+            self.assertTrue((ROOT / path).is_file(), path)
+            self.assertFalse(is_excluded(Path(path)), path)
+
     def test_package_and_fingerprint_include_public_files_only(self):
         for path in PUBLIC:
             self.assertTrue((ROOT/path).is_file(), path)
@@ -50,12 +59,12 @@ class DistributionTests(unittest.TestCase):
         # Execute only this pure predicate, never the actual update script.
         source = (ROOT/'launcher/safe_update_helper.ps1').read_text(encoding='utf-8-sig')
         predicate = source.split('function Test-ProtectedRelativePath {', 1)[1].split('\nfunction ', 1)[0]
-        paths = PUBLIC + PRIVATE + ['plugins/user_plugin/plugin.json']
+        paths = PUBLIC + AI_ENTRY_FILES + PRIVATE + ['plugins/user_plugin/plugin.json']
         code = 'function Test-ProtectedRelativePath {' + predicate
         code += '\n@(' + ','.join("'" + p + "'" for p in paths) + ') | ForEach-Object { Test-ProtectedRelativePath $_ } | ConvertTo-Json -Compress'
         result = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', code], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), [False]*len(PUBLIC) + [True]*(len(PRIVATE)+1))
+        self.assertEqual(json.loads(result.stdout), [False]*(len(PUBLIC)+len(AI_ENTRY_FILES)) + [True]*(len(PRIVATE)+1))
 
     def test_document_hash_normalizes_line_endings(self):
         import tempfile
