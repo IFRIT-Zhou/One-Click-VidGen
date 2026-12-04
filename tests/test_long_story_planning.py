@@ -7,6 +7,16 @@ import story_agents as agents
 
 
 class LongPlanningTests(unittest.TestCase):
+    def test_busy_pool_gives_actionable_message_only_for_pool_capacity_errors(self):
+        reason = 'auto: HTTP 503 Upstream service busy；auto: HTTP 503 Provider account pool is temporarily exhausted'
+        from backend.app.gemini_client import language_environment
+        with language_environment({'LANGUAGE_PROVIDER':'gemini', 'GEMINI_API_BASE':'https://example.test/model-pool/v1'}):
+            self.assertIn('3～5 分钟', str(agents._planning_failure('Agent 0', reason)))
+            for other in ('HTTP 401 Unauthorized', 'HTTP 402 积分不足', 'HTTP 503 invalid response'):
+                self.assertNotIn('3～5 分钟', str(agents._planning_failure('Agent 0', other)))
+        with patch.object(agents, 'language_base_url', return_value='https://example.test/v1'):
+            self.assertNotIn('3～5 分钟', str(agents._planning_failure('Agent 0', reason)))
+
     def scenes(self, count):
         return [dict(slide_id=f's{i}', start=i*5, end=(i+1)*5,
                      text_content='这是完整的一句话。') for i in range(count)]

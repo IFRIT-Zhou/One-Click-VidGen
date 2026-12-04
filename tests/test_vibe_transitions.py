@@ -5,7 +5,7 @@ from backend.app.vibe_transitions import Entrance, composite, prioritize_entranc
 class EntranceTests(unittest.TestCase):
     def test_all_transitions_preserve_endpoints_and_change_middle(self):
         previous=Image.new('RGB',(160,90),'red');current=Image.new('RGB',(160,90),'blue')
-        for kind in ('layered','brush','dissolve','black','white','left','right','up','down'):
+        for kind in ('layered','brush','pencil','dissolve','black','white','left','right','up','down'):
             with self.subTest(kind=kind):
                 self.assertIsNone(ImageChops.difference(composite(previous,current,0,kind),previous).getbbox())
                 self.assertIsNone(ImageChops.difference(composite(previous,current,1,kind),current).getbbox())

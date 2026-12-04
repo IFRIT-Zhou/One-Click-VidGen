@@ -428,6 +428,145 @@ def load_direct_poster_timeline() -> tuple[list[dict[str, Any]], float]:
     return result, total_duration
 
 
+def poster_geometry(portrait: bool | None = None) -> str:
+    """Scale/pad one poster onto the output canvas (shared by every render path and previews)."""
+    if portrait is None:
+        from backend.app.subtitle_layout import from_env
+        portrait = from_env()['portrait']
+    return (
+        "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=0x050a12,"
+        if portrait else
+        "scale=1836:918:force_original_aspect_ratio=decrease,pad=1836:918:(ow-iw)/2:(oh-ih)/2:color=0x050a12,pad=1920:1080:42:54:color=0x050a12,"
+    )
+
+
+def render_brush_clip(ffmpeg, first: str, second: str, masks: str, *, fps: int, frames: int,
+                      geometry: str, output: str, cwd=None) -> None:
+    """One mask-driven transition (brush / layered) between two posters; masks from illustrated_transitions."""
+    seconds = frames / fps
+    graph = (f"[0:v]{geometry}fps={fps},format=gbrp,trim=duration={seconds:.6f},setpts=PTS-STARTPTS[a];"
+             f"[1:v]{geometry}fps={fps},format=gbrp,trim=duration={seconds:.6f},setpts=PTS-STARTPTS[b];"
+             f"[2:v]format=gray,format=gbrp,setpts=PTS-STARTPTS[m];"
+             f"[a][b][m]maskedmerge,format=yuv420p[o]")
+    command = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error",
+               "-loop", "1", "-framerate", str(fps), "-t", f"{seconds:.6f}", "-i", first,
+               "-loop", "1", "-framerate", str(fps), "-t", f"{seconds:.6f}", "-i", second,
+               "-framerate", str(fps), "-i", masks, "-filter_complex", graph, "-map", "[o]",
+               "-frames:v", str(frames), "-c:v", "libx264", "-preset", "veryfast", "-crf", "12",
+               "-pix_fmt", "yuv420p", output]
+    result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode != 0 or not Path(cwd or ".", output).is_file():
+        raise RuntimeError("画笔转场片段生成失败：" + (result.stderr or "")[-600:])
+
+
+def build_brush_concat_script(timeline: list[dict[str, Any]], total_duration: float, *, fps: int,
+                              fade_seconds: float, geometry: str) -> tuple[str, str, list[tuple[str, float | None]]]:
+    """Posters held still, joined by pre-rendered brush clips t001.mp4…; same timing as the xfade chain.
+
+    Returns (filter script, output label, inputs) where inputs are (file, still duration or None for a clip)."""
+    inputs: list[tuple[str, float | None]] = []
+    parts: list[str] = []
+    lines: list[str] = []
+    count = len(timeline)
+    for index in range(count):
+        start = float(timeline[index]["start"])
+        end = float(timeline[index + 1]["start"]) if index + 1 < count else total_duration
+        fade = entrance_frames(end - start, fps, fade_seconds) / fps if index else 0
+        hold = max(1 / fps, end - start - fade)
+        if fade:
+            inputs.append((f"t{index:03d}.mp4", None))
+            k = len(inputs) - 1
+            lines.append(f"[{k}:v]fps={fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[t{index}]")
+            parts.append(f"[t{index}]")
+        inputs.append((f"i{index:03d}", hold))
+        k = len(inputs) - 1
+        lines.append(f"[{k}:v]{geometry}fps={fps},format=yuv420p,settb=AVTB,"
+                     f"trim=duration={hold:.6f},setpts=PTS-STARTPTS[h{index}]")
+        parts.append(f"[h{index}]")
+    lines.append("".join(parts) + f"concat=n={len(parts)}:v=1:a=0[out]")
+    return ";\n".join(lines), "out", inputs
+
+
+def entrance_frames(span, fps, requested):
+    """Fit the whole entrance inside its destination, reserving a fully revealed frame."""
+    return min(max(0, round(requested * fps)), max(0, int(span * fps + 1e-7) - 1))
+
+
+def _entrances(timeline, total, fps, requested):
+    starts = [float(item["start"]) for item in timeline] + [total]
+    return [0] + [entrance_frames(starts[i+1] - starts[i], fps, requested) / fps
+                  for i in range(1, len(timeline))] + [0]
+
+
+def configured_fade_seconds() -> float:
+    """Transition length used by the export; previews read the same value."""
+    try:
+        value = float(os.getenv("VIDEO_RENDER_CROSSFADE_SECONDS", "0.8"))
+    except ValueError:
+        value = 0.8
+    return max(0.05, min(2.0, value))
+
+
+def render_transition_preview(first: Path, second: Path, kind: str, output: Path, *, portrait: bool = False,
+                              fps: int = 30, fade_seconds: float | None = None, hold_before: float = 0.7,
+                              hold_after: float = 1.1) -> Path:
+    """Short sample of one entrance transition between two real posters, made with the same code as the export."""
+    from backend.app.illustrated_transitions import MASKED, normalize, xfade, write_masks
+    kind = normalize(kind)
+    ffmpeg = require_ffmpeg_binary()
+    geometry = poster_geometry(portrait)
+    small = "scale=540:960" if portrait else "scale=960:540"
+    fade = 0 if kind == 'none' else (configured_fade_seconds() if fade_seconds is None else fade_seconds)
+    if not fade:
+        kind = 'none'
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with writable_render_temp_directory() as work:
+        names = []
+        for index, source in enumerate((first, second)):
+            name = f"i{index:03d}{Path(source).suffix.lower()}"
+            shutil.copy2(source, work / name)
+            names.append(name)
+        if kind in MASKED:
+            frames = max(1, round(fade * fps))
+            width, height = (1080, 1920) if portrait else (1920, 1080)
+            masks = write_masks(kind, work / "masks", width, height, frames)
+            render_brush_clip(ffmpeg, names[0], names[1], str(Path(masks).relative_to(work)), fps=fps,
+                              frames=frames, geometry=geometry, output="t001.mp4", cwd=work)
+            timeline = [{"start": 0.0}, {"start": hold_before}]
+            script, label, plan = build_brush_concat_script(timeline, hold_before + frames / fps + hold_after,
+                                                            fps=fps, fade_seconds=frames / fps, geometry=geometry)
+            inputs = []
+            for name, hold in plan:
+                inputs += ["-i", name] if hold is None else ["-loop", "1", "-framerate", str(fps), "-t", f"{hold:.6f}",
+                                                             "-i", names[int(name[1:])]]
+        else:
+            total = hold_before + fade + hold_after
+            durations = [hold_before + fade, total - hold_before]
+            inputs = []
+            for name, seconds in zip(names, durations):
+                inputs += ["-loop", "1", "-framerate", str(fps), "-t", f"{seconds:.6f}", "-i", name]
+            lines = [f"[{i}:v]{geometry}{small},fps={fps},format=yuv420p,settb=AVTB,trim=duration={d:.6f},setpts=PTS-STARTPTS[v{i}]"
+                     for i, d in enumerate(durations)]
+            if kind == 'none':
+                lines.append("[v0][v1]concat=n=2:v=1:a=0[out]")
+            else:
+                lines.append(f"[v0][v1]xfade={xfade(kind)}:duration={fade:.6f}:offset={hold_before:.6f}[out]")
+            script, label = ";\n".join(lines), "out"
+        tail = f";\n[{label}]{small}[small]" if kind in MASKED else f";\n[{label}]null[small]"
+        (work / "preview.txt").write_text(script + tail, encoding="utf-8")
+        result = subprocess.run([str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", *inputs,
+                                 "-filter_complex_script", "preview.txt", "-map", "[small]", "-an",
+                                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                                 "-movflags", "+faststart", "preview.mp4"],
+                                cwd=work, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode != 0 or not (work / "preview.mp4").is_file():
+            raise RuntimeError("转场预览生成失败：" + (result.stderr or "")[-600:])
+        shutil.move(str(work / "preview.mp4"), str(output))
+    return output
+
+
 def build_direct_filter_script(
     timeline: list[dict[str, Any]],
     total_duration: float,
@@ -442,18 +581,13 @@ def build_direct_filter_script(
     from backend.app.illustrated_transitions import normalize, xfade
     transition=normalize(transition if transition is not None else os.getenv('OCV_IMAGE_TRANSITION','none'))
     if transition=='none':fade_duration=0
+    fades = _entrances(timeline, total_duration, fps, fade_duration)
     lines: list[str] = []
-    from backend.app.subtitle_layout import from_env
-    portrait = from_env()['portrait']
-    geometry = (
-        "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=0x050a12,"
-        if portrait else
-        "scale=1836:918:force_original_aspect_ratio=decrease,pad=1836:918:(ow-iw)/2:(oh-ih)/2:color=0x050a12,pad=1920:1080:42:54:color=0x050a12,"
-    )
+    geometry = poster_geometry()
     for index, item in enumerate(timeline):
         start = float(item["start"])
         next_start = float(timeline[index + 1]["start"]) if index + 1 < len(timeline) else total_duration
-        duration = max(1 / fps, next_start - start + (fade_duration if index + 1 < len(timeline) else 0))
+        duration = max(1 / fps, next_start - start + fades[index + 1])
         lines.append(
             f"[{index}:v]"
             f"{geometry}"
@@ -468,8 +602,12 @@ def build_direct_filter_script(
     for index in range(1, len(timeline)):
         output = f"x{index}"
         offset = max(0.0, float(timeline[index]["start"]))
+        if not fades[index]:
+            lines.append(f"[{previous}][v{index}]concat=n=2:v=1:a=0[{output}]")
+            previous = output
+            continue
         lines.append(
-            f"[{previous}][v{index}]xfade={xfade(transition)}:duration={fade_duration:.6f}:"
+            f"[{previous}][v{index}]xfade={xfade(transition)}:duration={fades[index]:.6f}:"
             f"offset={offset:.6f}[{output}]"
         )
         previous = output
@@ -527,20 +665,21 @@ def render_direct_raw_video(
     if timeline is None or total_duration is None:
         timeline, total_duration = load_direct_poster_timeline()
     fps = max(12, min(60, int(float(os.getenv("VIDEO_RENDER_FPS", "30")))))
-    fade_duration = max(0.05, min(2.0, float(os.getenv("VIDEO_RENDER_CROSSFADE_SECONDS", "0.8"))))
+    fade_duration = configured_fade_seconds()
     from backend.app.illustrated_transitions import normalize
     transition=normalize(os.getenv('OCV_IMAGE_TRANSITION','none'))
     if transition=='none':fade_duration=0
-    else:
-        spans=[float(timeline[i+1]['start'] if i+1<len(timeline) else total_duration)-float(item['start']) for i,item in enumerate(timeline)]
-        fade_duration=min(fade_duration,max(1/fps,min(spans)-1/fps))
-    filter_script, output_label = build_direct_filter_script(
-        timeline,
-        total_duration,
-        fps=fps,
-        fade_duration=fade_duration,
-        transition=transition,
-    )
+    fades = _entrances(timeline, total_duration, fps, fade_duration)
+    from backend.app.illustrated_transitions import MASKED
+    brush = transition in MASKED and len(timeline) > 1  # brush / layered: pre-rendered mask clips
+    if not brush:
+        filter_script, output_label = build_direct_filter_script(
+            timeline,
+            total_duration,
+            fps=fps,
+            fade_duration=fade_duration,
+            transition=transition,
+        )
     output.unlink(missing_ok=True)
     attempts = [env_flag("VIDEO_RENDER_GPU_ENCODING", True), False]
     errors: list[str] = []
@@ -559,22 +698,49 @@ def render_direct_raw_video(
             os.link(audio_path, staged_audio)
         except OSError:
             shutil.copy2(audio_path, staged_audio)
+        if brush:
+            from backend.app.illustrated_transitions import write_masks
+            geometry = poster_geometry()
+            width, height = (1080, 1920) if geometry.startswith("scale=1080:1920") else (1920, 1080)
+            masks_by_length = {}
+            print(f"生成转场片段：{len(timeline) - 1} 段", flush=True)
+            for index in range(1, len(timeline)):
+                frames = round(fades[index] * fps)
+                if not frames:
+                    continue
+                if frames not in masks_by_length:
+                    masks_by_length[frames] = write_masks(transition, temp_dir / f"masks{frames}", width, height, frames)
+                masks = masks_by_length[frames]
+                render_brush_clip(ffmpeg, staged_inputs[index - 1].name, staged_inputs[index].name,
+                                  str(Path(masks).relative_to(temp_dir)), fps=fps, frames=frames,
+                                  geometry=geometry, output=f"t{index:03d}.mp4", cwd=temp_dir)
+            filter_script, output_label, plan = build_brush_concat_script(
+                timeline, total_duration, fps=fps, fade_seconds=fade_duration, geometry=geometry)
+            input_args: list[str] = []
+            for name, hold in plan:
+                if hold is None:
+                    input_args.extend(["-i", name])
+                else:
+                    staged = staged_inputs[int(name[1:])]
+                    input_args.extend(["-loop", "1", "-framerate", str(fps), "-t", f"{hold:.6f}", "-i", staged.name])
+        else:
+            input_args = []
+            for index, staged in enumerate(staged_inputs):
+                start = float(timeline[index]["start"])
+                next_start = float(timeline[index + 1]["start"]) if index + 1 < len(timeline) else total_duration
+                duration = max(1 / fps, next_start - start + fades[index + 1])
+                # Keep every FFmpeg input relative to temp_dir.  On Windows the
+                # complete CreateProcess command line is limited to 32,767
+                # characters.  Repeating the absolute render workspace path for
+                # hundreds of posters used to trigger WinError 206 on long videos.
+                input_args.extend(["-loop", "1", "-framerate", str(fps), "-t", f"{duration:.6f}", "-i", staged.name])
         script_path = temp_dir / "filter.txt"
         script_path.write_text(filter_script, encoding="utf-8")
         staged_output = temp_dir / "rendered.mp4"
         for use_nvenc in dict.fromkeys(attempts):
             label = "NVENC" if use_nvenc else "x264"
-            command = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error"]
-            for index, staged in enumerate(staged_inputs):
-                start = float(timeline[index]["start"])
-                next_start = float(timeline[index + 1]["start"]) if index + 1 < len(timeline) else total_duration
-                duration = max(1 / fps, next_start - start + (fade_duration if index + 1 < len(timeline) else 0))
-                # Keep every FFmpeg input relative to temp_dir.  On Windows the
-                # complete CreateProcess command line is limited to 32,767
-                # characters.  Repeating the absolute render workspace path for
-                # hundreds of posters used to trigger WinError 206 on long videos.
-                command.extend(["-loop", "1", "-framerate", str(fps), "-t", f"{duration:.6f}", "-i", staged.name])
-            audio_index = len(staged_inputs)
+            command = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", *input_args]
+            audio_index = input_args.count("-i")
             command.extend([
                 "-i", staged_audio.name, "-filter_complex_script", script_path.name,
                 "-map", f"[{output_label}]", "-map", f"{audio_index}:a:0",

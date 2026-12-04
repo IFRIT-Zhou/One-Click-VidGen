@@ -1,16 +1,15 @@
 {
-  "release_id": "2026.12.04.1",
-  "release_order": 2026120401,
-  "display_version": "2026.12.04.1 AI 工具接入与自检",
+  "release_id": "2026.12.05.1",
+  "release_order": 2026120501,
+  "display_version": "2026.12.05.1 图文转场预览与逐镜限时",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.04.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "新增 AI 工具登记、工作偏好和本地自检。人工使用仍直接打开 Launcher。请在任务结束后更新并重启。",
-  "content_fingerprint": "0a345a7733b63a3bf4165ed6e268fc21382985b4a04bb0863af899022a55827d"
+  "notes": "图文转场支持预览、画笔显现和铅笔排线，按目标画面时长完整播放。改善云端规划繁忙、取图失败与占位来源提示。请在任务结束后更新并重启。",
+  "content_fingerprint": "39db7fd0a4424c4762fb052be50de32cb608e87727d662eddd69a8f8c10caaae"
 }

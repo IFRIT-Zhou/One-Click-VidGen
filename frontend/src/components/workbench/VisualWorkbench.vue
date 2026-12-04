@@ -11,6 +11,12 @@ const ws = inject('ocv')
 const items = computed(() => ws.visualEditor?.items || [])
 const scenes = computed(() => ws.studioSceneAssets || [])
 const current = computed(() => ws.studioSelectedImage)
+const fallbackSource = computed(() => {
+  const id = current.value?.fallback_from_macro_scene_id
+  if (!id) return ''
+  const index = items.value.findIndex(item => item.id === id)
+  return index >= 0 ? `第 ${index + 1} 张` : id
+})
 // 竖屏作品：时间线与列表缩略图加高，看得清画面内容。以作品设置为准，旧项目按图片实际尺寸判断。
 const detectedPortrait = ref(false)
 watch(() => items.value[0]?.id, () => { detectedPortrait.value = false })
@@ -101,14 +107,55 @@ function onListKey(e) {
 const root = ref(null), sticky = ref(null)
 let stopTracking = () => {}
 onMounted(() => { stopTracking = trackStickyHeight(root.value, sticky.value) })
-onBeforeUnmount(() => stopTracking())
+// Transition preview: a short clip rendered by the same code as the export, from the two real pictures.
+const tp = ref({ open: false, loading: false, error: '', url: '', caption: '' })
+let tpToken = 0
+const picRef = (item) => {
+  const m = String(item?.image_url || '').match(/\/api\/jobs\/([^/]+)\/visual-images\/([^?]+)/)
+  return m ? { job: m[1], name: decodeURIComponent(m[2]) } : null
+}
+const tpPair = computed(() => {
+  const list = items.value, i = position.value
+  if (list.length < 2) return null
+  return i > 0 ? [list[i - 1], list[i], i] : [list[0], list[1], 1]
+})
+const tpLabel = computed(() => (transitions.find(t => t[0] === (ws.visualPresentation.image_transition || 'none')) || transitions[0])[1])
+async function loadTransitionPreview() {
+  const pair = tpPair.value
+  const a = picRef(pair?.[0]), b = picRef(pair?.[1])
+  if (!a || !b) { tp.value = { ...tp.value, loading: false, error: '至少需要两张画面才能预览转场' }; return }
+  const token = ++tpToken
+  const kind = ws.visualPresentation.image_transition || 'none'
+  tp.value = { ...tp.value, loading: true, error: '', caption: `第 ${pair[2]} → ${pair[2] + 1} 张 · ${tpLabel.value}` }
+  const query = new URLSearchParams({ kind, first: a.name, second: b.name, orientation: portrait.value ? 'portrait' : 'landscape' })
+  const span = pair[1]?.timing?.duration
+  if (span != null) query.set('segment_seconds', String(span))
+  try {
+    const res = await fetch(`/api/jobs/${a.job}/visual-transition-preview?${query}`, { credentials: 'same-origin' })
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `预览生成失败（${res.status}）`)
+    const url = URL.createObjectURL(await res.blob())
+    if (token !== tpToken) { URL.revokeObjectURL(url); return }
+    if (tp.value.url) URL.revokeObjectURL(tp.value.url)
+    tp.value = { ...tp.value, loading: false, url }
+  } catch (e) {
+    if (token === tpToken) tp.value = { ...tp.value, loading: false, error: e.message || '预览生成失败' }
+  }
+}
+function toggleTransitionPreview() {
+  if (tp.value.open) { tp.value = { ...tp.value, open: false }; return }
+  tp.value = { ...tp.value, open: true }
+  loadTransitionPreview()
+}
+watch(() => [ws.visualPresentation.image_transition, tpPair.value?.[0]?.image_url, tpPair.value?.[1]?.image_url, tpPair.value?.[1]?.timing?.duration, portrait.value],
+  () => { if (tp.value.open) loadTransitionPreview() })
+onBeforeUnmount(() => { stopTracking(); if (tp.value.url) URL.revokeObjectURL(tp.value.url) })
 
 const referenceChips = computed(() => ws.visualReferenceOwnerMacroId === current.value?.id ? ws.visualReferenceUploads || [] : [])
 const selfRef = computed(() => ws.visualSelfReferenceMacroId === current.value?.id)
 const guidedCancel = computed(() => ['video', 'dynamic'].includes(ws.studioKind) && ws.isGuidedWorkflowJob(ws.studioJob) && ws.guidedHasExistingWorkflow && ws.guidedStage !== 'completed' && ws.studioJob?.status !== 'completed')
 const timingLocked = computed(() => ws.visualTimingAdjusting || ttsRunning.value)
 const subLocked = computed(() => ws.visualSubtitleSaving || ttsRunning.value)
-const transitions = [['none', '无（默认）'], ['brush', '画笔蒙版显现'], ['layered', '分块渐入'], ['dissolve', '叠化'], ['black', '闪黑'], ['white', '闪白'], ['left', '从左移入'], ['right', '从右移入'], ['up', '从上移入'], ['down', '从下移入']]
+const transitions = [['none', '无（默认）'], ['brush', '画笔显现'], ['pencil', '铅笔排线'], ['layered', '分块渐入'], ['dissolve', '叠化'], ['black', '闪黑'], ['white', '闪白'], ['left', '从左移入'], ['right', '从右移入'], ['up', '从上移入'], ['down', '从下移入']]
 const logsOpen = ref(false)
 // Dialogs opened for a sentence outside the current picture (e.g. after a timing change) still need a place to show.
 const inCurrent = (id) => sentences.value.some(s => s.slide_id === id)
@@ -134,12 +181,25 @@ const orphanPanel = computed(() => (ws.visualSubtitleRemoveDialog.open && !inCur
           </span>
           <i class="wb-playhead" :style="{ left: (length ? now / length * 100 : 0) + '%' }" />
         </div>
-        <label class="vw-entrance" title="仅图片入场，默认 0.8 秒；下次合成时生效，不重新出图">
+        <div class="vw-entrance" title="仅图片入场，默认 0.8 秒；下次合成时生效，不重新出图">
           <span>入场转场</span>
           <select v-model="ws.visualPresentation.image_transition" :disabled="ws.visualEditor.task?.status === 'running'" aria-label="图文视频入场转场">
             <option v-for="t in transitions" :key="t[0]" :value="t[0]">{{ t[1] }}</option>
           </select>
-        </label>
+          <button type="button" class="vw-tp-btn" :class="{ 'is-on': tp.open }" :disabled="items.length < 2" :aria-expanded="tp.open"
+            :title="items.length < 2 ? '至少需要两张画面' : '用当前画面预览转场效果（本地生成，不花钱）'" @click="toggleTransitionPreview">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z" /></svg><span>预览</span>
+          </button>
+        </div>
+        <div v-if="tp.open" class="vw-tp" :class="{ 'is-portrait': portrait }" role="dialog" aria-label="转场预览">
+          <header><b>转场预览</b><small>{{ tp.caption }}</small><button type="button" class="vw-tp-x" aria-label="关闭预览" @click="tp.open = false">×</button></header>
+          <div class="vw-tp-stage">
+            <video v-if="tp.url && !tp.error" :key="tp.url" :src="tp.url" autoplay loop muted playsinline />
+            <span v-if="tp.loading" class="vw-tp-hint">生成预览中…</span>
+            <span v-else-if="tp.error" class="vw-tp-hint is-error">{{ tp.error }}</span>
+          </div>
+          <small class="vw-tp-foot">与导出效果一致 · 本地生成，不花钱</small>
+        </div>
         <audio v-if="ws.studioAudio" ref="master" :key="ws.studioAudio" :src="ws.studioAudio" preload="metadata" class="wb-audio"
           @loadedmetadata="duration = Number.isFinite($event.target.duration) ? $event.target.duration : 0"
           @play="playing = true; follow($event)" @pause="playing = false" @ended="playing = false" @timeupdate="follow" @seeking="follow" @seeked="follow" />
@@ -199,6 +259,7 @@ const orphanPanel = computed(() => (ws.visualSubtitleRemoveDialog.open && !inCur
         </header>
 
         <p v-if="current.audio_timing_adjustment?.needs_review" class="wb-note t-warn-box">配音已更新：{{ Number(current.audio_timing_adjustment.previous_duration).toFixed(2) }} 秒 → {{ Number(current.audio_timing_adjustment.target_duration).toFixed(2) }} 秒。画面已按最终配音时间轴同步，请核对{{ current.audio_timing_adjustment.text_changed ? '内容与画面含义' : '停留时长' }}；原图保留。</p>
+        <p v-if="fallbackSource" role="status">本图暂用{{ fallbackSource }}画面占位，不是本镜生成结果。可单独重绘或替换本地图片，无需重跑整片。</p>
         <OperationStatus v-if="current.task && current.task.status && current.task.status !== 'idle'" title="本图运行状态" :task="current.task" />
 
         <div class="vw-stage-img">
@@ -396,6 +457,17 @@ const orphanPanel = computed(() => (ws.visualSubtitleRemoveDialog.open && !inCur
 @keyframes vw-blink{50%{opacity:.3}}
 .vw-tick{position:absolute;top:0;bottom:0;width:1px;background:#fff8;pointer-events:none}
 .vw-entrance{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--ocv-muted);white-space:nowrap}.vw-entrance select{padding:7px 9px!important;font-size:12px!important;max-width:150px}
+.vw-transport{position:relative}
+.vw-tp-btn{display:inline-flex;align-items:center;gap:4px;padding:6px 10px 6px 8px!important;min-height:0!important;font-size:12px!important;border-radius:8px!important;background:transparent!important;border:1px solid var(--wb-line)!important;color:var(--ocv-text)!important;box-shadow:none!important}
+.vw-tp-btn svg{width:13px;height:13px;fill:currentColor}.vw-tp-btn:hover:not(:disabled),.vw-tp-btn.is-on{border-color:var(--ocv-accent)!important;color:var(--ocv-accent)!important}
+.vw-tp{position:absolute;right:10px;top:calc(100% + 8px);z-index:20;width:min(420px,calc(100% - 20px));padding:12px;border-radius:14px;border:1px solid var(--wb-line);background:var(--ocv-panel);box-shadow:0 18px 40px rgba(0,0,0,.35);display:grid;gap:8px}
+.vw-tp.is-portrait{width:min(260px,calc(100% - 20px))}
+.vw-tp header{display:flex;align-items:baseline;gap:10px}.vw-tp header b{font-size:13px}.vw-tp header small{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--ocv-muted)}
+.vw-tp-x{background:none!important;border:0!important;box-shadow:none!important;padding:0 2px!important;min-height:0!important;font-size:18px!important;line-height:1;color:var(--ocv-muted)!important}.vw-tp-x:hover{color:var(--ocv-text)!important}
+.vw-tp-stage{position:relative;aspect-ratio:16/9;border-radius:10px;overflow:hidden;background:#050a12}.vw-tp.is-portrait .vw-tp-stage{aspect-ratio:9/16}
+.vw-tp-stage video{width:100%;height:100%;object-fit:contain;display:block}
+.vw-tp-hint{position:absolute;inset:0;display:grid;place-items:center;font-size:12px;color:#c9d2cf;background:rgba(5,10,18,.55)}.vw-tp-hint.is-error{color:var(--ocv-danger,#ed9292);padding:12px;text-align:center;line-height:1.6}
+.vw-tp-foot{font-size:11px;color:var(--ocv-muted)}
 .vw-list-head{display:flex;gap:8px;align-items:baseline;padding:14px 14px 8px}.vw-list-head span{font-size:12px;color:var(--ocv-muted)}
 .vw-rows{display:flex;gap:8px;overflow:auto;padding:4px 10px 12px}
 .vw-row{flex:none;width:170px}

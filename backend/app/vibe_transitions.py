@@ -1,10 +1,10 @@
 """Deterministic local entrance transitions; never generate or redraw content."""
 import math
 from typing import Literal
-from PIL import Image, ImageDraw
+from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
-TransitionName = Literal['layered','brush','dissolve','black','white','left','right','up','down']
+TransitionName = Literal['layered','brush','pencil','dissolve','black','white','left','right','up','down']
 
 class Entrance(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -27,25 +27,9 @@ def composite(previous, current, progress, kind):
         dy=round(h*(1-p)) * (-1 if kind=='up' else 1) if kind in ('up','down') else 0
         frame.paste(current,(dx,dy))
         return frame
-    # A deterministic serpentine brush, with overlapping rounded strokes.
-    mask=Image.new('L',(w,h),0);draw=ImageDraw.Draw(mask)
-    rows=8;step=h/rows;stroke=max(3,math.ceil(step*1.35));travel=p*rows
-    tip=(0,0)
-    for row in range(min(rows,math.ceil(travel))):
-        fraction=min(1.,travel-row)
-        y=round((row+.5)*step)
-        start=0 if row%2==0 else w
-        end=round(w*fraction) if row%2==0 else round(w*(1-fraction))
-        draw.line((start,y,end,y),fill=255,width=stroke)
-        radius=stroke//2
-        draw.ellipse((end-radius,y-radius,end+radius,y+radius),fill=255)
-        tip=(end,y)
-    frame=Image.composite(current,previous,mask)
-    # Small code-drawn pencil follows the reveal; disappears before the hold.
-    x,y=tip;d=max(8,round(min(w,h)*.025));pen=ImageDraw.Draw(frame)
-    pen.line((x+d,y-d*2,x,y),fill='#efbb45',width=max(3,d//3))
-    pen.polygon([(x,y),(x+d//3,y-d//5),(x+d//7,y-d//2)],fill='#383838')
-    return frame
+    # Painterly brush / fine pencil reveal, the same look as the 图文 transitions.
+    from .illustrated_transitions import transition_mask
+    return Image.composite(current, previous, transition_mask(kind, w, h, p))
 
 def prioritize_entrance(motions, elements, rows, duration):
     """At least 60% of layers AND their area settles by one second."""

@@ -25,6 +25,7 @@ from backend.app.gemini_client import (
     GeminiOutputTruncated,
     gemini_configured,
     generate_gemini_text,
+    language_base_url,
     parse_json_response,
 )
 
@@ -54,6 +55,13 @@ class BoundaryRefinementError(ValueError):
 
 def _planning_failure(stage: str, reason: object) -> AgentPlanningFatalError:
     detail = str(reason or "未知错误").strip()
+    if (re.search(r'HTTP 503\s+(?:upstream service busy|provider account pool is temporarily exhausted)\b', detail, re.I)
+            and language_base_url().endswith('/model-pool/v1')):
+        return AgentPlanningFatalError(
+            "云端规划服务正忙，这次分镜规划没能完成。配音和字幕已保留，还没有提交出图。"
+            "建议等 3～5 分钟，再回到本项目重试规划；不用重新配音、修改文案或更换 API Key。"
+            f"如果多次仍未恢复，请导出诊断包反馈。（{stage} · HTTP 503）"
+        )
     if isinstance(reason, GeminiOutputTruncated) or '输出被长度上限截断' in detail:
         return AgentPlanningFatalError(
             f"{stage} 规划输出超出长度预算，已在出图前停止；配音、字幕及已完成的分段规划已保留。"

@@ -208,7 +208,7 @@ class GenerateRequest(BaseModel):
     image_profile_id: str | None = Field(default=None, max_length=80)
     image_resolution: Literal["1k", "2k", "4k"] | None = '2k'
     video_render_variant: Literal["subtitles", "raw", "both"] = "both"
-    image_transition: Literal['none','layered','brush','dissolve','black','white','left','right','up','down'] = 'none'
+    image_transition: Literal['none','layered','brush','pencil','dissolve','black','white','left','right','up','down'] = 'none'
     video_orientation: Literal['landscape', 'portrait'] = 'landscape'
     subtitle_layouts: dict[str, Any] = Field(default_factory=dict)
     bgm_enabled: bool = False
@@ -303,7 +303,7 @@ class SubtitleRenderRequest(BaseModel):
 class VisualRenderRequest(BaseModel):
     intro_video_id: str | None = Field(default=None, max_length=180)
     outro_video_id: str | None = Field(default=None, max_length=180)
-    image_transition: Literal['none','layered','brush','dissolve','black','white','left','right','up','down'] = 'none'
+    image_transition: Literal['none','layered','brush','pencil','dissolve','black','white','left','right','up','down'] = 'none'
     mode: Literal["subtitles", "raw", "both"] = "both"
     video_orientation: Literal['landscape', 'portrait'] | None = None
     subtitle_layouts: dict[str, Any] | None = None
@@ -3303,6 +3303,44 @@ def get_visual_editor_image(job_id: str, filename: str, request: Request) -> Fil
             "Pragma": "no-cache",
         },
     )
+
+
+@app.get("/api/jobs/{job_id}/visual-transition-preview")
+def get_visual_transition_preview(job_id: str, request: Request, kind: str, first: str, second: str,
+                                  orientation: str = "landscape", segment_seconds: float | None = None) -> FileResponse:
+    """Short sample of the chosen entrance transition between two of this job's pictures (local, free)."""
+    _job, user_id = _owned_completed_job(job_id, request)
+    from .illustrated_transitions import normalize
+    try:
+        kind = normalize(kind)
+        paths = [visual_editor.image_path(job_id, user_id, name) for name in (first, second)]
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="image not found") from exc
+    portrait = orientation == "portrait"
+    import hashlib
+    from module5_video_render import configured_fade_seconds, entrance_frames, render_transition_preview
+    fps = max(12, min(60, int(float(os.getenv("VIDEO_RENDER_FPS", "30")))))
+    fade = configured_fade_seconds()
+    if segment_seconds is not None:
+        if not 0 <= segment_seconds <= 86400:
+            raise HTTPException(status_code=400, detail="画面时长无效")
+        fade = entrance_frames(segment_seconds, fps, fade) / fps
+    stamp = "|".join([kind, str(portrait), f"{fade:.6f}", str(fps), "v3"]
+                     + [f"{p.name}:{p.stat().st_mtime_ns}:{p.stat().st_size}" for p in paths])
+    # One folder per user and job: a preview is never served across projects.
+    folder = PROJECT_ROOT / "runtime" / "temp" / "transition_previews" / str(int(user_id)) / job_id
+    target = folder / (hashlib.sha256(stamp.encode("utf-8")).hexdigest()[:24] + ".mp4")
+    if not target.is_file():
+        try:
+            render_transition_preview(paths[0], paths[1], kind, target, portrait=portrait, fade_seconds=fade, fps=fps)
+        except Exception as exc:  # noqa: BLE001 - shown to the user, export is unaffected
+            raise HTTPException(status_code=500, detail=f"转场预览生成失败：{exc}") from exc
+        old = sorted(folder.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
+        for stale in old[:-20]:
+            stale.unlink(missing_ok=True)
+    return FileResponse(str(target), media_type="video/mp4")
 
 
 @app.get("/api/jobs/{job_id}/scene-reference/{macro_id}")

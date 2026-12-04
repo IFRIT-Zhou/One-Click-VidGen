@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import mimetypes
+import re
 from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -48,35 +49,54 @@ def render(macro, config, session, output):
                     timeout=(30, config.get('timeout_seconds') or 600), allow_redirects=False))
     except requests.RequestException as exc:
         raise RuntimeError('同步图像请求连接中断或超时，服务端可能已生成；请核查账单后手动重试，未自动重复提交') from exc
+    context = f'生成接口 HTTP {response.status_code}'
+    for key in ('x-request-id', 'request-id', 'x-trace-id'):
+        value = response.headers.get(key)
+        if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,96}', value) and value != config['api_key']:
+            context += f'，请求编号 {value}'
+            break
     if not response.ok or 300 <= response.status_code < 400:
         hints = {400: '请求参数或模型不支持', 401: 'API Key 无效', 403: '账号权限不足',
                  404: '接口路径或模型不存在，请检查协议及路径', 429: '请求过快或额度不足'}
-        raise RuntimeError(f'图像接口 HTTP {response.status_code}：{hints.get(response.status_code, "服务商响应异常，请核查后重试")}；未自动重复提交')
+        raise RuntimeError(f'{context}：{hints.get(response.status_code, "服务商响应异常，请核查后重试")}；未自动重复提交')
+    stage = '响应不是有效 JSON'
     try:
         result = response.json()
+        stage = '响应未提供可用图片（需要 data[0].b64_json 或 url）'
         item = result['data'][0]
+        if not isinstance(item, dict):
+            raise ValueError('invalid image item')
         if item.get('b64_json'):
+            stage = '返回的图片 Base64 无法解码'
             content = base64.b64decode(item['b64_json'], validate=True)
         elif item.get('url'):
+            stage = '返回的图片链接无效'
             location = item['url']
+            if not isinstance(location, str):
+                raise ValueError('invalid url type')
             parsed = urlsplit(location)
             if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password:
                 raise ValueError('无效图片 URL')
             # Never forward the API credential to an image storage host.
+            stage = '从返回的链接下载图片失败'
             image_response = image_control.request(lambda: session.get(location, timeout=(30, 120)))
+            if isinstance(image_response.status_code, int):
+                context += f'，图片下载 HTTP {image_response.status_code}'
             image_response.raise_for_status()
             content = image_response.content
         else:
             raise ValueError('没有图片')
+        stage = '图片数据无法解码或转换'
         with Image.open(io.BytesIO(content)) as image:
             image.load()
-            output.parent.mkdir(parents=True, exist_ok=True)
             buffer = io.BytesIO()
             image.convert('RGB').save(buffer, 'JPEG', quality=95)
         temporary = output.with_suffix(output.suffix + '.tmp')
         image_control.check()
+        stage = '图片已收到，但本地保存失败，请检查磁盘空间和写入权限'
+        output.parent.mkdir(parents=True, exist_ok=True)
         temporary.write_bytes(buffer.getvalue())
         temporary.replace(output)
     except (KeyError, IndexError, TypeError, ValueError, OSError, requests.RequestException, Image.DecompressionBombError) as exc:
-        raise RuntimeError('同步接口已响应，但图片解析或下载失败；支持 data[0].b64_json/url，未自动重新生成') from exc
+        raise RuntimeError(f'{stage}（{context}；{type(exc).__name__}）；未自动重新生成') from None
     return output

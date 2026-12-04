@@ -67,6 +67,18 @@ class SyncImagesTests(unittest.TestCase):
             render(self.macro, self.config, self.session, self.output)
         self.assertEqual(self.output.read_bytes(), b'old')
 
+    def test_response_stage_and_safe_request_id(self):
+        response = self.session.post.return_value
+        response.headers = {'x-request-id': 'trace-123'}
+        for payload, stage in [({'error': 'secret'}, '未提供可用图片'),
+                               ({'data': [{'b64_json': '!!!!'}]}, 'Base64'),
+                               ({'data': [{'b64_json': 'YQ=='}]}, '无法解码或转换')]:
+            response.json = lambda: payload
+            with self.assertRaisesRegex(RuntimeError, stage) as caught:
+                render(self.macro, self.config, self.session, self.output)
+            self.assertIn('trace-123', str(caught.exception))
+            self.assertNotIn('secret', str(caught.exception))
+
     def test_async_plain_404_stops(self):
         response = Mock(status_code=404, ok=False)
         with patch.object(visual, '_request_with_cloud_refresh', return_value=response):

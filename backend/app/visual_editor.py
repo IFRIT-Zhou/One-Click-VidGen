@@ -924,6 +924,7 @@ class VisualEditor:
                 "id": macro_id,
                 "prompt": str(entry.get("image_prompt") or ""),
                 "placeholder": bool(entry.get("placeholder")),
+                "fallback_from_macro_scene_id": entry.get("fallback_from_macro_scene_id") or "",
                 "audio_timing_adjustment": entry.get("audio_timing_adjustment"),
                 "scene_reference_name": (entry.get("scene_reference") or {}).get("name") or (entry.get("scene_reference") or {}).get("scene_id"),
                 "scene_reference_url": f"/api/jobs/{job_id}/scene-reference/{macro_id}" if entry.get("scene_reference") else None,
@@ -1694,12 +1695,21 @@ class VisualEditor:
                             reference_image_ids=[] if manual_references else render_item.get('reference_image_ids', []), reference_materials=materials,
                             image_prompt=render_item['image_prompt'])
                         current.pop('placeholder', None)
+                        current.pop('fallback_from_macro_scene_id', None)
+                        current.pop('fallback_reason', None)
                         if render_item.get('scene_reference') and durable_paths:
                             current['scene_reference'] = {**render_item['scene_reference'], 'path': durable_paths[-1]}
                         else:
                             current.pop('scene_reference', None)
                         self._save_mapping(project_dir, latest_mapping)
                     reference_view = [{**row, 'image_url': f'/api/jobs/{job.id}/reference-material/{macro_id}/{index}?v={time.time_ns()}'} for index, row in enumerate(materials)]
+                elif not scene_owner:
+                    with self._mapping_lock:
+                        latest_mapping = self._load_mapping(project_dir)
+                        current = next(row for row in latest_mapping if row.get('macro_scene_id') == macro_id)
+                        if current.pop('fallback_from_macro_scene_id', None):
+                            current.pop('fallback_reason', None)
+                            self._save_mapping(project_dir, latest_mapping)
                 completion_note = f"（{resolution.upper()}）" if resolution else ""
                 self._set_image_task(job.id, macro_id, status="completed", action="redraw", message=f"图片已重绘{completion_note}，请检查效果", **({'reference_materials': reference_view, 'uses_scene_reference': bool(render_item.get('scene_reference'))} if reference_view is not None else {}))
                 self._log(job, f"{macro_id} 重绘完成{completion_note}。")
@@ -1736,6 +1746,8 @@ class VisualEditor:
                         current = next((row for row in mapping if str(row.get("macro_scene_id")) == macro_id), None)
                         if current is not None:
                             current.pop("placeholder", None)
+                            current.pop("fallback_from_macro_scene_id", None)
+                            current.pop("fallback_reason", None)
                             self._save_mapping(project_dir, mapping)
                 self._set_image_task(job.id, macro_id, status="completed", action="upload", message="本地图片已替换")
                 self._log(job, f"{macro_id} 本地图片替换完成。")
