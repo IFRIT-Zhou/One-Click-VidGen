@@ -284,7 +284,7 @@ async function submitVideoBatch(shots,{automated=false,regenerate=false}={}){
  }
  if(!automated&&!confirm((regenerate?'重新生成全部所选镜头，已有片段会保留到历史记录。':'生成所选未完成镜头。')+'\n按各镜头设置执行；页面内尚未保存的配置也会随本次提交保存。\n\n'+lines.join('\n')+'\n\n'+(paid?paid+' 个镜头使用视频 API，可能产生费用。':'按各镜头配置执行，H3 按云端报价收费；失败或取消释放预留积分。')+'\n是否开始？'))return
  const shot_options=Object.fromEntries(shots.map(shot=>[shot.id,normalizedOptions(optionsFor(shot))]))
- await run(async()=>{project.value=await call('/'+project.value.id+'/videos/generate','POST',{revision:project.value.revision,shot_ids:shots.map(shot=>shot.id),shot_options,regenerate_completed:regenerate});for(const shot of shots)delete shotOptionDrafts.value[project.value.id+':'+shot.id];view.value='motions';videoLogsOpen.value=true})
+ await run(async()=>{if(dirty.value&&h3Shots.length)await save();project.value=await call('/'+project.value.id+'/videos/generate','POST',{revision:project.value.revision,shot_ids:shots.map(shot=>shot.id),shot_options,regenerate_completed:regenerate});for(const shot of shots)delete shotOptionDrafts.value[project.value.id+':'+shot.id];view.value='motions';videoLogsOpen.value=true})
 }
 const selectedOptions=computed({get:()=>selectedShot.value?optionsFor(selectedShot.value):{backend:'api',resolution:'',profile_id:'',h3_prompt_agent:false},set:value=>{if(selectedShot.value)shotOptionDrafts.value[project.value.id+':'+selectedShot.value.id]=value}})
 const selectedLocalVideo=computed(()=>selectedOptions.value.backend==='comfyui')
@@ -299,7 +299,10 @@ const dynamicShots=computed(()=>(project.value?.shots||[]).filter(shot=>shot.kin
 const modelShots=computed(()=>dynamicShots.value.filter(usesVideoModel))
 const completedVideos=computed(()=>dynamicShots.value.filter(shot=>shot.video_status==='completed').length)
 const localVideo=computed(()=>project.value?.creation_parameters?.video_generation_backend==='comfyui')
-const projectReferenceAudio=computed(()=>Boolean(project.value?.creation_parameters?.presenter_mode)||(localVideo.value&&project.value?.creation_parameters?.comfyui_reference_audio===true&&!project.value?.creation_parameters?.comfyui_h3_prompt_agent))
+const projectReferenceAudio=computed(()=>{
+ const params=project.value?.creation_parameters||{}
+ return Boolean(params.presenter_mode)||(params.comfyui_reference_audio===true&&(params.video_generation_backend==='cloud_h3'||(localVideo.value&&!params.comfyui_h3_prompt_agent)))
+})
 const videoConfigured=computed(()=>project.value?.creation_parameters?.video_generation_backend==='cloud_h3'?true:localVideo.value?Boolean(project.value?.creation_parameters?.comfyui_profile_id):videoModel.value?.source==='dedicated'&&videoModel.value?.has_api_key)
 const canProcessVideo=shot=>usesVideoModel(shot)&&!shotRenderLocked(shot)&&shot.video_status!=='completed'&&!shot.video_terminal&&shot.video_status!=='failed'&&!(shot.video_status==='unknown'&&!shot.video_resume_available)
 const pendingVideos=computed(()=>dynamicShots.value.filter(canProcessVideo))
@@ -389,13 +392,16 @@ async function regenerateVideo(shot){
  if(!usesVideoModel(shot)){error.value='本镜不使用视频模型；若已选 Vibe，请先撤回采用或取消预留。';return}
  if(rerunQueued(shot)||shot.video_queued)return
  if(!confirmLongApiShots([shot]))return
- const audioNote=optionsFor(shot).backend==='comfyui'&&!optionsFor(shot).h3_prompt_agent&&project.value.creation_parameters?.comfyui_reference_audio&&shot.reference_audio_enabled!==false
-  ?'本镜将继续注入对应 TTS 参考音频'+(shot.reference_audio_lipsync!==false?'并要求人物对口型。':'，但不要求人物对口型。')
-  :'本镜不会注入参考音频。'
  const options=optionsFor(shot),profile=comfyProfiles.value.find(item=>item.id===options.profile_id)
+ const hasReference=shot.reference_audio_enabled!==false&&(shot.presenter_override?.enabled||
+   (project.value.creation_parameters?.presenter_mode&&shot.visual_design?.presenter_speaking===true)||
+   (project.value.creation_parameters?.comfyui_reference_audio&&(options.backend==='cloud_h3'||!options.h3_prompt_agent)))
+ const audioNote=options.backend!=='api'&&hasReference
+  ?'本镜将传入对应配音片段'+(shot.reference_audio_lipsync!==false?'用于对口型。':'用于参考节奏。')
+  :'本镜按当前参考音频设置生成。'
  const detail=options.backend==='cloud_h3'?`集群 H3 · ${options.resolution==='custom'?options.width+' × '+options.height:'集群默认尺寸'}`:options.backend==='comfyui'?`ComfyUI · ${profile?.name||'所选工作流'} · ${options.resolution==='custom'?options.width+' × '+options.height:options.resolution||profile?.resolution_preset||'工作流默认'}`:`视频 API · ${options.resolution||videoModel.value?.resolution}（可能再次计费）`
  if(!confirm('将按本镜生成设置重新生成：'+detail+'。\n\n'+audioNote+'\n系统自动分配新的生成编号，保留旧任务记录和视频。若原云端任务仍在运行或提交结果未知，新请求可能造成重复扣费，且不会取消原任务。\n新片段生成后将替代旧片段参与合成。确认新建生成？'))return
- await run(async()=>{acceptImageUpdate(await call('/'+project.value.id+'/videos/generate','POST',{revision:project.value.revision,shot_ids:[shot.id],regenerate_completed:true,options}));productionPanel.value='video';videoLogsOpen.value=true})
+ await run(async()=>{if(dirty.value&&options.backend==='cloud_h3')await save();acceptImageUpdate(await call('/'+project.value.id+'/videos/generate','POST',{revision:project.value.revision,shot_ids:[shot.id],regenerate_completed:true,options}));productionPanel.value='video';videoLogsOpen.value=true})
 }
 async function regenerateAllVideos(){
  return submitVideoBatch(modelShots.value,{regenerate:true})

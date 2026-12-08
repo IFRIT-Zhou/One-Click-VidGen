@@ -15,6 +15,7 @@ import re
 import secrets
 import tempfile
 import uuid
+import wave
 import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -42,6 +43,7 @@ DEFAULT_RESOLUTIONS = {"landscape": {"width": 1664, "height": 936},
                        "portrait": {"width": 936, "height": 1664}}
 TERMINAL = {"succeeded", "failed", "cancelled"}
 MAX_UPLOAD = 20 * 1024 * 1024
+MAX_AUDIO_UPLOAD = 2 * 1024 * 1024
 MAX_PIXELS = 16_000_000
 
 
@@ -120,7 +122,7 @@ def require_enabled(user):
 
 
 def storage_path(key):
-    if not re.fullmatch(r"(?:assets/h3asset_[0-9a-f]{32}\.png|results/h3job_[0-9a-f]{32}\.mp4)", key):
+    if not re.fullmatch(r"(?:assets/h3asset_[0-9a-f]{32}\.(?:png|wav)|results/h3job_[0-9a-f]{32}\.mp4)", key):
         raise ValueError("Invalid H3 storage key")
     root = Path(os.environ.get("CLOUD_VIDEO_STORAGE_DIR", "/var/lib/cloud-api/h3")).resolve()
     target = (root / key).resolve()
@@ -150,6 +152,7 @@ class VideoSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
     prompt: str = Field(min_length=1, max_length=12000)
     reference_image_asset_id: str = Field(pattern=r"^h3asset_[0-9a-f]{32}$")
+    reference_audio_asset_id: str | None = Field(default=None, pattern=r"^h3asset_[0-9a-f]{32}$")
     width: int
     height: int
     duration_seconds: float = Field(gt=0, le=14, allow_inf_nan=False)
@@ -177,7 +180,7 @@ def normalize_spec(spec):
         raise HTTPException(422, "Prompt must not be empty")
     frames = math.ceil(spec.duration_seconds * 24)
     frames += (5 - frames) % 17
-    return {**spec.model_dump(), "prompt": prompt, "model": MODEL, "workflow_revision": REVISION,
+    return {**spec.model_dump(exclude_none=True), "prompt": prompt, "model": MODEL, "workflow_revision": REVISION,
             "fps": 24, "num_frames": frames, "seed": spec.seed if spec.seed is not None else secrets.randbelow(2**32),
             "actual_duration_seconds": frames / 24}
 
@@ -231,46 +234,98 @@ def capabilities(user: CurrentUser):
             "default_resolutions": DEFAULT_RESOLUTIONS,
             "max_output_pixels": MAX_VIDEO_PIXELS,
             "duration_seconds": {"min": 2, "max": 14}, "duration_policy": "server",
-            "duration_limit_enforced": True, "audio_supported": False,
+            "duration_limit_enforced": True, "audio_supported": audio_enabled(),
             "max_upload_bytes": MAX_UPLOAD, "frame_divisor": 17, "frame_remainder": 5,
             "frame_rule": {"divisor": 17, "remainder": 5}}
 
 
-@router.post("/assets", status_code=201)
-async def upload_asset(db: Db, user: CurrentUser, kind: Literal["image"] = Form(...), file: UploadFile = File(...)):
-    require_enabled(user)
-    chunks, total = [], 0
+def audio_enabled():
+    return os.environ.get("CLOUD_VIDEO_AUDIO_ENABLED", "0") == "1"
+
+
+def reference_audio_frames(data):
+    if len(data) > MAX_AUDIO_UPLOAD:
+        raise HTTPException(413, "参考音频超过 2 MiB")
     try:
-        while chunk := await file.read(1024 * 1024):
-            total += len(chunk)
-            if total > MAX_UPLOAD:
-                raise HTTPException(413, "Reference image exceeds 20 MiB")
-            chunks.append(chunk)
-    finally:
-        await file.close()
+        with wave.open(io.BytesIO(data), "rb") as wav:
+            frames = wav.getnframes()
+            if (wav.getnchannels() != 1 or wav.getsampwidth() != 2 or wav.getframerate() != 48000
+                    or wav.getcomptype() != "NONE" or not 0 < frames <= 14 * 48000
+                    or len(wav.readframes(frames)) != frames * 2):
+                raise ValueError
+            return frames
+    except (ValueError, EOFError, wave.Error):
+        raise HTTPException(422, "参考音频须为最长 14 秒的 48 kHz 单声道 16 位 PCM WAV") from None
+
+
+def require_audio_asset(db, user, spec):
+    identity = spec.get("reference_audio_asset_id")
+    if not identity:
+        return
+    if not audio_enabled():
+        raise HTTPException(503, "集群 H3 参考音频暂不可用")
+    asset = db.get(CloudVideoAsset, identity)
+    if asset is None or asset.user_id != user.id or asset.kind != "audio" or aware(asset.expires_at) <= utcnow():
+        raise HTTPException(404, "参考音频不存在或已过期")
+    try:
+        with storage_path(asset.storage_key).open("rb") as stream:
+            data = stream.read(MAX_AUDIO_UPLOAD + 1)
+    except OSError:
+        raise HTTPException(404, "参考音频不可用") from None
+    if reference_audio_frames(data) > round(spec["duration_seconds"] * 48000):
+        raise HTTPException(422, "参考音频长于本镜请求时长")
+
+
+def normalize_reference_image(data):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(b"".join(chunks))) as source:
+            with Image.open(io.BytesIO(data)) as source:
                 if source.format not in {"JPEG", "PNG", "WEBP"} or source.width * source.height > MAX_PIXELS:
                     raise HTTPException(422, "Only JPEG/PNG/WebP images up to 16 megapixels are supported")
                 source.load()
                 normalized = ImageOps.exif_transpose(source).convert("RGB")
-                width, height = normalized.size
                 buffer = io.BytesIO()
                 normalized.save(buffer, format="PNG")
-                data = buffer.getvalue()
+                return buffer.getvalue(), *normalized.size
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
         raise HTTPException(422, "Invalid reference image") from None
-    if len(data) > MAX_UPLOAD:
-        raise HTTPException(413, "Normalized reference image exceeds 20 MiB")
+
+
+@router.post("/assets", status_code=201)
+async def upload_asset(db: Db, user: CurrentUser, kind: Literal["image", "audio"] = Form(...), file: UploadFile = File(...)):
+    require_enabled(user)
+    limit = MAX_AUDIO_UPLOAD if kind == "audio" else MAX_UPLOAD
+    chunks, total = [], 0
+    try:
+        if kind == "audio" and not audio_enabled():
+            raise HTTPException(503, "集群 H3 参考音频暂不可用")
+        while chunk := await file.read(1024 * 1024):
+            total += len(chunk)
+            if total > limit:
+                raise HTTPException(413, "参考音频超过 2 MiB" if kind == "audio" else "Reference image exceeds 20 MiB")
+            chunks.append(chunk)
+    finally:
+        await file.close()
+    data = b"".join(chunks)
+    if kind == "audio":
+        frames = reference_audio_frames(data)
+        width = height = 0  # The shared assets table stores image dimensions only.
+        media = {"duration_seconds": frames / 48000, "sample_rate": 48000}
+    else:
+        data, width, height = normalize_reference_image(data)
+        if len(data) > MAX_UPLOAD:
+            raise HTTPException(413, "Normalized reference image exceeds 20 MiB")
+        media = {"width": width, "height": height}
     # Serializes per-account upload quota and job submission on PostgreSQL.
     db.scalar(select(User).where(User.id == user.id).with_for_update())
-    used = db.scalar(select(func.count()).select_from(CloudVideoAsset).where(CloudVideoAsset.user_id == user.id))
+    used = db.scalar(select(func.count()).select_from(CloudVideoAsset).where(
+        CloudVideoAsset.user_id == user.id, CloudVideoAsset.kind == kind))
     if used >= int(os.environ.get("CLOUD_VIDEO_MAX_ASSETS_PER_USER", "500")):
         raise HTTPException(429, "H3 test asset quota reached")
     asset_id = identifier("h3asset")
-    key = f"assets/{asset_id}.png"
+    extension = "wav" if kind == "audio" else "png"
+    key = f"assets/{asset_id}.{extension}"
     save_bytes(key, data)
     asset = CloudVideoAsset(id=asset_id, user_id=user.id, kind=kind, storage_key=key,
                             sha256=hashlib.sha256(data).hexdigest(), byte_size=len(data), width=width, height=height,
@@ -282,7 +337,7 @@ async def upload_asset(db: Db, user: CurrentUser, kind: Literal["image"] = Form(
         db.rollback()
         storage_path(key).unlink(missing_ok=True)
         raise
-    return {"asset_id": asset.id, "kind": kind, "width": width, "height": height, "expires_at": asset.expires_at}
+    return {"asset_id": asset.id, "kind": kind, **media, "expires_at": asset.expires_at}
 
 
 @router.post("/quotes", status_code=201)
@@ -291,8 +346,9 @@ def quote(body: QuoteRequest, db: Db, user: CurrentUser):
     spec = normalize_spec(body.spec)
     spec["_billing"] = h3_billing.price(spec["duration_seconds"])
     asset = db.scalar(select(CloudVideoAsset).where(CloudVideoAsset.id == spec["reference_image_asset_id"], CloudVideoAsset.user_id == user.id))
-    if asset is None or aware(asset.expires_at) <= utcnow() or not storage_path(asset.storage_key).is_file():
+    if asset is None or asset.kind != "image" or aware(asset.expires_at) <= utcnow() or not storage_path(asset.storage_key).is_file():
         raise HTTPException(404, "Reference image not found or expired")
+    require_audio_asset(db, user, spec)
     record = CloudVideoQuote(id=identifier("h3quote"), user_id=user.id, spec=spec, expires_at=utcnow() + timedelta(minutes=15))
     db.add(record)
     db.commit()
@@ -323,8 +379,9 @@ def create_job(body: JobRequest, db: Db, user: CurrentUser):
     if record.spec['width'] * record.spec['height'] > MAX_VIDEO_PIXELS:
         raise HTTPException(422, "H3 output exceeds the 1664 x 936 total-pixel limit; request a new quote")
     asset = db.get(CloudVideoAsset, record.spec["reference_image_asset_id"])
-    if asset is None or asset.user_id != user.id or not storage_path(asset.storage_key).is_file():
+    if asset is None or asset.kind != "image" or asset.user_id != user.id or not storage_path(asset.storage_key).is_file():
         raise HTTPException(404, "Reference image unavailable")
+    require_audio_asset(db, user, record.spec)
     count = db.scalar(select(func.count()).select_from(CloudVideoJob).where(CloudVideoJob.user_id == user.id, CloudVideoJob.status.not_in(TERMINAL)))
     if count >= int(os.environ.get("CLOUD_VIDEO_MAX_PENDING_PER_USER", "6")):
         raise HTTPException(429, "Too many pending H3 test jobs")

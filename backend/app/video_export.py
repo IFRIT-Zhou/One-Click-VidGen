@@ -276,7 +276,10 @@ def _render_project(path, record):
                 stretch = duration / source_duration
                 vf = f'setpts={stretch:.9f}*PTS,{base_vf}'
         from .presenter_mode import presenter_requested
+        request = shot.get('video_request') or {}
+        cloud_with_reference_audio = request.get('backend') == 'cloud_h3' and bool(request.get('reference_audio_file'))
         keep_source_audio = bool(use_video_audio and shot['kind'] == 'video' and not studio.has_vibe_output(shot)
+                                 and not cloud_with_reference_audio
                                  and not presenter_requested(record.get('creation_parameters', {}), shot, record.get('references', []))
                                  and _has_audio_stream(source))
         if keep_source_audio:

@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import test_cloud_video_api as fixture
 from sqlalchemy.orm import Session, sessionmaker
@@ -47,6 +48,17 @@ class WorkerTests(fixture.ApiTests):
     # Inherit fixtures/helpers only; API tests below also run in this suite.
     def queue(self, node):
         return worker.H3Queue(node, sessionmaker(fixture.engine, expire_on_commit=False), sleep=lambda _: None)
+
+    def test_worker_submits_the_quoted_audio_bytes(self):
+        with patch.dict(fixture.os.environ, {'CLOUD_VIDEO_AUDIO_ENABLED': '1'}):
+            audio, wav = self.narration()
+            quote = self.quote(reference_audio_asset_id=audio.json()['asset_id']).json()
+            job = fixture.client.post(fixture.PREFIX + '/jobs', headers=self.headers, json={'quote_id': quote['quote_id']})
+        self.assertEqual(job.status_code, 201, job.text)
+        node = Node()
+        self.assertTrue(self.queue(node).run_one())
+        submit = next(args for action, args in node.calls if action == 'submit')
+        self.assertEqual(base64.b64decode(submit['audio_b64']), wav)
 
     def test_worker_success_frozen_attempt(self):
         job, _ = self.job()

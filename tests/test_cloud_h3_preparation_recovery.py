@@ -171,6 +171,22 @@ class CloudPreparationRecoveryTests(unittest.TestCase):
         converter.assert_not_called()
         client.create_video_job.assert_not_called()
 
+    def test_frozen_narration_is_uploaded_before_the_quote(self):
+        shot = self.frozen()
+        saved = shot['video_request']
+        saved.pop('quote_id')
+        saved.update(reference_files=['core.jpg'], reference_audio_file='voice.wav', prompt='speaker', seed=1)
+        client = Mock()
+        client.video_job.side_effect = CloudApiError('missing', status_code=404)
+        client.video_asset.side_effect = [{'asset_id': 'image-id'}, {'asset_id': 'audio-id'}]
+        client.video_quote.side_effect = CloudApiError('quote unavailable', status_code=503)
+        record, _, _, _ = self.run_worker(shot, client=client)
+        self.assertEqual(client.video_asset.call_args_list[1].args[0].name, 'voice.wav')
+        self.assertEqual(client.video_asset.call_args_list[1].kwargs, {'kind': 'audio'})
+        self.assertEqual(client.video_quote.call_args.args[0]['reference_audio_asset_id'], 'audio-id')
+        self.assertTrue(record['shots'][1]['video_not_submitted'])
+        client.create_video_job.assert_not_called()
+
     def test_lost_submit_response_remains_unknown_and_keeps_same_identity(self):
         client = Mock()
         client.video_job.side_effect = CloudApiError('missing', status_code=404)

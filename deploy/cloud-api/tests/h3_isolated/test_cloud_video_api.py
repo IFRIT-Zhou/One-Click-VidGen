@@ -1,6 +1,7 @@
 """Standalone integration tests: real SQLAlchemy + FastAPI, isolated SQLite/auth."""
 import importlib.util
 import io
+import wave
 import os
 from pathlib import Path
 import sys
@@ -92,6 +93,39 @@ class ApiTests(unittest.TestCase):
         spec = {"prompt": "tree", "reference_image_asset_id": self.upload(), "width": 640, "height": 384, "duration_seconds": 2}
         spec.update(overrides)
         return client.post(PREFIX + "/quotes", headers=self.headers, json={"spec": spec})
+
+    def narration(self, *, seconds=1, headers=None):
+        wav = io.BytesIO()
+        with wave.open(wav, 'wb') as writer:
+            writer.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
+            writer.writeframes(b'\x00\x00' * round(seconds * 48000))
+        data = wav.getvalue()
+        result = client.post(PREFIX + '/assets', headers=headers or self.headers, data={'kind': 'audio'},
+                             files={'file': ('voice.wav', data, 'audio/wav')})
+        return result, data
+
+    def test_reference_audio_is_opt_in_private_and_bound_to_shot(self):
+        with patch.dict(os.environ, {'CLOUD_VIDEO_AUDIO_ENABLED': '0'}):
+            self.assertEqual(self.narration()[0].status_code, 503)
+        with patch.dict(os.environ, {'CLOUD_VIDEO_AUDIO_ENABLED': '1'}):
+            caps = client.get(PREFIX + '/capabilities', headers=self.headers).json()
+            self.assertIs(caps['audio_supported'], True)
+            result, _ = self.narration(seconds=3)
+            self.assertEqual(result.status_code, 201, result.text)
+            audio_id = result.json()['asset_id']
+            self.assertEqual(result.json()['duration_seconds'], 3)
+            self.assertEqual(self.quote(reference_audio_asset_id=audio_id).status_code, 422)
+            self.assertEqual(self.quote(reference_audio_asset_id=self.upload()).status_code, 404)
+            foreign = self.narration(headers={'Authorization': 'Bearer b'})[0].json()['asset_id']
+            self.assertEqual(self.quote(reference_audio_asset_id=foreign).status_code, 404)
+            quote = self.quote(reference_audio_asset_id=audio_id, duration_seconds=4)
+            self.assertEqual(quote.status_code, 201, quote.text)
+            self.assertEqual(quote.json()['spec']['reference_audio_asset_id'], audio_id)
+            with Session(engine) as db:
+                audio = db.get(api.CloudVideoAsset, audio_id)
+                api.storage_path(audio.storage_key).unlink()
+            result = client.post(PREFIX + '/jobs', headers=self.headers, json={'quote_id': quote.json()['quote_id']})
+            self.assertEqual(result.status_code, 404, result.text)
 
     def job(self):
         quote = self.quote().json()

@@ -377,7 +377,7 @@
                     <strong>{{ sourceAudioName || '选择配音音频' }}</strong>
                   </label>
                   <small v-if="sourceAudioError" class="script-upload-error">{{ sourceAudioError }}</small>
-                  <small v-else-if="sourceAudioName" class="muted">生成时会跳过 IndexTTS-2.5，从模块 2 开始识别字幕。</small>
+                  <small v-else-if="sourceAudioName" class="muted">跳过 IndexTTS-2.5，直接识别字幕。开启对口型后，集群 H3 会使用每个镜头对应的配音片段。</small>
                 </div>
               </div>
             </div>

@@ -14,8 +14,10 @@ import uuid
 from datetime import timedelta
 
 from sqlalchemy import select
+from fastapi import HTTPException
 
-from .cloud_video_api import CloudVideoAsset, CloudVideoJob, TERMINAL, aware, save_bytes, storage_path, utcnow
+from .cloud_video_api import (CloudVideoAsset, CloudVideoJob, TERMINAL, aware, save_bytes, storage_path,
+                              utcnow, MAX_AUDIO_UPLOAD, reference_audio_frames)
 from .db import SessionLocal
 from . import h3_billing
 
@@ -70,7 +72,7 @@ class H3Queue:
             job.heartbeat_at = utcnow()
             job.lease_expires_at = utcnow() + timedelta(seconds=self.lease_seconds)
             db.commit()
-            return {"id": job.id, "token": job.attempt_token, "spec": dict(job.spec), "fresh": fresh,
+            return {"id": job.id, "user_id": job.user_id, "token": job.attempt_token, "spec": dict(job.spec), "fresh": fresh,
                     "elapsed": max(0, (utcnow() - aware(job.started_at)).total_seconds()) if job.started_at else 0}
 
     def _locked(self, db, handle):
@@ -163,9 +165,13 @@ class H3Queue:
             return False
         start = self.monotonic()
         if handle["fresh"]:
+            audio_id = handle["spec"].get("reference_audio_asset_id")
             with self.sessions() as db:
                 asset = db.get(CloudVideoAsset, handle["spec"]["reference_image_asset_id"])
                 key = asset.storage_key if asset else None
+                audio = db.get(CloudVideoAsset, audio_id) if audio_id else None
+                audio_key = audio.storage_key if audio and audio.kind == "audio" and audio.user_id == handle["user_id"] else None
+                audio_hash = audio.sha256 if audio_key else None
             try:
                 data = storage_path(key).read_bytes() if key else None
                 if not data:
@@ -173,9 +179,24 @@ class H3Queue:
             except (OSError, ValueError):
                 self._finish(handle, "failed", error_code="REFERENCE_UNAVAILABLE", error_message="参考图片不可用，请重新上传")
                 return True
+            payload = {"spec": handle["spec"], "image_b64": base64.b64encode(data).decode("ascii")}
+            if audio_id:
+                try:
+                    if not audio_key:
+                        raise ValueError
+                    with storage_path(audio_key).open("rb") as stream:
+                        wav = stream.read(MAX_AUDIO_UPLOAD + 1)
+                    if (hashlib.sha256(wav).hexdigest() != audio_hash
+                            or reference_audio_frames(wav) > round(handle["spec"]["duration_seconds"] * 48000)):
+                        raise ValueError
+                except (HTTPException, OSError, ValueError):
+                    self._finish(handle, "failed", error_code="REFERENCE_AUDIO_UNAVAILABLE",
+                                 error_message="参考配音不可用，请重新生成本镜")
+                    return True
+                payload["audio_b64"] = base64.b64encode(wav).decode("ascii")
             # Check cancellation immediately before the one permitted submit.
             if self._heartbeat(handle) != "cancelling":
-                response = self._rpc("submit", handle, spec=handle["spec"], image_b64=base64.b64encode(data).decode("ascii"))
+                response = self._rpc("submit", handle, **payload)
                 prompt = response.get("prompt_id")
                 if prompt:
                     self._heartbeat(handle, remote_prompt_id=str(prompt)[:128])

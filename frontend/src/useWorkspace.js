@@ -4780,7 +4780,7 @@ function guidedVisualParameters() {
     ...(form.dynamic_video ? { dynamic_text_mode: form.dynamic_text_mode } : {}),
     presenter_mode: Boolean(form.dynamic_video&&form.presenter_mode),
     presenter_reference_id: form.presenter_reference_id||'',
-    ...(form.dynamic_video ? { video_generation_backend: form.video_generation_backend, comfyui_profile_id: form.comfyui_profile_id, comfyui_h3_prompt_agent: form.comfyui_h3_prompt_agent, comfyui_reference_audio: form.comfyui_h3_prompt_agent ? false : form.comfyui_reference_audio } : {}),
+    ...(form.dynamic_video ? { video_generation_backend: form.video_generation_backend, comfyui_profile_id: form.comfyui_profile_id, comfyui_h3_prompt_agent: form.comfyui_h3_prompt_agent, comfyui_reference_audio: form.video_generation_backend === 'cloud_h3' || !form.comfyui_h3_prompt_agent ? form.comfyui_reference_audio : false } : {}),
     scene_references_enabled: form.scene_references_enabled,
     auto_split_long_text: form.auto_split_long_text,
     split_text_threshold: form.split_text_threshold,

@@ -1,10 +1,12 @@
 import base64
 import importlib.util
+import io
 import json
 import sys
 import tempfile
 import types
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import Mock,patch
 
@@ -13,6 +15,24 @@ with patch.dict(sys.modules,{'fcntl':types.SimpleNamespace()}):
     agent=importlib.util.module_from_spec(spec);spec.loader.exec_module(agent)
 
 class NodeSafetyTests(unittest.TestCase):
+    def test_reference_narration_uses_independent_audio_input(self):
+        buffer = io.BytesIO()
+        with wave.open(buffer, 'wb') as wav:
+            wav.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
+            wav.writeframes(b'\x00\x00' * 4800)
+        raw = buffer.getvalue()
+        filename = 'h3job_' + 'a' * 32
+        graph = {'181': {'class_type': 'MiniMaxH3ReferenceToVideo', 'inputs': {'audio_vae': ['120', 0]}}}
+        with tempfile.TemporaryDirectory() as root, patch.object(agent, 'ROOT', Path(root)):
+            (Path(root) / 'input').mkdir()
+            with self.assertRaisesRegex(ValueError, 'INVALID_WAV'):
+                agent.attach_reference_audio(graph, filename, base64.b64encode(raw).decode(), 0.05)
+            self.assertEqual(list((Path(root) / 'input').iterdir()), [])
+            agent.attach_reference_audio(graph, filename, base64.b64encode(raw).decode(), 1)
+            self.assertEqual((Path(root) / 'input' / (filename + '.wav')).read_bytes(), raw)
+        self.assertEqual(graph['181']['inputs']['ref_audios.ref_audio_0'], ['ocv_reference_audio', 0])
+        self.assertEqual(graph['ocv_reference_audio']['class_type'], 'LoadAudio')
+
     def test_phase_lock_timeout_never_enters_operation_or_unlocks_other_owner(self):
         flock=Mock(side_effect=BlockingIOError())
         api=types.SimpleNamespace(flock=flock,LOCK_EX=2,LOCK_NB=4,LOCK_UN=8)

@@ -93,7 +93,8 @@ def accept_quote(saved, quote, spec):
     except (KeyError, TypeError, ValueError, ArithmeticError):
         raise ValueError('集群 H3 报价不符合服务端费率，本次未提交，请刷新价格') from None
     normalized=quote.get('normalized_spec',quote.get('spec',spec))
-    if any(normalized.get(key)!=spec[key] for key in ('prompt','reference_image_asset_id','width','height','duration_seconds','seed')):
+    fields = ('prompt', 'reference_image_asset_id', 'reference_audio_asset_id', 'width', 'height', 'duration_seconds', 'seed')
+    if any(normalized.get(key) != spec.get(key) for key in fields):
         raise ValueError('云端报价更改了生成参数，本次未提交，请刷新配置')
     saved.update(spec=spec,quote_id=quote['quote_id'],normalized_spec=normalized)
 
@@ -128,6 +129,13 @@ def workflow(capabilities):
     if not result or result.get('available', capabilities.get('available', False)) is not True:
         raise ValueError('集群 H3 暂不可用，请稍后刷新')
     return result
+
+
+def cloud_audio_policy(record, shot):
+    from .presenter_mode import audio_policy
+
+    # H3 can receive reference audio while the prompt agent is enabled.
+    return audio_policy(record.get('creation_parameters', {}), shot, False, record.get('references', []))
 
 
 def dimensions_for(capabilities, options, ratio, seconds=14):
@@ -246,9 +254,11 @@ def generate_cloud(identity, data, user_id):
                     continue
                 validate_duration(shot, workflow(capabilities))
                 selected, dimensions = dimensions_for(capabilities, options, record['settings'].get('ratio','16:9'), shot['generation_duration'])
-                from .presenter_mode import audio_policy
-                if audio_policy(record.get('creation_parameters',{}), shot, options['h3_prompt_agent'], record.get('references',[]))[0]:
-                    raise ValueError('集群 H3 测试阶段暂不支持参考音频或对口型，请关闭此功能')
+                if cloud_audio_policy(record, shot)[0]:
+                    if selected.get('audio_supported', capabilities.get('audio_supported')) is not True:
+                        raise ValueError('当前集群 H3 暂未开启参考音频，请联系管理员')
+                    if not vg._asset(path, record.get('audio') or 'assets/audio.wav').is_file():
+                        raise ValueError('项目缺少已确认配音，请先完成配音或上传已有配音')
                 resolved[shot['id']] = (options, selected, dimensions)
         except ValueError as exc:
             raise HTTPException(409,str(exc)) from exc
@@ -290,17 +300,31 @@ def _worker(path,user_id,identities,resolved,event):
             saved=shot.get('video_request') or {}
             if not saved or shot.get('video_terminal'):
                 prompt=shot['video_prompt']
+                reference_audio, lipsync = cloud_audio_policy(record, shot)
+                if reference_audio:
+                    from .presenter_mode import spoken_text
+                    prompt = vg._prompt_with_reference_audio(prompt, lipsync=lipsync)
+                    if lipsync and spoken_text(shot).strip():
+                        prompt += '\n【仅用于发音，不可上屏的台词】\n' + spoken_text(shot)
+                    shot['video_prompt'] = prompt
+                    voice = vg._asset(path, record.get('audio') or 'assets/audio.wav')
+                    digest = hashlib.sha256()
+                    with voice.open('rb') as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                            digest.update(chunk)
+                    shot['reference_audio_digest'] = digest.hexdigest()
                 if options['h3_prompt_agent']:
                     stage='H3 提示词转换（语言模型）'
                     update(identity,video_progress_message='正在转换 H3 提示词（语言模型），尚未提交视频任务')
                     with studio.project_language_scope(user_id,studio.planning_parameters(record)):
                         prompt,_=vg.convert_for_h3(shot,int(shot['generation_duration']),image_path=studio._storyboard_image_path(path,shot),
+                            reference_audio=reference_audio, lipsync=lipsync,
                             project_default_style=(record.get('creation_parameters') or {}).get('visual_style_prompt') or '')
                 if event.is_set(): break
                 stage='本地请求准备'
                 with studio.LOCK:
                     record=studio.read(path);live=studio._find_shot(record,identity)
-                    vg._freeze_local_request(path,record,live,'h3-fast',prompt=prompt,prompt_format='h3_ref2va' if options['h3_prompt_agent'] else 'generic',dimensions=dimensions,resolution=options['resolution'])
+                    vg._freeze_local_request(path,record,live,'h3-fast',prompt=prompt,prompt_format='h3_ref2va' if options['h3_prompt_agent'] else 'generic',dimensions=dimensions,resolution=options['resolution'],include_reference_audio=reference_audio)
                     saved=live['video_request'];saved.update(backend='cloud_h3',seed=int(saved['seed']) % (2**32),client_job_id='ocv-h3-'+uuid.uuid4().hex,workflow_revision=selected['workflow_revision'],model=selected.get('model','minimax-h3'))
                     live.update(video_backend='cloud_h3',video_terminal=False,video_resume_available=True,video_execution_started=False,video_not_submitted=True,video_status='running')
                     request_file=vg._asset(path,live['video']).parent/'request.json'
@@ -328,6 +352,10 @@ def _worker(path,user_id,identities,resolved,event):
                     stage='参考图上传'
                     asset=client.video_asset(vg._asset(path,saved['reference_files'][0]))
                     spec=dict(prompt=saved['prompt'],reference_image_asset_id=asset['asset_id'],width=saved['width'],height=saved['height'],duration_seconds=saved['duration'],seed=saved['seed'])
+                    if saved.get('reference_audio_file'):
+                        stage='本镜参考配音上传'
+                        audio = client.video_asset(vg._asset(path, saved['reference_audio_file']), kind='audio')
+                        spec['reference_audio_asset_id'] = audio['asset_id']
                     stage='集群报价核对'
                     quote=client.video_quote(spec)
                     accept_quote(saved,quote,spec)

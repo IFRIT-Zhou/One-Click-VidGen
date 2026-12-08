@@ -1295,7 +1295,7 @@ def edit_project_settings(identity: str, data: ProjectSettingsEdit, request: Req
         if data.presenter_mode and not presenter_config({**parameters, 'presenter_mode': True, 'presenter_reference_id': data.presenter_reference_id}, record['references']):
             raise HTTPException(400, '请选择项目中的讲解员参考图')
         effective_reference_audio = bool(data.comfyui_reference_audio and
-                                         not data.comfyui_h3_prompt_agent)
+                                         (data.video_generation_backend == 'cloud_h3' or not data.comfyui_h3_prompt_agent))
         if data.video_generation_backend == 'comfyui':
             from .comfyui_bridge import video_profile
             try:
@@ -1382,8 +1382,8 @@ def edit_project_settings(identity: str, data: ProjectSettingsEdit, request: Req
             parameters.pop('image_profile_snapshot', None)
             if image_snapshot is not None:
                 parameters['image_profile_snapshot'] = image_snapshot
-        # H3 uses OCV's final narration only during export. Stale values from
-        # an older audio-enabled profile must not require an audio node.
+        # Cluster H3 supports narration with prompt conversion. Retain the local
+        # workflow's existing mapping requirements.
         parameters['comfyui_reference_audio'] = effective_reference_audio
         from .presenter_mode import presenter_config
         record.setdefault('context', {}).setdefault('video_direction', {})['presenter'] = presenter_config(parameters, record.get('references', []))
