@@ -62,7 +62,9 @@ def _normalize_speech_turns(value, source_text):
     return normalize_turns(value, source_text)
 
 
-def normalize_shots(raw, scenes, reference_ids=(), *, max_duration=15):
+def normalize_shots(raw, scenes, reference_ids=(), *, max_duration=None):
+    if max_duration is None:
+        max_duration = max_video_duration()
     if not isinstance(raw, list) or not raw:
         raise ValueError('镜头列表不能为空')
     ordered = [s['slide_id'] for s in scenes]
@@ -186,7 +188,7 @@ def normalize_shots(raw, scenes, reference_ids=(), *, max_duration=15):
     return result
 
 
-def edit_structure(shots, scenes, action, index, boundary=None, reference_ids=()):
+def edit_structure(shots, scenes, action, index, boundary=None, reference_ids=(), *, max_duration=None):
     rows = copy.deepcopy(shots)
     def invalidate_phase_design(row):
         # A manual intent scoped to the old subtitle range is not an instruction
@@ -227,7 +229,7 @@ def edit_structure(shots, scenes, action, index, boundary=None, reference_ids=()
         if type(boundary) is not int or not 0 < boundary < len(ids):
             raise ValueError('请选择相邻两镜之间的字幕边界，两边都必须保留字幕')
         if boundary == len(rows[index]['slide_ids']):
-            return normalize_shots(rows, scenes, reference_ids)
+            return normalize_shots(rows, scenes, reference_ids, max_duration=max_duration)
         for position in (index, index + 1):
             remember(rows[position], shots[position])
             invalidate_phase_design(rows[position])
@@ -258,11 +260,13 @@ def edit_structure(shots, scenes, action, index, boundary=None, reference_ids=()
         rows.insert(index + 1, following)
     else:
         raise ValueError('未知操作')
-    return normalize_shots(rows, scenes, reference_ids)
+    return normalize_shots(rows, scenes, reference_ids, max_duration=max_duration)
 
 
-def enforce_opening_motion(shots, count=2, *, max_duration=15):
+def enforce_opening_motion(shots, count=2, *, max_duration=None):
     """Keep the opening visually active when its subtitle timing can be generated."""
+    if max_duration is None:
+        max_duration = max_video_duration()
     result = copy.deepcopy(shots)
     for shot in result[:max(0, int(count))]:
         if generation_duration(shot.get('duration')) <= max_duration:
@@ -271,6 +275,30 @@ def enforce_opening_motion(shots, count=2, *, max_duration=15):
             shot['kind'] = 'video'
             shot['generation_duration'] = generation_duration(shot['duration'])
             shot['warning'] = ''
+    return result
+
+
+def _motion_inputs(shots, pending, completed_ids):
+    """Read the timeline, not the filtered batch. Never persist neighbor hints."""
+    positions = {shot['id']: i for i, shot in enumerate(shots)}
+    result = []
+    for shot in pending:
+        i = positions[shot['id']]
+        boundary = {}
+        if i:
+            prev = shots[i - 1]
+            lines = prev.get('source_subtitles') or []
+            if lines:
+                boundary['previous_line'] = str(lines[-1].get('text') or '')[-160:]
+            if prev['kind'] == 'video' and prev['id'] in completed_ids:
+                beats = (prev.get('motion_plan') or {}).get('beats') or []
+                if beats:
+                    boundary['previous_end'] = beats[-1]['action'][-240:]
+        if i + 1 < len(shots):
+            lines = shots[i + 1].get('source_subtitles') or []
+            if lines:
+                boundary['next_line'] = str(lines[0].get('text') or '')[:160]
+        result.append(dict(shot, motion_boundary=boundary) if boundary else shot)
     return result
 
 
@@ -289,7 +317,7 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
     if parameters.get('presenter_mode') and not presenter_config(parameters, references):
         raise ValueError('讲解员模式已开启，请先选择有效的人物参考图')
     from story_agents import AGENT0_SYSTEM_PROMPT, create_story_context
-    from .video_agents import (audit_storyboard, design_core_images, direct_motion, plan_groups,
+    from .video_agents import (_PlanJSONError, audit_storyboard, design_core_images, direct_motion, plan_groups,
                                write_image_prompts, write_video_prompts)
     fingerprint = planning_fingerprint(scenes, style, characters, world, references, parameters)
     state = copy.deepcopy(resume_state) if isinstance(resume_state, dict) and (
@@ -341,8 +369,8 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
     if state.get('shots'):
         saved = normalize_shots(state['shots'], scenes, [r['id'] for r in references], max_duration=max_duration)
         if any(shot['kind'] == 'video' and shot['generation_duration'] > max_duration for shot in saved):
-            # Older/manual plans can carry 15/30-second groups into the 10-second
-            # cloud route. Resume must repair before reusing completed designs.
+            # The saved groups may predate the current planning limit. Repair
+            # them on subtitle boundaries before reusing completed designs.
             from .video_agents import ask_json
             from .video_group_repair import repair_groups
             progress(f'保存的分镜超出当前通道 {max_duration} 秒上限，先沿字幕边界修订；配音与字幕不变。')
@@ -397,6 +425,14 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
         return [shot for shot in batch if shot['id'] not in done]
     def mark_complete(batch, phase):
         completed[phase] = sorted(set(completed.get(phase, [])) | {shot['id'] for shot in batch})
+    def request_stage(stage, targets, fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except _PlanJSONError as exc:
+            ids = {s['id'] for s in targets}
+            numbers = '、'.join(f'{i:02d}' for i, s in enumerate(shots, 1) if s['id'] in ids)
+            raise ValueError(f'第 {numbers} 镜{stage}未完成：{exc}已保留之前的进度，'
+                             '请点击“继续未完成规划”，无需重新规划全部镜头。') from exc
     def preserve(stage, batch=None, offset=0):
         if batch is not None:
             shots[offset:offset+len(batch)] = batch
@@ -486,7 +522,9 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
         needed = pending([shot for shot in ready if shot['kind'] == 'video'], 'motion')
         if needed:
             progress(f'Agent 3：展开动作与反应、核对单图素材 {offset+1}～{offset+len(batch)}')
-            updates = {row['id']: row for row in direct_motion(context, needed, references)}
+            motion_inputs = _motion_inputs(shots, needed, completed.get('motion', []))
+            motions = request_stage('动作设计', needed, direct_motion, context, motion_inputs, references)
+            updates = {row['id']: row for row in motions}
             for shot in needed:
                 update = updates[shot['id']]
                 shot['motion_plan'] = normalize_motion_plan(update.get('motion_plan'))
@@ -510,7 +548,7 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
         needed = pending(ready, 'image')
         if needed:
             progress(f'Agent 4：定稿单张核心分镜图提示词 {offset+1}～{offset+len(batch)}')
-            image_rows = write_image_prompts(context, style, needed, references,
+            image_rows = request_stage('核心图提示词定稿', needed, write_image_prompts, context, style, needed, references,
                 on_draft=lambda rows: accept_prompts(rows, 'image_prompt', f'图像提示词草案 {offset+1}～{offset+len(batch)}'))
             mark_complete(needed, 'image')
             accept_prompts(image_rows, 'image_prompt', f'图像提示词定稿 {offset+1}～{offset+len(batch)}')
@@ -519,7 +557,7 @@ def plan_storyboard(scenes, style, characters, world, references, progress, para
         needed = pending([shot for shot in ready if shot['kind'] == 'video'], 'video')
         if needed:
             progress(f'Agent 5：定稿视频提示词 {offset+1}～{offset+len(batch)}')
-            video_rows = write_video_prompts(context, needed, references,
+            video_rows = request_stage('视频提示词定稿', needed, write_video_prompts, context, needed, references,
                 on_draft=lambda rows: accept_prompts(rows, 'video_prompt', f'视频提示词草案 {offset+1}～{offset+len(batch)}'))
             mark_complete(needed, 'video')
             accept_prompts(video_rows, 'video_prompt', f'视频提示词定稿 {offset+1}～{offset+len(batch)}')

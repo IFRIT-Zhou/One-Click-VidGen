@@ -32,6 +32,16 @@ def image_row(identity='a', scene='工作台上的机器，开关处于关闭位
 
 
 class VideoTextHandoffTests(unittest.TestCase):
+    def test_director_reports_stage_and_limit_without_dropping_labels(self):
+        shot = make_shot()
+        broken = copy.deepcopy(shot['motion_plan'])
+        broken['beats'][0]['texts'] *= 5
+        ask = Mock(side_effect=[{'shots':[dict(id='a', motion_plan=broken)]},
+                                {'shots':[dict(id='a', motion_plan=shot['motion_plan'])]}])
+        direct_motion({}, [shot], [], ask=ask)
+        self.assertRegex(ask.call_args.args[1]['validation_errors'][0], '阶段 1 .*收到 5 条，最多 4 条')
+        self.assertEqual(len(broken['beats'][0]['texts']), 5)
+
     def test_grouped_labels_and_floating_words_detected(self):
         self.assertEqual(explicit_visible_texts('说明框显示“准备”、“启动”。'), ['准备', '启动'])
         self.assertEqual(explicit_visible_texts('“准备”消失，浮现“启动”两个大字。'), ['启动'])
@@ -106,6 +116,20 @@ class VideoTextHandoffTests(unittest.TestCase):
         self.assertNotIn('action', prepared[0])
         self.assertEqual(prepared[0]['visual_description'], shot['motion_plan']['reference_visual'])
         self.assertEqual(prepared[1], static)
+
+    def test_image_finalizer_uses_chosen_later_scene_without_reversing_the_video(self):
+        shot = make_shot()
+        plan = shot['motion_plan']
+        plan.update(reference_beat=2, reference_visual='启动后的机器，面板绿灯常亮。')
+        original = copy.deepcopy(shot)
+        ask = Mock(return_value={'shots': [image_row(scene=plan['reference_visual'])]})
+        write_image_prompts(CONTEXT, '写实', [shot], [], ask=ask)
+        system, payload = ask.call_args.args
+        core, = payload['shots']
+        self.assertEqual(core['visual_description'], plan['reference_visual'])
+        self.assertNotIn('beats', core['motion_plan'])
+        self.assertIn('不必倒推成开场', system)
+        self.assertEqual(shot, original)
 
     def test_retry_only_failed_shot_and_keep_successful_neighbor(self):
         good = image_row('a')

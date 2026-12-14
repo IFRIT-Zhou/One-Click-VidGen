@@ -48,6 +48,22 @@ export const languagePresetRules = [
   { key: 'model', label: '完整模型 ID' },
 ]
 
+// Studio-only variants of an existing personal RH async account, not project routes.
+export const rhLabels = Object.freeze({
+  flare_2_6: 'GPT Image 2.6 Flare',
+  sunburst_2_5: 'GPT Image 2.5 Sunburst',
+})
+export const isRhPreset = model => Object.hasOwn(rhLabels, model)
+const hosts = new Set(['runninghub.cn','www.runninghub.cn','runninghub.ai','www.runninghub.ai'])
+export function isRhProfile(profile) {
+  if (!profile?.configured || profile.protocol !== 'async_task') return false
+  try {
+    const u = new URL(profile.base_url)
+    return u.protocol === 'https:' && !u.port && !u.username && !u.password && !u.search && !u.hash &&
+      hosts.has(u.hostname) && ['', '/openapi/v2'].includes(u.pathname.replace(/\/+$/, ''))
+  } catch { return false }
+}
+
 export function imageProfileRules({ isNew = false, previousBaseUrl = '', hadKeys = false } = {}) {
   return [
     { key: 'name', label: '配置名称' },

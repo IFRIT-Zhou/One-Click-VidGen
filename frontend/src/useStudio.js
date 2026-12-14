@@ -7,6 +7,7 @@ import { taskImagePoolPreference } from './taskImagePool'
 import { imageRouteSelection, serviceImageRouteUpdate } from './projectImageRoute'
 import { followNarration } from './narrationFollow'
 import { resolveStepMode, persistStepMode } from './stepModePreference'
+import { clusterTtsQueueNotice } from './ttsEditorState.js'
 
 // Navigation never cancels a task. A single useWorkspace instance keeps polling.
 export function useStudio(w) {
@@ -204,6 +205,16 @@ export function useStudio(w) {
     try{localStorage.removeItem(storageKey());studioDrafts.value=[];studioDraftsExpanded.value=false}catch{studioError.value='清空草稿失败，请检查浏览器存储。'}
   }
   const studioJob = computed(()=>studioKind.value==='audio'?w.module1Job.value:studioKind.value==='subtitle'?w.subtitleJob.value:w.activeJob.value)
+  const studioTtsQueueNotice = computed(() => clusterTtsQueueNotice(studioJob.value))
+  async function retryStudioClusterTts() {
+    if (studioBusy.value || !studioTtsQueueNotice.value || studioJob.value?.id !== studioProjectId.value) return
+    const id = studioJob.value.id
+    try {
+      await w.resumeGeneration(id)
+    } catch (error) {
+      if (studioProjectId.value === id) studioError.value = error.message || '暂时无法重试，请查看任务日志。'
+    }
+  }
   const studioLiveJobs = computed(()=>w.jobs.value.filter(j=>['queued','running'].includes(j.status)))
   const studioJobs = computed(()=>w.jobs.value)
   watch([studioSearch, studioFilter], ([search, kind]) => {
@@ -287,6 +298,7 @@ export function useStudio(w) {
   watch(()=>[w.form,w.subtitleForm,w.ttsEngine.value],()=>{if(studioPage.value==='new'&&!draftLoading){studioSaveState.value='保存中…';clearTimeout(draftTimer);draftTimer=setTimeout(saveDraft,650)}},{deep:true})
   function goHome(){saveDraft();clearDynamicAudioContext();studioPage.value='home';studioDrawer.value=''}
   function newProject(kind='video',draft=null){
+    w.markVoiceContext?.()  // pending voice uploads/transcriptions belong to the document being left
     const dynamic = kind === 'dynamic' || Boolean(draft?.form?.dynamic_video)
     if(kind==='dynamic')kind='video'
     // Leaving an editor releases its UI locks, not its backend task.
@@ -373,6 +385,7 @@ export function useStudio(w) {
     studioTab.value='配音'
   }
   async function openProject(job, editDynamicAudio=false){
+    w.markVoiceContext?.()
     if(!editDynamicAudio)clearDynamicAudioContext()
     saveDraft();const serial=++openSerial;studioBusy.value=true;studioError.value='';studioDrawer.value='';studioProjectId.value=job.id
     try{
@@ -535,5 +548,5 @@ export function useStudio(w) {
     try{const result=await api.insertVisualTimingPicture(w.visualEditorProjectId.value,item.id,sentence.slide_id);w.visualEditor.value=result;w.hydrateVisualSubtitleDrafts({preserveDirty:false});const added=result.items.find(row=>row.id.startsWith('poster_added_')&&row.slides?.includes(sentence.slide_id));w.visualTimingSelectedId.value=added?.id||item.id;w.visualEditor.value.task={status:'completed',action:'timing_insert',message:'黑色占位画面已加入并选中；现在可以填写提示词重绘、上传参考图或替换本地图片。'}}
     catch(e){w.visualEditor.value.task={status:'failed',action:'timing_insert',message:e.message||'添加画面失败'}}finally{visualPictureInsertBusy.value=false}
   }
-return {rememberStepMode,cancelStudioGuidedWorkflow,narrationList,narrationPlayingIndex,narrationPlayback,canReturnDynamicStoryboard,activeVideoProjectId,pendingVideoImageRoute,imageRouteApplied,serviceImageProfileSaved,studioSceneAssets,codexBridgeAvailable,handoffToCodex,openCodexDraft,openCodexProject,closeServices,openDynamicAudio,enterDynamicStoryboard,editingDynamicAudio,restoreDefaultsOnNewProject,duplicateStudioProject,resetStudioProject,studioDraftsExpanded,visibleStudioDrafts,deleteStudioDraft,clearStudioDrafts,studioPage,studioTab,studioDrawer,studioKind,studioError,studioBusy,studioSearch,studioFilter,studioSentence,studioLogsOpen,studioSaveState,studioDrafts,studioJobs,studioJob,studioLiveJobs,studioTabs,studioSelectedImage,studioSelectedImageIndex,canSelectPreviousImage,canSelectNextImage,selectAdjacentVisualImage,studioAudio,studioVideo,studioTaskLogs,studioReferenceAssets,studioTitle,studioHasRunning,typeOf,typeLabel,goHome,newProject,openProject,launch,changeStudioPage,openLogs,refreshEditorData,reconnectStudio,chooseTab,studioSubtitles,studioSubtitleMessage,exportStudioSubtitles,visualSubtitleSplitDialog,visualPictureInsertBusy,openVisualSubtitleSplit,closeVisualSubtitleSplit,playVisualSubtitleSplitRange,applyVisualSubtitleSplit,insertVisualPicture}
+return {studioTtsQueueNotice,retryStudioClusterTts,rememberStepMode,cancelStudioGuidedWorkflow,narrationList,narrationPlayingIndex,narrationPlayback,canReturnDynamicStoryboard,activeVideoProjectId,pendingVideoImageRoute,imageRouteApplied,serviceImageProfileSaved,studioSceneAssets,codexBridgeAvailable,handoffToCodex,openCodexDraft,openCodexProject,closeServices,openDynamicAudio,enterDynamicStoryboard,editingDynamicAudio,restoreDefaultsOnNewProject,duplicateStudioProject,resetStudioProject,studioDraftsExpanded,visibleStudioDrafts,deleteStudioDraft,clearStudioDrafts,studioPage,studioTab,studioDrawer,studioKind,studioError,studioBusy,studioSearch,studioFilter,studioSentence,studioLogsOpen,studioSaveState,studioDrafts,studioJobs,studioJob,studioLiveJobs,studioTabs,studioSelectedImage,studioSelectedImageIndex,canSelectPreviousImage,canSelectNextImage,selectAdjacentVisualImage,studioAudio,studioVideo,studioTaskLogs,studioReferenceAssets,studioTitle,studioHasRunning,typeOf,typeLabel,goHome,newProject,openProject,launch,changeStudioPage,openLogs,refreshEditorData,reconnectStudio,chooseTab,studioSubtitles,studioSubtitleMessage,exportStudioSubtitles,visualSubtitleSplitDialog,visualPictureInsertBusy,openVisualSubtitleSplit,closeVisualSubtitleSplit,playVisualSubtitleSplitRange,applyVisualSubtitleSplit,insertVisualPicture}
 }

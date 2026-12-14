@@ -6,7 +6,7 @@ import threading
 
 from fastapi import HTTPException
 
-from . import managed_comfyui as engine
+from . import managed_comfyui as engine, local_tela
 from .indextts25_local import load_indextts25_config, REQUIRED_MODEL_FILES
 
 _VERIFY_LOCK = threading.Lock()
@@ -77,25 +77,23 @@ def installation(kind="comfyui", profile_id=""):
                 "profiles": [], "message": "将 OCV 配套 TTS 功能包和模型包都解压到 OCV 根目录。引擎位于 tts，模型位于 models/tts/indextts25，并保留 hf_cache 和 qwen0.6bemo4-merge 子目录。"}
     if kind != "comfyui":
         raise HTTPException(400, "未知模型类型")
-    release, manifest = engine.runtime_info()
-    profiles = engine.builtin_profiles()
+    missing, items = local_tela.inventory()
+    profiles = local_tela.profiles()
+    profile_id = local_tela.canonical(profile_id)
     selected = next((p for p in profiles if p["id"] == profile_id), None)
     if profile_id and not selected:
         raise HTTPException(404, "内置工作流不存在，请刷新工作流列表")
     catalog = engine.read_json(Path(__file__).with_name("model_sources.json"), {})
-    items = engine.model_inventory(manifest)
-    if selected and selected.get("required_models") is not None:
-        items = [x for x in items if x["path"] in selected["required_models"]]
     for item in items:
         item.update(catalog.get(item["name"], {}))
         item["used_by"] = [p["name"] for p in profiles if item["path"] in p.get("required_models", [])]
-    return {"kind": kind, "title": selected["name"] if selected else "内置 ComfyUI 模型",
+    return {"kind": kind, "title": selected["name"] if selected else "内置 Tela 模型",
             "verification": verification_status(),
-            "directory": str(root / "comfyui"), "default_directory": str(root / "comfyui"),
+            "directory": str(local_tela.ROOT / "models/tela"), "default_directory": str(local_tela.ROOT / "models/tela"),
             "items": items, "ready": bool(items) and all(x["ready"] for x in items),
-            "runtime_missing": [] if release else ["内置 ComfyUI 引擎组件"],
+            "runtime_missing": missing,
             "profiles": [{"id": p["id"], "name": p["name"]} for p in profiles],
-            "message": "选择要用的工作流，只需补齐它的模型。下载后保持文件名与目录一致，也可将配套 models 文件夹合并到 OCV 根目录。"}
+            "message": "两档共用同一套权重。将 Tela 0.5.20 放入 runtime/tela（含 bin、assets），权重按下方路径放入 models/tela。仅使用集群或 API 无需安装。"}
 
 
 def open_folder(kind, profile_id="", relative=""):

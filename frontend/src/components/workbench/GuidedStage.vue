@@ -8,7 +8,7 @@ const ws = inject('ocv')
 const ttsRunning = computed(() => ws.ttsEditor?.task?.status === 'running')
 const guided = computed(() => ['video', 'dynamic'].includes(ws.studioKind) && ws.isGuidedWorkflowJob(ws.studioJob) && ws.studioJob?.status !== 'completed')
 const dynamicAudioEdit = computed(() => !!ws.studioJob?.request?.dynamic_video && ws.studioTab === '配音')
-const visible = computed(() => guided.value || dynamicAudioEdit.value)
+const visible = computed(() => !ws.studioTtsQueueNotice && (guided.value || dynamicAudioEdit.value))
 defineExpose({ visible })
 </script>
 

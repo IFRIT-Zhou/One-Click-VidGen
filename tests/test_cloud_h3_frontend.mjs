@@ -8,7 +8,7 @@ const require=createRequire(new URL('../frontend/package.json',import.meta.url))
 const {parse,compileScript}=require('@vue/compiler-sfc')
 const {ref,computed,watch,reactive}=require('vue')
 const studioSource=readFileSync(new URL('../frontend/src/components/VideoStudio.vue',import.meta.url),'utf8')
-const vibeHelpers=['isVibe','usesVideoModel'].map(name=>studioSource.split('\n').find(line=>line.startsWith('const '+name+'='))).join('\n')+'\n'
+const vibeHelpers=['isVibe','usesVideoModel'].map(name=>studioSource.split('\n').find(line=>line.startsWith('const '+name+'='))).join('\n')+'\n'+studioSource.slice(studioSource.indexOf('function videoRecovery('),studioSource.indexOf('const canProcessVideo='))
 function setup(name,props,requestJSON=async()=>({}),emit=()=>{}){
  const source=readFileSync(new URL('../frontend/src/components/'+name,import.meta.url),'utf8')
  const {descriptor}=parse(source)
@@ -18,12 +18,69 @@ function setup(name,props,requestJSON=async()=>({}),emit=()=>{}){
  return component.setup(props,{expose(){},emit})
 }
 
+test('local Tela defaults to 4+2, preserves voice across tiers and never opts into cluster uploads',async()=>{
+ const form=reactive({video_generation_backend:'api',comfyui_profile_id:'',comfyui_reference_audio:false})
+ const state=setup('ComfyUIVideoSelector.vue',{form})
+ state.profiles.value=['ocv-h3-tela-42','ocv-h3-tela-63'].map(id=>({id,kind:'video',engine:'managed',runtime:'tela'}))
+ state.chooseRoute('managed')
+ assert.equal(form.comfyui_profile_id,'ocv-h3-tela-42')
+ form.comfyui_reference_audio=true
+ form.comfyui_profile_id='ocv-h3-tela-63'
+ await require('vue').nextTick()
+ assert.equal(form.comfyui_reference_audio,true)
+ assert.equal(form.comfyui_h3_prompt_agent,true)
+ assert.equal(planningMaximum({...form,dynamic_max_shot_duration:22}),14)
+ state.chooseRoute('cloud_h3')
+ assert.equal(form.comfyui_reference_audio,false)
+})
+
+test('cluster voice is opt-in, remains on with prompt conversion and clears on API switch',async()=>{
+ const form=reactive({video_generation_backend:'comfyui',comfyui_reference_audio:true,comfyui_h3_prompt_agent:false})
+ const state=setup('ComfyUIVideoSelector.vue',{form})
+ state.chooseRoute('cloud_h3')
+ assert.equal(form.comfyui_reference_audio,false)
+ form.comfyui_reference_audio=true
+ await require('vue').nextTick()
+ assert.equal(form.comfyui_h3_prompt_agent,true)
+ assert.equal(form.comfyui_reference_audio,true)
+ state.chooseRoute('cloud_h3')
+ assert.equal(form.comfyui_reference_audio,true)
+ state.chooseRoute('api')
+ await require('vue').nextTick()
+ assert.equal(form.comfyui_reference_audio,false)
+})
+
+test('unknown personal API: switching to H3 is a distinct, quoted, single-shot confirmation',async()=>{
+ const shot={id:'s',kind:'video',video_request:{},video_backend:'api',video_status:'unknown'}
+ const project={value:{id:'p',revision:3,settings:{},shots:[shot]}}
+ const posted=[],prompts=[]
+ let consent=false
+ const code=studioSource.slice(studioSource.indexOf('async function submitVideoBatch('),studioSource.indexOf('const selectedOptions='))
+ const submit=new Function('env', 'with(env){'+code+';return submitVideoBatch}')({
+  usesVideoModel:()=>true,unresolvedApi:()=>true,project,selectedShot:{value:shot},optionsFor:()=>({backend:'cloud_h3'}),
+  normalizedOptions:x=>x,shotConfigured:()=>true,confirmLongApiShots:()=>true,generationSummary:()=>'H3',requestedSeconds:()=>10,
+  requestJSON:async()=>({pricing:{threshold_seconds:10,first_10_seconds_rate:1,additional_seconds_rate:1}}),
+  confirm:m=>{prompts.push(m);return consent},call:async(...args)=>{posted.push(args);return project.value},run:f=>f(),
+  shotOptionDrafts:{value:{}},videoLogsOpen:{value:false},
+ })
+ await submit([shot],{replaceApi:true,automated:true})
+ await submit([shot,shot],{replaceApi:true})
+ assert.equal(prompts.length,0)
+ await submit([shot],{replaceApi:true})
+ assert.equal(posted.length,0)
+ assert.match(prompts[0],/10\.00 元/)
+ assert.match(prompts[0],/不向原视频 API 重发/)
+ consent=true
+ await submit([shot],{replaceApi:true})
+ assert.deepEqual(posted,[['/p/shots/s/replace-api-with-h3','POST',{revision:3,options:{backend:'cloud_h3'}}]])
+})
+
 test('unknown or failed task never displays stale running progress from an interrupted session',()=>{
  const source=readFileSync(new URL('../frontend/src/components/VideoStudio.vue',import.meta.url),'utf8')
  const code=source.slice(source.indexOf('const videoStatusLabel='),source.indexOf('const videoBatchSummary='))
  const {videoTask}=new Function('videoRunning',vibeHelpers+code+'\nreturn {videoTask}')({value:false})
  for(const [status,expected] of [['unknown','状态待核实，请继续查询原任务'],['failed','生成失败'],['stopped','已停止']]){
-  const task=videoTask({kind:'video',video_status:status,video_progress_message:'running',video_error:'集群任务身份已保留'})
+  const task=videoTask({kind:'video',video_status:status,video_progress_message:'running',video_error:'集群任务身份已保留',video_resume_available:true,video_task_id:'h3-job',video_backend:'cloud_h3'})
   assert.equal(task.status,status);assert.equal(task.message,expected)
  }
  assert.equal(videoTask({kind:'video',video_status:'running',video_progress_message:'GPU 正在生成'}).message,'GPU 正在生成')
@@ -40,7 +97,29 @@ test('pre-submit failure shows its preparation error and offers generation, not 
  const button=source.match(/<button v-else-if="canProcessVideo\(selectedShot\)"[^>]*>([^<]+)<\/button>/)[1]
  const label=button.slice(2,-2)
  assert.equal(new Function('selectedShot','videoRunning','selectedLocalVideo','return '+label)(shot,false,false),'重新准备并生成本镜')
- assert.equal(videoTask({...shot,video_not_submitted:false,video_status:'unknown',video_resume_available:true}).message,'状态待核实，请继续查询原任务')
+ assert.equal(videoTask({...shot,video_backend:'cloud_h3',video_request:{client_job_id:'h3-local'},video_not_submitted:false,video_status:'unknown',video_resume_available:true}).message,'可按原请求编号核对并继续集群任务')
+})
+test('unknown submission exposes only recoveries supported by the frozen identity',()=>{
+ const script=studioSource.slice(studioSource.indexOf('const videoStatusLabel='),studioSource.indexOf('const videoBatchSummary='))
+ const guards=['shotRenderLocked','shotAwaitingCheck','canProcessVideo'].map(name=>studioSource.split('\n').find(line=>line.startsWith('const '+name+'='))).join('\n')
+ const {videoTask,shotAwaitingCheck,canProcessVideo,recoveryButton}=new Function('videoRunning',vibeHelpers+script+guards+'\nreturn {videoTask,shotAwaitingCheck,canProcessVideo,recoveryButton}')({value:false})
+ const base={kind:'video',video_status:'unknown',video_resume_available:true,video_request:{backend:'api',client_job_id:'not-a-provider-id'}}
+ for(const shot of [base,{...base,video_task_id:'  '},{...base,video_resume_available:false},{...base,video_backend:'cloud_h3'}]){
+  assert.match(videoTask(shot).message,/没有可查询的任务编号/)
+  assert.equal(videoTask(shot).show_retry_hint,false)
+  assert.equal(shotAwaitingCheck(shot),false);assert.equal(canProcessVideo(shot),false);assert.equal(recoveryButton(shot),'')
+ }
+ const mismatch={...base,video_task_id:'known',video_resume_available:false}
+ assert.match(videoTask(mismatch).message,/已记录任务编号.*无法安全查询/);assert.equal(shotAwaitingCheck(mismatch),false)
+ for(const backend of ['api','cloud_h3','comfyui']){
+  const shot={...base,video_backend:backend,video_request:{backend},video_task_id:'remote-job'}
+  assert.equal(recoveryButton(shot),'继续查询原任务');assert.equal(shotAwaitingCheck(shot),true)
+ }
+ const fresh={...base,video_not_submitted:true}
+ assert.equal(recoveryButton(fresh),'继续生成（尚未提交）');assert.match(videoTask(fresh).message,/尚未提交/);assert.equal(canProcessVideo(fresh),true)
+ assert.equal(recoveryButton({...fresh,video_task_id:'existing'}),'继续查询原任务')
+ assert.match(studioSource,/v-if="selectedShot.kind==='video'&&selectedShot.video_status==='unknown'&&!videoRecovery\(selectedShot\)"[^>]*>[^<]*核对任务记录[^<]*上传本地视频替换/)
+ assert.equal((studioSource.match(/\{\{recoveryButton\(selectedShot\)\}\}/g)||[]).length,2)
 })
 test('unsubmitted H3 failure stays available to Start and generate-unfinished controls',()=>{
  const source=readFileSync(new URL('../frontend/src/components/VideoStudio.vue',import.meta.url),'utf8')

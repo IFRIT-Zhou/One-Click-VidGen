@@ -16,8 +16,8 @@ OCV exposes a local MCP server so AI agents can produce narrated explainer video
 itself with the AI tools installed on the machine — see [AGENTS.md](./AGENTS.md).
 
 2026.10.08 更新：[Codex 制作桥使用指南](plugins/codex_bridge/README.md)、
-[模型安装指引](docs/MODEL_INSTALL_GUIDE.md)、[可选组件目录与安装](docs/OPTIONAL_COMPONENTS.md)、[内置引擎节点目录](comfyui/README.md)。
-内置引擎独立运行环境由组件包提供，普通源码更新不包含运行环境和模型。
+[模型安装指引](docs/MODEL_INSTALL_GUIDE.md)、[可选组件目录与安装](docs/OPTIONAL_COMPONENTS.md)、[本地 Tela 视频](docs/MODEL_INSTALL_GUIDE.md)。
+本地 H3 使用 Tela，默认均衡 4+2，可选高品质 6+3，两档都支持本镜配音。普通源码更新不包含运行环境和模型。旧版用户无需重装整个 OCV，可在「本地 Tela → 模型安装指引」扫描和迁移已有模型，详见[升级与组件制包](docs/TELA_PACKAGING.md)。
 
 ## 两种使用方式
 

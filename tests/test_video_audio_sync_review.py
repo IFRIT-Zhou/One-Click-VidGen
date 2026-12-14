@@ -30,7 +30,8 @@ class AudioSyncReviewTests(unittest.TestCase):
                           context={'summary':'old narration'}, planning_state={'stage':'old'},
                           source_project={'id': 'j'}, logs=[], shots=[
                 dict(id=str(i), slide_ids=[s['slide_id']], start=s['start'], end=s['end'], duration=2,
-                     kind='video', video_status='completed', image_status='completed', video='keep.mp4')
+                     kind='video', video_status='completed', image_status='completed', video='keep.mp4',
+                     h3_prompt_source='cache-'+str(i))
                 for i, s in enumerate(scenes)])
             job = SimpleNamespace(id='j', user_id=1, request={'dynamic_video': True})
             editor = Mock()
@@ -49,6 +50,7 @@ class AudioSyncReviewTests(unittest.TestCase):
             self.assertNotIn('audio_timing_adjustment', second)
             self.assertEqual((first['end'], second['start'], second['end']), (1, 1, 3))
             self.assertEqual(second['video'], 'keep.mp4')
+            self.assertEqual(second['h3_prompt_source'], 'cache-1')
             self.assertEqual(first['source_subtitles'][0]['end'], 1)
             self.assertNotEqual(result['audio'], 'assets/audio.wav')
             self.assertEqual(result['creation_parameters']['script'], '甲\n乙')

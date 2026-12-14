@@ -78,6 +78,8 @@ def _video_targets(arguments, status, queued_only=False):
 
 
 PAID_VIDEO = {'api', 'cloud_h3'}
+# Resume calls are priced from the task they continue (engine, resume_kind), not from the flags alone.
+AGENT_TASK_STATUS = {'ocv_agent_tts_resume': '/api/agent/tools/tts/'}
 LANGUAGE_TASK_OPS = {'ocv_video_plan', 'ocv_video_refresh_prompts', 'ocv_video_auto_split', 'ocv_video_presenter',
                      'ocv_video_vibe_cloud_continue_review', 'ocv_video_vibe_cloud_continue_steps'}
 
@@ -165,6 +167,27 @@ def estimate_units(op, arguments, status):
         return units, '续接沿用原剩余图片额度，按剩余张数计', [path.get('shot_id')] if path.get('shot_id') else []
     if name in LANGUAGE_TASK_OPS:
         return {'language_tasks': 1}, '按 1 次任务计（一次规划可能包含多次模型调用）', [path.get('shot_id')] if path.get('shot_id') else []
+    if name == 'ocv_agent_tts_create':
+        engine = body.get('engine')
+        if engine in {'qwen', 'cluster'}:
+            return {'paid_tts_requests': 1}, f'{engine} 配音 1 次', []
+        return {}, '本机配音，不计费', []
+    if name == 'ocv_agent_video_create':
+        backend = (arguments.get('form') or {}).get('backend')
+        if backend == 'api':
+            return {'paid_video_shots': 1}, '个人视频 API 1 镜', []
+        if backend == 'comfyui':
+            return {}, 'ComfyUI 预设，OCV 不收费', []
+        raise ValueError('backend 只能是 api 或 comfyui')
+    if name == 'ocv_agent_tts_resume':
+        action = tts_resume_action(arguments, status)
+        if action == 'resend_qwen':
+            return {'paid_tts_requests': 1}, '重新合成结果不明的 Qwen 段落，可能重复计费，按 1 次计', []
+        if action == 'cluster_first_submit':
+            return {}, '集群重新投递沿用创建时已计入的 1 次付费配音', []
+        return {}, '继续原任务，已在创建时计入', []
+    if name == 'ocv_agent_video_resume':
+        return {}, '继续原任务，已在创建时计入', []
     if name in SIMPLE_UNITS:
         units, note = SIMPLE_UNITS[name]
         return dict(units), note, [path.get('shot_id')] if path.get('shot_id') else []
@@ -205,8 +228,58 @@ def project_cost(op, arguments, status):
     return text
 
 
-def operation_cost(op, arguments, schema=None):
-    body = arguments.get('body', {})
+def tts_resume_action(arguments, task):
+    """What an ocv_agent_tts_resume call will really do, checked against the task's own engine and
+    resume_kind (the same rules the backend enforces). Raises ValueError on a mismatch, so wording,
+    budget and the engine call can never disagree."""
+    body = arguments.get('body') or {}
+    resend, start = body.get('resend_unknown') is True, body.get('start_generation') is True
+    if resend and start:
+        raise ValueError('resend_unknown（仅 Qwen）和 start_generation（仅集群）不能同时使用')
+    if not isinstance(task, dict) or not task.get('engine'):
+        if resend or start:
+            raise ValueError('无法读取这个配音任务的状态，不能确认重新合成/重新投递的费用；请先 ocv_agent_tts_status')
+        return 'continue'
+    engine, kind = task.get('engine'), task.get('resume_kind')
+    if resend:
+        if engine != 'qwen':
+            raise ValueError(f'resend_unknown 只用于 Qwen 配音；这个任务是 {engine}')
+        return 'resend_qwen'
+    if start:
+        resendable = engine == 'cluster' and (kind == 'first_submit' or (kind == 'lookup' and task.get('cluster_lookup')))
+        if not resendable:
+            raise ValueError(f'start_generation 只用于原单不存在或查不到的集群配音；这个任务是 {engine}（resume_kind={kind}）')
+        return 'cluster_first_submit'
+    if engine == 'cluster' and kind == 'first_submit':
+        raise ValueError('这条集群配音的原单不存在或无法确认，普通继续会被拒绝；征得用户同意后才可传 start_generation=true')
+    return {'query': 'cluster_query', 'lookup': 'cluster_lookup'}.get(kind, 'continue') if engine == 'cluster' else 'continue'
+
+
+def operation_cost(op, arguments, schema=None, task=None):
+    body = arguments.get('body') or {}  # an explicit null body is valid
+    if op.name == 'ocv_agent_tts_create':
+        return {'qwen': '费用：使用你自己的阿里云 Qwen 配音 API，按字数由服务商计费；计入 AI 预算的付费配音 1 次',
+                'cluster': '费用：使用 OCV 集群配音，按字数扣号池积分（每开始的 200 字 0.2 积分，失败或取消时未用部分退回）；计入 AI 预算的付费配音 1 次'}.get(
+                    body.get('engine'), '费用：本机显卡配音，不计费；不写入任何项目')
+    if op.name == 'ocv_agent_video_create':
+        if (arguments.get('form') or {}).get('backend') == 'api':
+            return '费用：使用你自己的视频 API，1 次付费请求，按服务商计费（OCV 不知道单价）；计入 AI 预算的付费动态视频 1 镜；提交后停止不会撤销远端任务'
+        return ('费用：OCV 不收费。图片会发送到所选预设的 ComfyUI：内置引擎在 OCV 这台电脑上运行；'
+                '外部 ComfyUI 可能在别的机器上，若是付费服务由它另计。与项目生成共用同一个 ComfyUI，可能排队；不写入任何项目')
+    if op.name == 'ocv_agent_tts_resume':
+        action = tts_resume_action(arguments, task)
+        if action == 'cluster_first_submit':
+            return ('费用：这条集群配音的原单不存在或无法确认，现在用原请求号重新投递：若原单其实存在只会找回、不会重复扣；'
+                    '否则就是第一次付费提交，按字数扣号池积分。创建时已计入预算，不再重复计入')
+        if action == 'resend_qwen':
+            return '费用：会重新合成“提交后结果不明”的 Qwen 段落，这几段可能被重复计费；其余只继续原任务'
+        return {'cluster_query': '费用：只查询原集群任务并取回结果，不新建付费任务',
+                'cluster_lookup': '费用：只在发单账号的集群任务列表里按原请求号查找原单，找不到也不会新建任务（查不到不代表没有扣费）'}.get(
+                    action, '费用：只继续原任务（Qwen 跳过已完成段落、本机引擎不计费），不重复付费')
+    if op.name == 'ocv_agent_video_resume':
+        if body.get('start_generation') is True:
+            return '费用：这条此前从未提交，现在开始第一次付费生成（创建时已计入预算，不再重复计入）'
+        return '费用：只查询并取回服务商已受理的原任务，不重新提交，不新增费用'
     if op.name == 'ocv_video_vibe_cloud_continue_steps':
         image_notice='不新增图片请求；本任务后续续接也不能重新开启图片授权'
         if body.get('confirm_remaining_images') is True:
@@ -375,7 +448,9 @@ class Adapter:
         self.state = State(state_dir)
         self.upload_roots = tuple(Path(p).resolve(strict=True) for p in upload_roots)
         # OCV's own AI work folders (agent kits): always allowed, they only hold files OCV or the AI made there.
+        # Only the signed-in OCV user's own folder (agent_work/<user id>/) counts; see upload_file.
         self.work_root = (Path(__file__).resolve().parents[3] / 'workspace' / 'agent_work')
+        self.ocv_user_id = None
         self.upload_files = frozenset(Path(p).resolve(strict=True) for p in upload_files)
         self.started_at = time.time()
         if any(not p.is_file() or p.suffix.lower() not in UPLOAD_EXTENSIONS for p in self.upload_files):
@@ -402,6 +477,7 @@ class Adapter:
         if not user or user.get('id') is None:
             raise ValueError('请先登录 OCV；账号模式需提供有效 cookie-file，本地模式自动使用本地用户')
         owner = digest([self.base_url, user['id'], session.get('auth_mode')])
+        self.ocv_user_id = str(user['id'])
         with self.auth_lock:
             cached = self.auth_cache
             fresh = (not refresh and cached and cached[0] == owner
@@ -456,6 +532,11 @@ class Adapter:
 
     def upload_preflight(self, local_path):
         try:
+            try:  # learn the signed-in user so their own OCV work folder is recognised; read-only
+                client, _ = self.connect()
+                client.close()
+            except Exception:  # noqa: BLE001 - without OCV only explicitly authorised paths qualify
+                self.ocv_user_id = None
             file = self.upload_file({'local_path': local_path})
             return {'allowed': True, 'bytes': file.stat().st_size, 'upload_started': False}
         except (OSError, ValueError) as exc:
@@ -505,7 +586,9 @@ class Adapter:
                                      + ', '.join(sorted(managed)) + '；请仅提交 parameters.properties 中的可写字段。')
         errors = sorted(Draft202012Validator(schema).iter_errors(arguments), key=lambda e: str(e.path))
         if errors:
-            raise ValueError('参数不符合 OCV 契约：' + '; '.join(f'{list(e.path)}: {e.message}' for e in errors[:5]))
+            shown = errors[:20]
+            raise ValueError(f'参数不符合 OCV 契约（共 {len(errors)} 处' + ('，仅列前 20 处' if len(errors) > 20 else '') + '）：'
+                             + '; '.join(f'{list(e.path)}: {e.message}' for e in shown))
         for value in arguments.get('path', {}).values():
             if not isinstance(value, (str, int)) or str(value) in {'.', '..'} or re.search(r'[/\\%?#\x00-\x1f]', str(value)):
                 raise ValueError('路径参数包含非法字符')
@@ -524,11 +607,20 @@ class Adapter:
         return path
 
     def upload_file(self, arguments):
-        raw = Path(arguments['local_path'])
+        local = str(arguments['local_path'])
+        if local.startswith('ocv://assets/'):
+            # A file this user downloaded through MCP earlier (e.g. an image-studio result): only their own.
+            file, _mime = self.asset_file(local.removeprefix('ocv://assets/'))
+            if file.suffix.lower() not in UPLOAD_EXTENSIONS or file.stat().st_size > 100 * 1024 * 1024:
+                raise ValueError('不支持该上传文件类型或文件过大')
+            return file
+        raw = Path(local)
         if not raw.is_absolute():
             raise ValueError('上传路径必须是绝对路径')
         file = raw.resolve(strict=True)
-        in_work = self.work_root.exists() and self.work_root.resolve() in file.parents
+        # OCV's AI work folders hold only files OCV or the AI made there, but only the current user's own.
+        own = self.work_root / self.ocv_user_id if self.ocv_user_id and self.ocv_user_id.isdigit() else None
+        in_work = bool(own) and own.exists() and own.resolve() in file.parents
         if file not in self.upload_files and not in_work and not any(root in file.parents for root in self.upload_roots):
             raise ValueError('文件不在用户授权的上传目录内')
         if not file.is_file() or file.suffix.lower() not in UPLOAD_EXTENSIONS:
@@ -655,7 +747,20 @@ class Adapter:
         finally:
             client.close()
 
+    def _agent_task(self, client, op, arguments):
+        """Current state of the standalone tool task a resume refers to (None when unreadable)."""
+        route = AGENT_TASK_STATUS.get(op.name)
+        task_id = (arguments.get('path') or {}).get('task_id')
+        if not route or not task_id:
+            return None
+        try:
+            return client.call('GET', route + quote(str(task_id), safe=''))
+        except Exception:  # noqa: BLE001
+            return None
+
     def cost(self, client, op, arguments, schema=None):
+        if op.name in AGENT_TASK_STATUS:
+            return operation_cost(op, arguments, schema, self._agent_task(client, op, arguments))
         identity = (arguments.get('path') or {}).get('identity')
         if op.name in PROJECT_COST_OPS and identity:
             try:
@@ -676,6 +781,10 @@ class Adapter:
     def _estimate(self, client, op, arguments):
         """(units, note, shots, ok). ok=False when a status-based estimate could not be read."""
         status = None
+        if op.name in AGENT_TASK_STATUS:
+            status = self._agent_task(client, op, arguments)
+            if status is None and (arguments.get('body') or {}).get('resend_unknown') is True:
+                return {}, '', [], False
         if op.name in VIDEO_STATUS_OPS:
             identity = budget_identity(op, arguments)
             status = self._status(client, identity) if identity else None
@@ -879,13 +988,19 @@ class Adapter:
             return {'keys': list(value), 'instruction': '结果仍较大，请使用更具体的 JSON pointer'}
         return {'data': value}
 
-    def asset(self, asset_id):
+    def asset_file(self, asset_id):
+        """A downloaded asset of the signed-in user only (no size limit; used for full-file transfer)."""
         client, owner = self.connect()
         client.close()
         item = self.state.asset(owner, asset_id)
         path = Path(item['filename']).resolve()
         if self.state.folder / 'assets' / owner not in path.parents or not path.is_file():
             raise ValueError('素材不可用或路径无效')
-        if path.stat().st_size > 8 * 1024 * 1024:
-            raise ValueError('内联预览上限 8 MB，请通过下载回执中的本地文件预览')
         return path, item['mime']
+
+    def asset(self, asset_id):
+        path, mime = self.asset_file(asset_id)
+        if path.stat().st_size > 8 * 1024 * 1024:
+            raise ValueError('内联预览上限 8 MB。与 OCV 在同一台电脑时直接用下载回执里的 path；'
+                             '通过 HTTP 连接时 GET <MCP 地址去掉 /mcp>/assets/<asset_id>（同一个 Bearer 令牌）取回完整文件')
+        return path, mime

@@ -264,6 +264,9 @@ class RunningHubVideoProvider:
                 (code not in (None, "", 0, "0", 200, "200") and message != "未返回任务身份") or
                 (400 <= response.status_code < 500 and response.status_code not in {408, 425, 429})))
             if rejected:
+                if message.strip() == "APIKEY_USER_NOT_FOUND" or code == "APIKEY_USER_NOT_FOUND":
+                    message = ("服务商未识别当前视频 API Key。请到「接口与服务 → 视频接口」核对"
+                               "接口地址和所用账号的 Key 是否配套。（APIKEY_USER_NOT_FOUND）")
                 raise DynamicVideoTaskFailed(f"视频提交被明确拒绝（HTTP {response.status_code}）：{message}",
                                              status=status or "REJECTED")
             raise DynamicVideoTaskUnknown(f"视频提交结果无法确认（HTTP {response.status_code}）：{message}")
@@ -383,11 +386,21 @@ class RunningHubVideoProvider:
                 _atomic_json(state_path, state)
                 raise
             except Exception as exc:
+                if state["paid_submission_started"] is False:
+                    message = "视频 API 提交前准备失败，本次未发起付费生成。请检查参考图或切换本镜生成方式。"
+                    state.update(status="FAILED", terminal=True, error=message, submit_response_lost=False)
+                    _atomic_json(state_path, state)
+                    raise DynamicVideoTaskFailed(message) from exc
                 state.update(status="UNKNOWN", last_error=str(exc).replace(self.api_key, "[redacted]"),
                              submit_response_lost=True)
                 _atomic_json(state_path, state)
+                # Only include a class of failure here: exceptions may contain signed
+                # URLs or echoed request data. This text also reaches diagnostic logs.
+                reason = ("视频接口请求超时。" if isinstance(exc, requests.Timeout) else
+                          "与视频接口的连接异常。" if isinstance(exc, requests.ConnectionError) else
+                          "未收到可识别的任务编号。" if isinstance(exc, DynamicVideoTaskUnknown) else "")
                 raise DynamicVideoTaskUnknown(
-                    "付费提交结果未能确认，已冻结此镜头任务；禁止自动再次提交") from exc
+                    reason + "付费提交结果未能确认，已冻结此镜头任务；禁止自动再次提交") from exc
             state.update(submitted)
             _atomic_json(state_path, state)
             task_id = state["task_id"]

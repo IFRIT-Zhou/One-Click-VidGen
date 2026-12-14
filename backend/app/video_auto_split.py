@@ -1,12 +1,9 @@
 """Bounded, transactional local shot splitting; never generates media."""
 import copy
-from .video_duration_limits import generation_duration, max_video_duration
+from .video_duration_limits import generation_duration, max_request_duration, max_video_duration
 from .video_group_repair import validate_group_structure
 from .video_split_agent import plan_split_groups
 from .video_plan import normalize_shots
-
-MAX_REQUEST_SECONDS = 14
-
 
 def _model_shot(row):
     return row.get('kind') == 'video' and not row.get('vibe_reserved') and (row.get('video_request') or {}).get('backend') != 'vibe'
@@ -23,7 +20,10 @@ def split_limit(record, shot_id, neighbors=False):
     limits = []
     for row in rows[first:last]:
         backend = (row.get('video_generation_options') or {}).get('backend') or parameters.get('video_generation_backend', 'api')
-        limits.append(MAX_REQUEST_SECONDS if backend == 'cloud_h3' else max_video_duration({**parameters, 'video_generation_backend': backend}))
+        route = {**parameters, 'video_generation_backend': backend}
+        # This operation repairs an actual request, even for mixed-route projects
+        # whose planning preference deliberately exceeds the execution cap.
+        limits.append(max_request_duration(route) or max_video_duration(route))
     return min(limits)
 
 

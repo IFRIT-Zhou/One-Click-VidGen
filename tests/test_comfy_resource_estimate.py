@@ -27,6 +27,11 @@ class ResourceEstimateTests(unittest.TestCase):
         with patch.object(bridge.subprocess, "run", side_effect=OSError("missing")):
             self.assertIsNone(bridge._available_resources()["vram_free_gb"])
 
+    def test_tela_estimate_uses_engine_frame_count_only_for_tela(self):
+        profile = bridge.local_tela.profiles()[0]
+        self.assertEqual(bridge._resource_estimate(profile, "16:9", "", 10, self.available)["frames"], 243)
+        self.assertEqual(bridge._resource_estimate(self.profile, "16:9", "", 10, self.available)["frames"], 240)
+
 
 if __name__ == "__main__":
     unittest.main()

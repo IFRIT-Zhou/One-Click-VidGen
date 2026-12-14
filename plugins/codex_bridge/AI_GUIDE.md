@@ -99,7 +99,7 @@ MCP 首次接手的最短流程：
 
 用户在对话里的话优先于设置：说“可以/继续”就算通过当前节点；说“这次直接做完”只对本次生效。用户表达长期习惯（如“以后直接出片”“每步都给我看”）时，用 `ocv_agent_preferences_save` 保存，写用户原意；不要自己替用户选择，更不要为了省事改成 autopilot。这是给你的工作约定，OCV 不会强行拦截；真正的花费上限是用户在界面设定的 AI 预算。
 
-**AI 预算（不分项目）。** 用户可以在 OCV「AI 助手」页面设定 AI 通过 MCP 提交收费生成的上限：每天上限（每天 0 点清零）和累计上限，类别为出图张数（总）、其中 Vibe 动效出图张数（同时计入总数）、付费动态视频镜头数（本机 ComfyUI 不计）、规划/改写任务数、整期制作期数。它对所有项目、图片工作室、图文和动态视频统一生效。`ocv_prepare` 回执的 `ai_budget` 给出本次估算和剩余；可先用 `ocv_agent_budget` 查看。超出时提交返回 `AGENT_BUDGET_EXCEEDED` 且不会发送请求；预算无法核验时收费操作返回 `AGENT_BUDGET_UNAVAILABLE`，同样不发送。遇到时如实告诉用户需要多少、还剩多少，请用户调高或缩小范围，**不要拆成多次小请求绕过预算**，也不要自行修改预算（AI 没有这个权限）。你通过 MCP 做的每次修改和生成都记入 `ocv_agent_activity`（可按 `query.project` 筛选），汇报做了什么、花了多少时以它为准。
+**AI 预算（不分项目）。** 用户可以在 OCV「AI 助手」页面设定 AI 通过 MCP 提交收费生成的上限：每天上限（每天 0 点清零）和累计上限，类别为出图张数（总）、其中 Vibe 动效出图张数（同时计入总数）、付费动态视频镜头数（本地 Tela 和外部工作流不计）、规划/改写任务数、整期制作期数。它对所有项目、图片工作室、图文和动态视频统一生效。`ocv_prepare` 回执的 `ai_budget` 给出本次估算和剩余；可先用 `ocv_agent_budget` 查看。超出时提交返回 `AGENT_BUDGET_EXCEEDED` 且不会发送请求；预算无法核验时收费操作返回 `AGENT_BUDGET_UNAVAILABLE`，同样不发送。遇到时如实告诉用户需要多少、还剩多少，请用户调高或缩小范围，**不要拆成多次小请求绕过预算**，也不要自行修改预算（AI 没有这个权限）。你通过 MCP 做的每次修改和生成都记入 `ocv_agent_activity`（可按 `query.project` 筛选），汇报做了什么、花了多少时以它为准。
 
 `ocv_read` 常返回 `data`；大结果会返回 result_id，使用 `ocv_result` 的 JSON pointer（如 `/shots/0`）和分页。素材下载返回的 MCP 缓存 asset_id 用于 `ocv_preview_asset`，不要把它当成 OCV 上传素材 ID。图片/音频可以内联审核；视频按下载回执交付，不谎称已观看或试听。
 
@@ -119,11 +119,78 @@ MCP 首次接手的最短流程：
 
 配音已完成时先 `ocv_bridge_audio_readiness`；只有 can_import=true 且用户已确认配音时，才用 `ocv_video_from_project` 或 `ocv_bridge_from_audio`。续作只读 `ocv_video_get` / `ocv_bridge_pack`，不要每次 from_audio 重新同步。
 
-规划二选一：由 OCV 的 `ocv_video_plan` 调用模型规划，或由当前 AI 按桥接 schema 编写方案，经 `ocv_bridge_validate`、`ocv_bridge_apply` 导入。后者只适用于无已生成素材的草案；已有素材用局部 patch。不要两套一起跑造成覆盖。
+规划二选一：由 OCV 的 `ocv_video_plan` 调用项目语言模型规划（用户想一键直出时用它），或由你自己写方案（见下节「自己写分镜」），经 `ocv_bridge_validate`、`ocv_bridge_apply` 导入。后者只适用于无已生成素材的草案；已有素材用局部 patch。不要两套一起跑造成覆盖。
 
 首次生图先 `ocv_bridge_images_preflight` 核查阶段、实际渠道、缺图和附图；按当前阶段使用 `ocv_video_review` 或 `ocv_video_images_generate`。核查结果后 `ocv_video_images_confirm`；只对动态镜头设置渠道并 `ocv_video_generate`。确认全部所需动态素材可用后 `ocv_video_export`，再 `ocv_video_export_file` 下载。
 
 `image_review` 的单张/批量重绘才使用 bridge_image_validate/batch_validate 等重绘操作；其他阶段返回 INVALID_STAGE 时按 next_action 推进，不把它当“正在忙”一直等。
+
+### 单项工具：不建项目，直接拿结果
+
+你在用自己的代码做视频（或者用户自己录了出镜口播），只是某一段缺素材时，不必新建 OCV 项目，直接调用单项工具，拿到文件放进你自己的时间线：
+
+- **配音**：`ocv_agent_tts_voices` 看可用引擎与音色 → `ocv_agent_tts_create`（text、engine 及对应音色字段）→ `ocv_agent_tts_status` 取结果：整段 WAV 的路径 `result.file`、实际时长 `duration`、逐句 `sentences[{text,start,end}]`（句间静音由 `sentence_pause` 控制）。
+  - 挑音色：用户指定了就照用；没指定时按内容从 `ocv_agent_tts_voices` 里选。Qwen 的每个音色都有中文说明（性别、风格、方言），`supports_instructions` 表示能否加语气说明；Qwen 只能用这些系统音色。用户自己的声音用 `indextts25` 或 `drama3`。这两个引擎优先用 `recommended` 里的 OCV 推荐音色（男中音解说、气泡音男解说、温柔女声、可爱女声，写成 `ocv:…`）；不填音色时默认男中音解说。
+  - `indextts25`/`drama3` 用本机显卡、不计费，一次跑一条，其余排队。`drama3` 需要参考音频里说的原话：知道就填 `drama3_reference_text`，不填时 OCV 用本机语音识别自动听写（不花钱，同一段音频只识别一次，结果在状态的 `drama3_reference_text_used`）。
+  - `qwen`（个人阿里云 API，按字数）和 `cluster`（号池积分，每开始的 200 字 0.2 积分）计费，计入 AI 预算的“付费配音”，提交前按用户的工作方式确认。`cluster` 单次最多 20 句，更长请分批。超出限制会在受理前直接拒绝，不收费。
+  - 用户自己的音色：先 `ocv_upload` 上传，再把上传回执里的 `id` 写成 `tts_voice_id: "upload:<id>"`（不是原文件名）。
+  - 当 `resume_available` 为 true 时，先看 `resume_kind`，再用 `ocv_agent_tts_resume`。即使状态是 `stopped`，也不能据此推断云端已取消或未扣费。
+    - 集群配音创建时就绑定账号和服务地址。换号不会把运行中的任务转给新账号；要继续或取消已中断的任务，先切回原账号、恢复原服务地址。
+    - `query`：只查询原单并取回音频。`lookup`：发过请求但没拿到单号，普通继续只按原请求号查找，可以反复查，不会建单。查不到不代表没有扣费。
+    - `first_submit`（还没提交或集群明确拒单），或 `lookup` 已查过但 `cluster_lookup` 非空：只有用户同意可能产生费用，才能传 `start_generation: true`，沿用原请求号投递，不另建任务。集群确认失败、取消或过期后不能继续。
+    - `continue`：本机重新合成，Qwen 跳过已完成段落。Qwen 的 `unknown` 表示提交结果不明或已合成但音频链接失效，可能已计费；只有用户同意可能重复计费后，才传 `resend_unknown: true` 重做这些段落。
+- **出图与透明素材**：`ocv_image_studio_create`（图片工作室）可直接出图；用户配置了 RunningHub 个人 API 时可选 GPT Image 2.5/2.6 并要求透明背景 PNG，适合小人、图标等叠加素材。抠图用 `ocv_image_studio_layer_matte`。
+- **图生视频**：`ocv_agent_video_options` 看能用哪些方式 → `ocv_agent_video_create`（`local_path` 给一张首帧图：OCV 所在电脑上的路径，或之前下载得到的 `ocv://assets/<asset_id>`，例如图片工作室出的图；form 填 `backend`、`prompt`、`duration`，可选 `ratio`，默认 `auto` 按首帧图选比例）→ `ocv_agent_video_status` 取结果：`result.file`，以及宽、高、时长。两种方式：
+  - `api`：用户自己的视频 API，每次 1 个付费请求，计入 AI 预算的“付费动态视频”。时长为整数秒（至少 4 秒），比例只有 16:9/9:16/4:3/3:4/1:1/21:9。图片按参考图发送，是否严格作为第一帧看 options 的 `image_role`。提交前按用户的工作方式确认。
+  - `comfyui`：用 `takes_image=true` 的预设（`profile_id`），比例任意。OCV 不收费；内置 Tela 使用兼容的 `comfyui` 通道标识，`ocv-h3-tela-42` 均衡（默认）、`ocv-h3-tela-63` 高品质，最长 14 秒，在 OCV 那台电脑上运行，外部 ComfyUI 可能在别处、可能另收费（看 options 的 `where`）。Tela 与项目生成共享本机显卡，会排队。成片只认真正的视频文件，只出预览图或没有输出的工作流会报失败；WebM/MOV 会转成真正的 MP4 并保留声音（`result.has_audio`）。
+  - 提示词只写怎么动（动作、运镜、节奏），外观以首帧图为准。
+  - 状态为 `unknown`、`stopped` 或 `interrupted`（OCV 重启过）时看 `resume_kind`：`query` 用 `ocv_agent_video_resume` 取回服务商已受理的原任务，不会重新付费；`first_submit` 表示首次提交前就停了，继续就是第一次付费生成，征得用户同意后传 `start_generation: true`；为空说明付费提交的结果不明，不要自己新建一条同样的任务，先请用户到服务商后台核对。
+  - `ocv_agent_video_cancel` 只停这一条：Tela 终止对应子进程，外部 ComfyUI 任务只移除或中断它自己，回执里的 `comfyui` 说明是否已确认；个人 API 已受理的远端任务撤销不了，仍可能计费。
+  - 单项 Tela：由调用方先把动作描述转换为 H3 专用稿，不能直接提交一句通用描述。按顺序写六个英文段名加冒号：subject_definitions（用 `<Picture 1>` 指代参考图）、summary、retention_analysis（外观/配色/材质以图为准）、detailed_description（如 `[Shot 1] [00:00-00:05]` 加实际动作与时间顺序）、overall_soundscape、non_diegetic_music。不要使用参考音频标签。OCV 只校验，不额外调用语言模型；不通过时先修改稿件。
+  - 集群 H3 需要报价确认，暂时只能走项目流程。
+- **取文件**：`result.file` 是 OCV 所在电脑上的路径，和 OCV 在同一台电脑时直接用。不在同一台电脑（例如通过 HTTP 连接的 Cindy）时，用 `ocv_agent_tts_audio` / `ocv_agent_video_file` 下载，回执里有 `http_download`：在 MCP 地址去掉 `/mcp` 后接上它，带同一个 Bearer 令牌 GET，就能取回完整文件（`ocv_preview_asset` 只能内联 8 MB 以内）。
+- 生成的文件都在 `workspace/agent_work/<当前用户>/` 下，可以直接再交给其他 OCV 工具使用，无需另行授权上传。
+- **动效请自己做**：让海报、图表动起来（元素出场、运镜、配合旁白节奏）用你自己的代码（Python、FFmpeg、Remotion 等）完成，OCV 不提供单独的“海报动起来”工具。你做不出来的零件找 OCV：透明背景的小人/图标（图片工作室透明 PNG）、抠图（`ocv_image_studio_layer_matte`）、配音（上面的配音工具），以及让一张图自然动起来（上面的图生视频）。在 OCV 视频项目里做动效时，仍可用项目内的 Vibe 与锚定动效（见「自己做动效」与「单镜 Vibe」）。
+
+### 自己写分镜（能力强的 AI 优先用这条）
+
+OCV 内置的分镜 Agent 用的是项目语言模型；你自己写通常更好、也不花项目的模型费用。OCV 负责校验、出图和出视频。
+
+**步骤**
+1. `ocv_bridge_pack`：读字幕（只读；`cut_allowed_before=false` 的字幕前有真实空隙，不能在它前面切镜）、参考素材、`direction`（表达模式、视频通道、讲解员）、`limits`（`max_video_seconds` 是本项目动态镜头上限，不是固定 15 秒），以及 OCV 规划过时留下的 `story_context`（主题、人物、全文发言归属；没有时由你自己通读全文判断）。
+2. `ocv_bridge_schema`：读一次方案契约。`motion_plan_schema` 逐字段说明分阶段方案；`plan` 是完整方案，`shot_patch` 是局部返修。
+3. 通读全文，自己判断每句话是谁说的、主题和人物，再切镜、设计画面与动作（规则见下）。有对话、引用或想法时，在镜头的 `semantic` 里写 `speech_mode` 与 `speech_turns`（`source_text` 逐字摘自本镜字幕）；OCV 据此核对气泡里的字是否归给了对的人。纯旁白写 `speech_mode: "none"`。
+4. `ocv_bridge_validate`：不写入。不通过时**一次返回全部问题** `problems=[{shot_id, field, rule, message}]`（shot_id 为 null 是整体问题），全部改完再验，不要一条条试。`warnings` 是建议（例如少字模式的字数），不阻止导入，自行判断是否调整。
+5. 按用户的工作方式（`ocv_agent_preferences`）请用户看分镜方案，再 `ocv_bridge_apply`。导入不生成任何素材；出图、出视频按正常流程授权。
+6. 已有素材的项目用 `ocv_bridge_patch_validate` / `ocv_bridge_patch_apply` 只改指定镜头：可改 `kind`（改为动态须同时提供 `motion_plan`，且时长不超过上限；改为静态时旧视频与旧导出进入历史）、`semantic`（只提交要改的字段，其余保持原值；改动已确认的发言归属须写 `attribution_correction` 说明依据）、提示词、参考图和动态方案；不能改字幕分组（用 `ocv_video_structure`）。
+
+**切镜与时长**
+- 字幕、配音、时间戳只读。镜头按顺序完整、不重复地覆盖全部字幕，只在字幕边界切；字幕之间有空隙时，两侧放同一镜。
+- 动态镜头不超过 `limits.max_video_seconds`。上限是天花板不是目标，按语义切；只有单条字幕本身就超长才整镜静态，不要为了绕过上限把可拆的内容改成静态。
+- 开头两镜用动态（医学论文模式除外）。
+
+**画面与动作**
+- 核心分镜图管外观（画风、配色、材质、人物长相与服装）；文字管动态（动作、出现顺序、时序、镜头运动）。视频提示词不要重新描述外观，写“沿用图1”。
+- 动态镜头写成 2～4 个阶段：初态 → 变化 → 结果。关键动作在时长内完成；结尾写具体的结束状态，不要回到“把图1所有元素拼全”的画面（这一点与 Vibe 动效相反）。
+- 默认机位固定、光照沿用核心图；运镜和切镜只在需要揭示新信息时明确写出。
+- 不画多宫格；同一事物的两种互斥状态不叠在同一位置。
+
+**画面上的字**
+- 画面上出现的字只能来自 `motion_plan` 各阶段 `texts` 和 `reference_texts`，每条写清 `text`（原文短字）、`owner`（谁的话）、`container`（气泡、屏幕、招牌、画面标注…）。上一阶段的字没在下一阶段列出，就视为消失。
+- `image_prompt` 要逐字写出核心图主体名和每条 `reference_texts` 的三项；`video_prompt` 要逐字写出全部主体名和所有阶段文字的三项（校验会逐字检查）。
+- 永远不要生成字幕条、自动字幕、标题卡或水印，不把口播、意图、导演说明画到画面上。`direction.dynamic_text_mode` 为 `visual_first`（少字）时尽量用具体图案表达，只留必要的 2～4 字短词。
+
+**谁在说话**
+- 配音者不等于说话人。引用、假设、转述、不确定的话不变成现场对话；气泡指向真正的说话人；群体的回应分给群体里的人。全文只有旁白时，不要硬加主持人、观众或张嘴动作。
+
+**参考图**
+- `reference_ids` 只用 pack 里的真实 id，完整方案每镜最多 8 张、局部返修 4 张（有场景图时 3 张）。
+- 有人物参考图时沿用其服装和造型，不按身份推断换装（例如不要因为“专家”就换西装）。
+- 局部返修的提示词图号按本次 `reference_ids` 顺序；完整导入按项目图号。视频提示词里图1 永远是本镜核心图。
+
+**讲解员**：`direction.presenter_mode` 为 true 时，讲解员镜头要正面或轻微侧面、嘴部不被遮挡；对口型在规划后用 `ocv_video_presenter` 设置，不要在提示词里写台词。
+
+**OCV 会检查的**：字幕覆盖与切点、时长上限、motion_plan 格式、提示词是否逐字写出主体与文字、阶段描述里要显示的字是否登记、气泡文字归属是否与 `speech_turns` 一致、提示词提到的参考图是否已选、参考图数量。**不会检查、靠你把关的**：画面是否忠于原文、医学设计字段（医学论文模式请用 OCV 内置规划）、少字模式只给建议。validate 通过不代表 `ocv_video_review` 一定通过（它还会按实际渠道核对请求时长）。
 
 ### 自检：做完一镜、交付之前
 

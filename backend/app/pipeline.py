@@ -30,8 +30,9 @@ from .db import (
 )
 from .html_generator import generate_visual_html
 from .semantic_timeline import generate_fine_grained_timeline
-from .gemini_client import GeminiError, gemini_configured, generate_gemini_text, parse_json_response
+from .gemini_client import GeminiError, GeminiOutputTruncated, gemini_configured, generate_gemini_text, parse_json_response
 from .cloud_client import cloud_client_for
+from .cloud_tts import CloudTtsQueueFull
 from .structural_blanks import parse_structural_blanks
 from story_agents import load_or_create_story_context, load_or_create_story_plan, story_fingerprint
 
@@ -896,9 +897,12 @@ class JobStore:
                 else:
                     self.log(job, f"失败: {exc}")
                     login_required = "[CLOUD_LOGIN_REQUIRED]" in str(exc) or getattr(exc, "code", "") == "CLOUD_LOGIN_REQUIRED"
-                    self.update(job, status="failed", error=str(exc),
-                                message="登录已过期，请重新登录后继续；已完成图片已保留" if login_required else "生成失败",
-                                step="cloud_login_required" if login_required else job.step)
+                    if isinstance(exc, CloudTtsQueueFull):
+                        self.update(job, status="failed", error=f"[{exc.code}] {exc}", message=exc.title)
+                    else:
+                        self.update(job, status="failed", error=str(exc),
+                                    message="登录已过期，请重新登录后继续；已完成图片已保留" if login_required else "生成失败",
+                                    step="cloud_login_required" if login_required else job.step)
             finally:
                 if is_step_workflow_v2(job.request) and job.status in {"failed", "cancelled"}:
                     try:
@@ -1789,7 +1793,7 @@ def run_asr_stage(job: Job, store: JobStore, asr_python: str) -> None:
         store.log(job, "CPU 字幕识别已完成，继续后续步骤；未重新生成配音。")
 
 
-def copy_artifacts(job: Job) -> dict[str, str]:
+def copy_artifacts(job: Job, *, only: set[str] | None = None) -> dict[str, str]:
     job_dir = JOBS_DIR / job.id / "artifacts"
     job_dir.mkdir(parents=True, exist_ok=True)
     candidates = {
@@ -1809,13 +1813,13 @@ def copy_artifacts(job: Job) -> dict[str, str]:
     }
     artifacts: dict[str, str] = {}
     for key, source in candidates.items():
-        if source.exists():
+        if (only is None or key in only) and source.exists():
             target = job_dir / source.name
             shutil.copy2(source, target)
             artifacts[key] = f"/api/jobs/{job.id}/artifacts/{target.name}"
             register_job_asset(job, target, f"generation_artifact:{key}")
     parts_dir = job_dir / "artifacts" / "parts"
-    if parts_dir.is_dir():
+    if only is None and parts_dir.is_dir():
         for path in sorted(parts_dir.glob("part_*_with_subtitles.mp4")):
             key = f"part_{path.name.split('_', 2)[1]}_video_with_subtitles"
             artifacts[key] = f"/api/jobs/{job.id}/artifacts/parts/{path.name}"
@@ -2030,14 +2034,14 @@ def format_srt_time(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{whole_seconds:02d},{milliseconds:03d}"
 
 
-def write_srt_from_scenes(scenes: list[dict[str, Any]], path: Path) -> None:
+def write_srt_from_scenes(scenes: list[dict[str, Any]], path: Path, *, minimum_duration: float = 0.2) -> None:
     blocks: list[str] = []
     for index, item in enumerate(scenes, 1):
         text = str(item.get("text_content") or "").strip()
         if not text:
             continue
         start = float(item.get("start") or 0)
-        end = max(float(item.get("end") or start + 0.2), start + 0.2)
+        end = max(float(item.get("end") or start + minimum_duration), start + minimum_duration)
         blocks.append(
             f"{index}\n{format_srt_time(start)} --> {format_srt_time(end)}\n{text}\n"
         )
@@ -2047,48 +2051,119 @@ def write_srt_from_scenes(scenes: list[dict[str, Any]], path: Path) -> None:
     path.write_text("\n".join(blocks), encoding="utf-8")
 
 
+def _subtitle_correction_dir(job: Job) -> Path:
+    return JOBS_DIR / job.id / "subtitle_correction"
+
+
+def _validated_subtitle_reply(response: str, expected: set[str]) -> dict[str, str]:
+    parsed = parse_json_response(response)
+    rows = parsed.get("items") if isinstance(parsed, dict) else parsed
+    if not isinstance(rows, list):
+        raise ValueError("未返回字幕条目列表")
+    result: dict[str, str] = {}
+    for row in rows:
+        key = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(key, str) or key not in expected:
+            raise ValueError("返回了本批之外的字幕编号")
+        if key in result:
+            raise ValueError(f"字幕编号重复：{key}")
+        value = row.get("text")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"字幕 {key} 缺少校对文字")
+        result[key] = " ".join(value.strip().splitlines())
+    if result.keys() != expected:
+        raise ValueError(f"漏回 {len(expected - result.keys())} 条字幕")
+    return result
+
+
 def correct_asr_subtitles_with_language_model(job: Job, store: JobStore) -> None:
-    """Correct ASR wording while keeping each original timestamped segment intact."""
-    if not gemini_configured():
-        raise RuntimeError("未配置语言模型 API Key：请在左侧模型 API Key 面板填写语言模型或通用 API Key")
+    """Checkpoint only verified model replies; publish nothing until every cue is complete."""
     scenes = load_scene_timeline()
-    batches = [scenes[index:index + 40] for index in range(0, len(scenes), 40)]
-    corrected: list[dict[str, Any]] = []
+    payload = [{"id": str(scene.get("id") or f"segment_{i:03d}"), "text": str(scene.get("text_content") or "")}
+               for i, scene in enumerate(scenes, 1)]
+    ids = {row["id"] for row in payload}
+    if not payload or len(ids) != len(payload):
+        raise ValueError("原始识别时间轴为空或字幕编号重复，未提交语言模型。")
+    source = hashlib.sha256(json.dumps(
+        [job.request.get("source_audio_id"), scenes], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
+    progress_path = _subtitle_correction_dir(job) / "progress.json"
+    completed: dict[str, str] = {}
+    splits: set[str] = set()
+    if progress_path.is_file():
+        try:
+            saved = json.loads(progress_path.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict) or saved.get("version") != 1 or not saved.get("source"):
+                raise ValueError("无法识别检查点格式")
+            if saved["source"] == source:
+                done, divided = saved["completed"], saved["splits"]
+                if (not isinstance(done, dict) or not done.keys() <= ids
+                        or not all(isinstance(v, str) and v.strip() for v in done.values())
+                        or not isinstance(divided, list) or not all(isinstance(v, str) for v in divided)):
+                    raise ValueError("检查点条目无效")
+                completed, splits = done, set(divided)
+                store.log(job, f"字幕校对续跑：已校对 {len(completed)}/{len(scenes)} 条，只请求尚未完成的字幕。")
+            else:
+                store.log(job, "原始识别时间轴或来源已变化，本次不复用旧的字幕校对内容。")
+        except (ValueError, KeyError, OSError) as exc:
+            raise RuntimeError("字幕校对进度文件无法读取，已停止以免重复计费；请保留项目并导出诊断包。") from exc
+
+    def checkpoint() -> None:
+        _write_json_atomic(progress_path, {"version": 1, "source": source, "completed": completed, "splits": sorted(splits)})
+
+    if len(completed) < len(payload) and not gemini_configured():
+        raise RuntimeError("未配置语言模型 API Key：请在左侧模型 API Key 面板填写语言模型或通用 API Key")
     system_prompt = (
         "你是中文视频字幕校对员。根据语义纠正 ASR 的错别字、同音字、标点和明显断句，"
         "不得添加原音频中不存在的内容。必须保留每个 id 一一对应，不能合并、删除或新增条目。"
-        "仅返回 JSON：{\\\"items\\\":[{\\\"id\\\":\\\"原id\\\",\\\"text\\\":\\\"校对后的字幕\\\"}]}。"
+        '仅返回 JSON：{"items":[{"id":"原id","text":"校对后的字幕"}]}。'
     )
-    for batch_index, batch in enumerate(batches, 1):
-        store.raise_if_cancelled(job)
-        payload = [{"id": str(item.get("id") or f"segment_{index:03d}"), "text": str(item.get("text_content") or "")} for index, item in enumerate(batch, 1)]
-        store.log(job, f"语言模型字幕校对：第 {batch_index}/{len(batches)} 批（{len(batch)} 条）")
-        try:
-            response = generate_gemini_text(
-                system_prompt=system_prompt,
-                user_prompt=json.dumps({"items": payload}, ensure_ascii=False),
-                temperature=0.05,
-                max_output_tokens=4096,
-            )
-            parsed = parse_json_response(response)
-        except GeminiError as exc:
-            raise RuntimeError(f"语言模型字幕校对失败：{exc}") from exc
-        items = parsed.get("items") if isinstance(parsed, dict) else parsed
-        if not isinstance(items, list):
-            raise RuntimeError("语言模型字幕校对返回格式无效")
-        replacement = {
-            str(item.get("id") or ""): str(item.get("text") or "").strip().replace("\n", " ")
-            for item in items
-            if isinstance(item, dict)
-        }
-        for scene, source in zip(batch, payload):
-            updated = dict(scene)
-            text = replacement.get(source["id"], "")
-            updated["text_content"] = text or str(scene.get("text_content") or "").strip()
-            corrected.append(updated)
+    def failure(lo: int, hi: int, reason: str) -> RuntimeError:
+        return RuntimeError(f"第 {lo + 1}–{hi} 条字幕校对未完成：{reason}。已保存 {len(completed)}/{len(scenes)} 条；"
+                            "未将原始识别稿作为结果。处理后点「断点续跑」只校对未完成内容。")
+
+    def correct_span(lo: int, hi: int) -> None:
+        rows = [row for row in payload[lo:hi] if row["id"] not in completed]
+        if not rows:
+            return
+        mark = f"{lo}:{hi}"
+        mid = (lo + hi) // 2
+        if mark not in splits or hi - lo == 1:
+            store.raise_if_cancelled(job)
+            store.log(job, f"语言模型字幕校对：第 {lo + 1}–{hi} 条，已完成 {len(completed)}/{len(scenes)} 条")
+            try:
+                response = generate_gemini_text(system_prompt=system_prompt,
+                                               user_prompt=json.dumps({"items": rows}, ensure_ascii=False),
+                                               temperature=0.05, max_output_tokens=4096)
+                result = _validated_subtitle_reply(response, {row["id"] for row in rows})
+            except GeminiOutputTruncated as exc:
+                if len(rows) <= 1:
+                    raise failure(lo, hi, "模型对单条字幕仍输出截断，请关闭模型深度思考或更换校对模型") from exc
+                splits.add(mark)
+                checkpoint()
+                store.log(job, f"模型输出截断，仅拆小第 {lo + 1}–{hi} 条，已完成部分不会重跑。")
+            except (GeminiError, ValueError) as exc:
+                raise failure(lo, hi, str(exc)) from exc
+            else:
+                completed.update(result)
+                checkpoint()
+                return
+        correct_span(lo, mid)
+        correct_span(mid, hi)
+
+    for lo in range(0, len(payload), 40):
+        correct_span(lo, min(lo + 40, len(payload)))
+    store.raise_if_cancelled(job)
+    corrected = [{**scene, "text_content": completed[row["id"]]} for scene, row in zip(scenes, payload)]
     timeline_path = WORKSPACE_DIR / "3_visual_template" / "scene_timeline.json"
-    timeline_path.write_text(json.dumps(corrected, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_srt_from_scenes(corrected, WORKSPACE_DIR / "2_audio_srt" / "final_short.srt")
+    srt_path = WORKSPACE_DIR / "2_audio_srt" / "final_short.srt"
+    staged_srt = srt_path.with_name(f".{srt_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        write_srt_from_scenes(corrected, staged_srt, minimum_duration=0)
+        _write_json_atomic(timeline_path, corrected)
+        _replace_file_with_retry(staged_srt, srt_path)
+    finally:
+        staged_srt.unlink(missing_ok=True)
     store.log(job, f"语言模型字幕校对完成：共 {len(corrected)} 条字幕")
 
 
@@ -2770,7 +2845,7 @@ def long_split_state_path(job: Job) -> Path:
     return JOBS_DIR / job.id / "artifacts" / "long_split_state.json"
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+def _write_json_atomic(path: Path, payload: dict[str, Any] | list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     pending.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -4211,7 +4286,7 @@ def organize_subtitle_output(job: Job) -> Path:
     output_dir = OUTPUT_DIR / job.id
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / "最终字幕.srt"
-    shutil.copy2(source, target)
+    _copy_file_atomic(source, target)
     register_job_asset(job, target, "project_output", {"subtitle_only": True})
     return output_dir
 
@@ -4763,9 +4838,44 @@ def render_from_visual_checkpoint(job: Job, store: JobStore, request: dict[str, 
     finalize_completed_pipeline(job, store, request)
 
 
+def _subtitle_asr_source_key(job: Job) -> dict[str, Any]:
+    source_id = str(job.request["source_audio_id"])
+    if job.user_id is None:
+        raise ValueError("已有配音模式需要用户身份")
+    stat = user_upload_path(int(job.user_id), source_id).stat()
+    return {"version": 1, "job_id": job.id, "user_id": job.user_id, "source_audio_id": source_id,
+            "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def _restore_subtitle_asr_source(job: Job, key: dict[str, Any], timeline: Path, srt: Path) -> bool:
+    path = _subtitle_correction_dir(job) / "source.json"
+    try:
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError, UnicodeError):
+        return False
+    if not isinstance(snapshot, dict) or snapshot.get("source") != key:
+        return False
+    scenes, raw_srt = snapshot.get("scenes"), snapshot.get("srt")
+    if not (isinstance(scenes, list) and scenes and
+            all(isinstance(row, dict) and isinstance(row.get("text_content"), str)
+                and row["text_content"].strip() and isinstance(row.get("start"), (int, float))
+                and isinstance(row.get("end"), (int, float)) for row in scenes)
+            and isinstance(raw_srt, str) and raw_srt.strip()):
+        return False
+    timeline.parent.mkdir(parents=True, exist_ok=True)
+    srt.parent.mkdir(parents=True, exist_ok=True)
+    timeline.write_text(json.dumps(scenes, ensure_ascii=False, indent=2), encoding="utf-8")
+    srt.write_text(raw_srt, encoding="utf-8")
+    return True
+
+
 def run_pipeline(job: Job, store: JobStore, *, resume: bool = False) -> None:
     store.raise_if_cancelled(job)
     request = job.request
+    script = str(request.get("script") or "")
+    independent_correction = (request.get("subtitle_only") and request.get("skip_tts")
+                              and request.get("source_audio_id") and not script.strip()
+                              and request.get("subtitle_use_correction", True))
     job_dir = JOBS_DIR / job.id
     job_dir.mkdir(parents=True, exist_ok=True)
     step_stage = str(request.get("_step_mode_stage") or "")
@@ -4778,6 +4888,8 @@ def run_pipeline(job: Job, store: JobStore, *, resume: bool = False) -> None:
     if not resume:
         reset_generation_workspace()
         store.log(job, "已清理本轮生成的共享 workspace 旧产物")
+    elif independent_correction:
+        store.log(job, "断点续跑：仅使用本字幕任务的原始识别记录和上传媒体，不复用其他项目的音轨或字幕")
     elif is_step_workflow_v2(request) and step_stage == "visual_running":
         # A guided job may wait while other jobs use the shared workspace.
         # Always rebuild this stage from its output-scoped durable snapshot.
@@ -4785,7 +4897,6 @@ def run_pipeline(job: Job, store: JobStore, *, resume: bool = False) -> None:
         store.log(job, "分步模式：已清理共享 workspace，准备从本任务快照恢复配音与字幕")
     else:
         store.log(job, "断点续跑：保留 workspace 中已生成的音频、字幕、分镜和海报")
-    script = str(request.get("script") or "")
     structural_plan = parse_structural_blanks(script)
     script_path = job_dir / "script.txt"
     script_path.write_text(script, encoding="utf-8")
@@ -4803,7 +4914,7 @@ def run_pipeline(job: Job, store: JobStore, *, resume: bool = False) -> None:
         store.log(job, "分步模式：已从 output 快照恢复确认后的配音、字幕与时间线")
         if restore_step_visual_runtime_checkpoint(job):
             store.log(job, "分步模式：已恢复本任务中断前的 Agent 规划与已完成图片，只补缺失画面")
-    if resume and not (is_step_workflow_v2(request) and step_stage == "visual_running"):
+    if resume and not independent_correction and not (is_step_workflow_v2(request) and step_stage == "visual_running"):
         restored_checkpoint = restore_long_split_checkpoint(job)
         if restored_checkpoint is not None:
             store.log(job, f"断点续跑：已恢复长文全文检查点，避免将失败时的小段误判为完整任务: {restored_checkpoint}")
@@ -4813,6 +4924,7 @@ def run_pipeline(job: Job, store: JobStore, *, resume: bool = False) -> None:
                 store.log(job, f"断点续跑：已从本任务专属检查点恢复配音与原始字幕: {restored_tts}")
     skip_existing_tts = (
         resume
+        and not independent_correction
         and audio_path.is_file()
         and audio_path.stat().st_size > 0
         and (module1_srt_path.is_file() or subtitle_path.is_file())
@@ -4970,14 +5082,26 @@ def run_pipeline(job: Job, store: JobStore, *, resume: bool = False) -> None:
             store.log(job, f"TTS 已归档，但自动清理 workspace 失败：{exc}")
         return
 
-    if resume and scene_timeline_path.is_file() and scene_timeline_path.stat().st_size > 0:
+    source_key = _subtitle_asr_source_key(job) if independent_correction else None
+    if resume and source_key and _restore_subtitle_asr_source(job, source_key, scene_timeline_path, subtitle_path):
+        store.update(job, step="scene", progress=44, message="断点续跑：复用本任务的原始识别结果")
+        store.log(job, "已恢复本任务原始字幕，无需重新识别；继续语言模型校对")
+    elif resume and not source_key and scene_timeline_path.is_file() and scene_timeline_path.stat().st_size > 0:
         store.update(job, step="scene", progress=44, message="断点续跑：复用分镜")
         store.log(job, "断点续跑：检测到已有 scene_timeline.json，跳过模块 2")
     else:
+        if resume and source_key:
+            store.log(job, "未找到与本次上传匹配的原始字幕记录，将从本项目上传的音轨重新进行本地识别")
         store.update(job, step="scene", progress=32, message=STEPS[1][1])
         asr_python = resolve_asr_python()
         store.log(job, f"ASR Python: {asr_python}")
         run_asr_stage(job, store, asr_python)
+        if source_key:
+            # Commit only after module 2 succeeds, before the first paid correction batch.
+            _write_json_atomic(_subtitle_correction_dir(job) / "source.json", {
+                "source": source_key, "scenes": load_scene_timeline(),
+                "srt": subtitle_path.read_text(encoding="utf-8"),
+            })
 
     if request.get("subtitle_only"):
         store.raise_if_cancelled(job)
@@ -4991,7 +5115,9 @@ def run_pipeline(job: Job, store: JobStore, *, resume: bool = False) -> None:
                 correct_asr_subtitles_with_language_model(job, store)
         else:
             store.log(job, "已跳过模块 2.5：保留 ASR 原始字幕")
-        artifacts = copy_artifacts(job)
+        # A different project may own video/plan files still present in the shared workspace.
+        artifacts = (copy_artifacts(job, only={"audio", "subtitle", "scene_timeline"})
+                     if independent_correction else copy_artifacts(job))
         subtitle_output_dir = organize_subtitle_output(job)
         subtitle_artifacts = {key: value for key, value in artifacts.items() if key == "subtitle"}
         store.update(

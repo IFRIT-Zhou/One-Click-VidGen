@@ -4,14 +4,15 @@ import { computed, onMounted, ref } from 'vue'
 import { requestJSON } from '../api'
 
 const KEYS = [['image_requests', '出图（总）', '张'], ['vibe_image_requests', '其中 Vibe 动效出图', '张'], ['paid_video_shots', '付费动态视频', '镜'],
-  ['language_tasks', '规划/改写任务', '次'], ['full_jobs', '整期制作', '期']]
-const HINTS = { image_requests: '所有出图合计，包含下面的 Vibe 动效出图', vibe_image_requests: 'Vibe 原图分层等提取背景、素材的出图；同时计入总出图', paid_video_shots: '视频 API 和集群 H3；本机 ComfyUI 不计',
+  ['paid_tts_requests', '付费配音', '次'], ['language_tasks', '规划/改写任务', '次'], ['full_jobs', '整期制作', '期']]
+const HINTS = { image_requests: '所有出图合计，包含下面的 Vibe 动效出图', vibe_image_requests: 'Vibe 原图分层等提取背景、素材的出图；同时计入总出图', paid_video_shots: '视频 API 和集群 H3；本地 Tela 和外部工作流不计',
+  paid_tts_requests: 'AI 单独调用的集群或 Qwen 配音，每次请求计 1 次；本机 IndexTTS 不计',
   language_tasks: '一次规划可能含多次模型调用，按 1 次计', full_jobs: '一次提交整条视频（出图数要规划后才知道）' }
 const PERIODS = [['daily', '每天上限', '每天 0 点自动清零'], ['total', '累计上限', '用完后手动清零']]
 const PRESETS = [
   ['不限制', { daily: {}, total: {} }],
-  ['谨慎试用', { daily: { image_requests: 10, vibe_image_requests: 2, paid_video_shots: 2, language_tasks: 5, full_jobs: 1 }, total: {} }],
-  ['日常制作', { daily: { image_requests: 60, vibe_image_requests: 10, paid_video_shots: 10, language_tasks: 30, full_jobs: 3 }, total: {} }],
+  ['谨慎试用', { daily: { image_requests: 10, vibe_image_requests: 2, paid_video_shots: 2, paid_tts_requests: 5, language_tasks: 5, full_jobs: 1 }, total: {} }],
+  ['日常制作', { daily: { image_requests: 60, vibe_image_requests: 10, paid_video_shots: 10, paid_tts_requests: 30, language_tasks: 30, full_jobs: 3 }, total: {} }],
 ]
 const KIND = { video: '动态视频', job: '图文/任务', image_studio: '图片工作室' }
 const STATUS = { submitting: '提交中', submitted: '已提交', failed: '未提交（被拒绝）', unknown: '结果待查' }

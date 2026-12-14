@@ -1,0 +1,14 @@
+{
+  "note": "OCV 推荐参考音色。音频由 OCV 用户提供并授权随 OCV 使用；用于 IndexTTS-2.5 与 Drama 3 的声音参考。",
+  "default": "ocv:male_baritone_narrator",
+  "voices": [
+    {"id": "ocv:male_baritone_narrator", "name": "男中音解说", "gender": "男", "file": "male_baritone_narrator.wav",
+     "description": "男中音解说，适合科普讲解、纪录片式旁白"},
+    {"id": "ocv:male_vocal_fry_narrator", "name": "气泡音男解说", "gender": "男", "file": "male_vocal_fry_narrator.wav",
+     "description": "带气泡音的男声解说，低沉、有质感"},
+    {"id": "ocv:female_gentle", "name": "温柔女声", "gender": "女", "file": "female_gentle.wav",
+     "description": "温柔女声，适合温和的讲述与陪伴感内容"},
+    {"id": "ocv:female_cute", "name": "可爱女声", "gender": "女", "file": "female_cute.wav",
+     "description": "可爱女声，适合轻松、活泼的内容"}
+  ]
+}

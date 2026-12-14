@@ -91,7 +91,7 @@ plan.json 示例（token 替换为资料包原值）：
 
 validate 不落盘；apply 再次校验版本、备份、原子提交并回读，重复请求有去重回执。失败只修指定镜头，不重新遍历源码或编写一次性写回脚本。机械检查不代表事实审核通过。
 
-完整导入仅用于无已生成素材的分镜草案。局部返修 `patch.json` 顶层仍为 revision、timeline_token、audio_confirmed:true、shots，但只提交要修改的镜头；每镜只允许 id 和 intent/image_prompt/reference_ids/motion_plan/video_prompt/evidence/image_upload_id。省略字段保持原值，null 不合法。保持时间轴、动静类型、单镜生成配置与未指定镜头不变。
+完整导入仅用于无已生成素材的分镜草案。局部返修 `patch.json` 顶层仍为 revision、timeline_token、audio_confirmed:true、shots，但只提交要修改的镜头；每镜只允许 id 和 intent/image_prompt/reference_ids/motion_plan/video_prompt/evidence/image_upload_id/kind/semantic。省略字段保持原值，null 不合法。kind 可显式切换动静（改为动态须有 motion_plan 且不超时长上限；改为静态时旧视频与旧导出进入历史）；semantic 只改提交的字段，改动已确认的发言归属须写 attribution_correction。保持时间轴、单镜生成配置与未指定镜头不变。
 
 返修的图像提示词采用 **reference_ids 选中顺序的局部图号**；不同于完整导入的项目图号。更换引用时必须同时更新图像提示词。修改 motion_plan 而省略 video_prompt 时，确定性重编后者。授权明确时直接 patch-apply；需要预览影响时先 patch-validate。批量全部校验通过才写入，带版本/音轨校验、备份、原子提交与重复请求去重。
 

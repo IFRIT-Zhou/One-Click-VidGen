@@ -8,11 +8,12 @@ from typing import Any, Callable
 
 from .gemini_client import GeminiError
 from .video_director_contracts import SEMANTIC_CONTRACT
-from .video_medical_director import is_medical, medical_contract
+from .video_medical_director import is_medical, medical_group_contract
 from .video_duration_limits import generation_duration, max_video_duration
 
 
-MAX_VIDEO_DURATION = 15.0
+# Legacy helpers can also run without a project; use the same default as the planner.
+MAX_VIDEO_DURATION = max_video_duration()
 _SEMANTIC_KEYS = ('message', 'source_basis', 'fact_status', 'progression', 'continuity_requirement')
 _FACT_STATUS = {'fact', 'hypothetical', 'metaphorical', 'quoted', 'question'}
 
@@ -256,7 +257,7 @@ def repair_groups(context, scenes, rows, ask: Callable, *, progress=None, on_dra
             window_scenes = [by_id[sid] for sid in window_ids]
             system = """你是分镜时长协调 Agent 1B，只修订 editable_shots 指定的局部镜头窗口，不重新导演全文。
 先通读 source_text，把本段放回全文理解，再核对窗口前后的完整原文。不得只依据旧 intent 猜语义。
-依据原文含义、问答关系、补充说明及转折，沿提供的字幕边界分成连续子镜；每个动态子镜不超过15秒。
+依据原文含义、问答关系、补充说明及转折，沿提供的字幕边界分成连续子镜；每个动态子镜不超过{max_duration}秒。
 legal_ranges 已由程序计算，必须使用其中合法范围，不能改写字幕时间；range_mode 为 any_end_up_to_last
 时表示该起点到 last_slide_id 之间的任一字幕结束处均合法，single_only 则只能独立保留该字幕。
 所有 editable_shots 的字幕按原顺序恰好覆盖一次，可重新分配窗口内相邻镜头、合并短补充句，
@@ -264,14 +265,13 @@ legal_ranges 已由程序计算，必须使用其中合法范围，不能改写�
 narration_groups 是配音语义线索而非强制切镜位置：默认尊重完整配音；允许基于补充、问答、
 指代、话题转换等原文关系跨段合并或段内拆镜，并在 motion_basis 中说明依据。
 不能为了凑秒数切断语义；不能改配音、改字幕、猜新的时间戳。
-保留动态表达；仅单条字幕自己超15秒时将该条独立为static，绝不能把可拆分的多句整段降为static。
+保留动态表达；仅单条字幕自己超{max_duration}秒时将该条独立为static，绝不能把可拆分的多句整段降为static。
 优先完整语义与问答关系，尽量避免不足4秒的碎段，不机械按每条字幕拆镜。
 为每个子镜分别重写 intent、semantic、motion_basis、progression_plan，只表达该子镜覆盖的原文。
 不复制父镜全文的目的，不写构图、提示词或秒级动作。保持引用、假设、比喻和事实的原有属性。
 返回 {shots:[{slide_ids:[...],kind:"video|static",intent:"...",semantic:{message,source_basis,fact_status,progression,continuity_requirement},motion_basis:"...",progression_plan:"..."}]}。
-""" + SEMANTIC_CONTRACT
-            system = system.replace('15秒', f'{max_duration}秒')
-            system += medical_contract(context, 'groups')
+""".replace('{max_duration}', str(max_duration)) + SEMANTIC_CONTRACT
+            system += medical_group_contract(context, max_duration)
             payload = dict(story_context=context, source_text='\n'.join(s['text'] for s in scenes),
                            narration_groups=narration_groups, parent_shot=copy.deepcopy(parent),
                            editable_shots=copy.deepcopy(window_rows), scenes=window_scenes,

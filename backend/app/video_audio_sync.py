@@ -1,5 +1,6 @@
 """Keep completed visuals when the final narration is edited."""
 import copy
+import hashlib
 import math
 import wave
 
@@ -12,6 +13,27 @@ def _signature(file, start, end):
         stream.setpos(min(stream.getnframes(), round(max(0, start) * rate)))
         return (stream.getnchannels(), stream.getsampwidth(), rate,
                 stream.readframes(round(max(0, end-start)*rate)))
+
+
+def shot_audio_digest(file, shot):
+    """Use only the PCM supplied to this shot, not edits elsewhere in the film."""
+    start = float(shot.get('start') or 0)
+    duration = float(shot.get('duration') or 0)
+    if duration > 0:
+        try:
+            channels, width, rate, pcm = _signature(file, start, start + duration)
+            if pcm:
+                digest = hashlib.sha256(f'{channels}:{width}:{rate}:'.encode())
+                digest.update(pcm)
+                return 'pcm:' + digest.hexdigest()
+        except (wave.Error, EOFError):
+            pass
+    # Unsupported WAV variants: retain conservative whole-file identity.
+    digest = hashlib.sha256()
+    with file.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _relative_cues(rows, ids, origin):
@@ -96,7 +118,8 @@ def sync_shot_timings(record, scenes, old_audio, new_audio, *, new_duration=None
         shot.update(start=start, end=end, duration=duration,
                     source_subtitles=[copy.deepcopy(by_id[sid]) for sid in shot['slide_ids']],
                     generation_duration=max(4, math.ceil(duration)) if shot['kind'] == 'video' else None)
-        shot.pop('h3_prompt_source', None)
+        # The H3 cache checks the actual shot inputs on use. An edit to a
+        # different shot must not erase this shot's conversion receipt.
     record['shots'] = shots
     if detached:
         record.setdefault('audio_retained_shots', []).extend(detached)

@@ -173,6 +173,22 @@ def prepare(path, record, item, user):
     return public, frozen
 
 
+def reference_selection_problem(record, shot, *, use_current_image=None):
+    """The attachment rule every image request obeys (shared by inspection, patch and generation)."""
+    selection = shot.get('redraw_selection') or {}
+    ids = list(selection.get('reference_ids', shot.get('reference_ids', [])))
+    current = use_current_image if use_current_image is not None else selection.get('use_current_image', False)
+    known = {str(r['id']) for r in [*bridge.studio._material_references(record), *bridge.studio._scene_redraw_references(record)]}
+    if len(set(ids)) != len(ids):
+        return '参考图重复'
+    unknown = [i for i in ids if i not in known]
+    if unknown:
+        return '参考图不存在：' + '、'.join(unknown)
+    if len(ids) + int(bool(current)) > 4:
+        return f'参考图 {len(ids)} 张' + ('加当前图' if current else '') + '超过单次出图 4 张上限'
+    return ''
+
+
 def reference_inputs(path, record, shot, *, use_current_image=None, use_scene_reference=None):
     """Pure input resolution, shared by inspection and generation; no stage/API checks."""
     selection = shot.get('redraw_selection') or {}
@@ -182,7 +198,7 @@ def reference_inputs(path, record, shot, *, use_current_image=None, use_scene_re
     rows = {str(r['id']): r for r in [*bridge.studio._material_references(record),
                                     *bridge.studio._scene_redraw_references(record)]}
     material_ids = {str(r['id']) for r in bridge.studio._material_references(record)}
-    if len(set(ids)) != len(ids) or any(i not in rows for i in ids) or len(ids) + int(current) > 4:
+    if reference_selection_problem(record, shot, use_current_image=current):
         fail('INVALID_REFERENCES', '参考图选择无效或超过四张参考图。', 422)
     refs, mapping_by_path = [], {}
     if current:

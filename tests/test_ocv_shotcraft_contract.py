@@ -36,7 +36,7 @@ def cloud_schema(template_mode=True):
 
 class FakeBackend:
     def __init__(self, schema):
-        self.schema, self.calls = schema, []
+        self.schema, self.calls, self.activity = schema, [], []
 
     def close(self):
         pass
@@ -48,6 +48,13 @@ class FakeBackend:
             return {'plugin_version': 'test'}
         if path == '/openapi.json':
             return self.schema
+        if method == 'GET' and path == '/api/agent/budget':
+            return {'limited': False, 'remaining': {}}
+        if method == 'POST' and path == '/api/agent/activity':
+            self.activity.append(kwargs['json'])
+            return {'entry_id': 'e' * 32}
+        if method == 'POST' and path == '/api/agent/activity/' + 'e' * 32 + '/result':
+            return {'ok': True}
         if path.endswith('/pack'):
             return {'id': 'a' * 32, 'revision': 1, 'status': 'video_review', 'timeline_token': 'test'}
         self.calls.append((method, path, copy.deepcopy(kwargs)))
@@ -105,6 +112,7 @@ class ShotcraftMcpContractTests(unittest.TestCase):
         self.commit(plan)
         self.adapter.commit(plan['plan_id'], confirmed=True)
         self.assertEqual(len(self.backend.calls), 1)
+        self.assertEqual([a['operation'] for a in self.backend.activity], [OPERATION])
         self.assertEqual(self.backend.calls[0][2]['json'], {**self.args['body'], 'template_mode': 'shotcraft'})
 
     def test_explicit_semantic_remains_compatible(self):

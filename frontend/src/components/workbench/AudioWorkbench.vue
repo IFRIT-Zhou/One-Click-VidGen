@@ -134,7 +134,7 @@ const taskTitle = computed(() => running.value ? (task.value.cancel_requested ? 
         </button>
         <div class="wb-clock"><b>{{ fmtTime(now) }}</b><span>/ {{ fmtTime(length) }}</span></div>
         <div class="aw-follow" aria-live="polite">
-          <template v-if="!ws.studioAudio">{{ ws.studioJob?.message || '音频生成后可在此试听' }}</template>
+          <template v-if="!ws.studioAudio">{{ ws.studioTtsQueueNotice?.title || ws.studioJob?.message || '音频生成后可在此试听' }}</template>
           <template v-else-if="playing && ws.narrationPlayingIndex"><i class="wb-live" />正在播放第 {{ ws.narrationPlayingIndex }} 句 · 列表跟随</template>
           <template v-else>已暂停 · 可自由浏览，点时间线跳转</template>
         </div>
@@ -171,8 +171,10 @@ const taskTitle = computed(() => running.value ? (task.value.cancel_requested ? 
 
     <div v-if="ws.ttsEditorLoading" class="wb-empty"><b>正在读取逐句配音…</b></div>
     <div v-else-if="!editor.available || !segments.length" class="wb-empty">
-      <b>{{ ttsEditorEmptyTitle(editor) }}</b>
-      <p>{{ editor.message || '配音生成后，这里会列出全部句子，可以逐句试听、修正发音和字幕。' }}</p>
+      <template v-if="!ws.studioTtsQueueNotice">
+        <b>{{ ttsEditorEmptyTitle(editor) }}</b>
+        <p>{{ editor.message || '配音生成后，这里会列出全部句子，可以逐句试听、修正发音和字幕。' }}</p>
+      </template>
       <GuidedStage class="wb-empty-stage" />
     </div>
 

@@ -33,6 +33,48 @@ def with_description(text):
 
 
 class H3PromptCompletenessTests(unittest.TestCase):
+    def test_escaped_script_breaks_do_not_duplicate_narration(self):
+        shot = {'video_prompt': 'The speaker blinks.',
+                'source_subtitles': [{'text': '你好。'}, {'text': '请看。'}]}
+        for separator in ('\n', r'\n', r'\r\n'):
+            with self.subTest(separator=separator):
+                raw = INLINE.replace('is the visual reference.', 'is the visual reference. '
+                                     '<Audio 1>: "你好。' + separator + '请看。"')
+                with patch.object(agent, 'generate_gemini_text', return_value=json.dumps({'h3_prompt': raw})):
+                    result, _ = agent.convert_for_h3(shot, 10, reference_audio=True, lipsync=True)
+                self.assertEqual(result.count('你好。'), 1)
+                self.assertEqual(result.count('请看。'), 1)
+
+    def test_reordered_sections_have_the_same_validated_lipsync_prompt(self):
+        canonical = agent._repair_section_structure(INLINE)
+        parts = {name: name + ':\n' + agent._section_body(canonical, name).strip()
+                 for name in agent._SECTIONS}
+        # The model moved the sound sections before the actual shot description.
+        moved = '\n'.join(parts[name] for name in (
+            'summary', 'subject_definitions', 'overall_soundscape', 'non_diegetic_music',
+            'retention_analysis', 'detailed_description'))
+        shot = {'video_prompt': 'Man watches clouds.', 'source_subtitles': [{'text': '你好。'}]}
+        with patch.object(agent, 'generate_gemini_text', return_value=json.dumps({'h3_prompt': moved})) as ask:
+            result, _ = agent.convert_for_h3(shot, 10, reference_audio=True, lipsync=True)
+        ask.assert_called_once()
+        self.assertIn('你好。', agent._section_body(result, 'subject_definitions'))
+        self.assertIn('clouds drift', agent._section_body(result, 'detailed_description'))
+        self.assertIn('<Audio 1>', result)
+        self.assertEqual(agent._repair_section_structure(moved), canonical)
+        self.assertEqual(agent._validate(moved, 10, reference_audio=True, lipsync=True),
+                         agent._validate(INLINE, 10, reference_audio=True, lipsync=True))
+
+    def test_reorder_does_not_mix_actions_and_missing_policy_sections(self):
+        raw = 'detailed_description: The speaker blinks. summary: A speaker. subject_definitions: <Picture 1>.'
+        repaired = agent._repair_section_structure(raw)
+        self.assertEqual(agent._section_body(repaired, 'summary').strip(), 'A speaker.')
+        self.assertEqual(agent._section_body(repaired, 'detailed_description').strip(), 'The speaker blinks.')
+        self.assertEqual(repaired, agent._repair_section_structure(repaired))
+        with self.assertRaises(agent.H3PromptIncomplete):
+            agent._validate(raw.replace('The speaker blinks.', ''), 10)
+        with self.assertRaisesRegex(ValueError, '重复'):
+            agent._validate(raw + ' summary: Another speaker.', 10)
+
     def test_missing_empty_and_placeholder_actions_are_rejected(self):
         for prompt in (SUBJECT_ONLY, with_description(''), with_description('N/A'),
                        with_description('[Shot 1] [00:00-00:10]'),

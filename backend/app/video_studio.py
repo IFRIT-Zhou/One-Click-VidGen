@@ -110,6 +110,8 @@ def _project_video_duration_blockers(record, shots):
         backend = (shot.get('video_generation_options') or {}).get('backend')
         if backend:
             parameters['video_generation_backend'] = backend
+            if (shot.get('video_generation_options') or {}).get('profile_id'):
+                parameters['comfyui_profile_id'] = shot['video_generation_options']['profile_id']
         try:
             validate_video_duration(shot['duration'], parameters,
                                     requested_duration=shot.get('generation_duration'))
@@ -154,6 +156,8 @@ def _preserve_generation_options(record, shots, split_source=None):
         backend = (shot.get('video_generation_options') or {}).get('backend')
         if backend:
             parameters['video_generation_backend'] = backend
+            if (shot.get('video_generation_options') or {}).get('profile_id'):
+                parameters['comfyui_profile_id'] = shot['video_generation_options']['profile_id']
         from .video_duration_limits import max_request_duration
         maximum = max_request_duration(parameters)
         if shot.get('kind') == 'video':
@@ -395,7 +399,8 @@ def _bind_material_numbers(record, shot, prompt):
     catalog = {row['id']: row for row in _material_references(record)}
     rename = {catalog[identity].get('label', ''): f'图{index + 1}'
               for index, identity in enumerate(shot.get('reference_ids', [])) if identity in catalog}
-    return re.sub(r'图\s*(\d+)(?!\d)', lambda match: rename.get('图' + match[1], match[0]), prompt)
+    # “参照图片2/图像2” is the same project picture as “图2”; rewrite all spellings to this request's number.
+    return re.sub(r'(?:图片|图像|图)\s*(\d+)(?!\d)', lambda match: rename.get('图' + match[1], match[0]), prompt)
 
 
 def _image_inputs(path, record, shot, prompt, references=None, use_scene=True):
@@ -1048,7 +1053,7 @@ def editable(record, revision, *, allow_image_edits=False):
 SHOT_EDIT_STAGES = {'image_review', *VIDEO_STAGE_STATUSES} - {'exporting'}
 
 
-def shot_editable(record, revision, shot_id, *, extra_stages=()):
+def shot_editable(record, revision, shot_id, *, extra_stages=(), next_options_only=False):
     """Permit independent shot edits while other shots are being rendered."""
     if record['revision'] != revision:
         raise HTTPException(409, '项目刚刚发生变化，请刷新后重试')
@@ -1068,7 +1073,7 @@ def shot_editable(record, revision, shot_id, *, extra_stages=()):
         if ((target.get('image_task') or {}).get('status') == 'running' or
                 image_edit_key(record['id'], target['id']) in IMAGE_EDITS):
             raise HTTPException(409, '本镜正在重绘或规划，请等待完成')
-        if (target.get('video_request') and target.get('video_status') in {'unknown', 'stopped'}
+        if (not next_options_only and target.get('video_request') and target.get('video_status') in {'unknown', 'stopped'}
                 and not target.get('video_terminal') and not target.get('video_not_submitted')):
             raise HTTPException(409, '本镜原视频任务状态尚未确认，请先查询原任务')
     return shot
@@ -1300,6 +1305,8 @@ def edit_project_settings(identity: str, data: ProjectSettingsEdit, request: Req
             from .comfyui_bridge import video_profile
             try:
                 profile = video_profile(user_id, data.comfyui_profile_id)
+                if profile.get('runtime') == 'tela':
+                    effective_reference_audio = bool(data.comfyui_reference_audio)
                 if effective_reference_audio:
                     binding = (profile.get('mappings') or {}).get('audio') or {}
                     if not binding.get('node_id') or not binding.get('input_name'):
@@ -1692,7 +1699,8 @@ def structure(identity: str, data: Structure, request: Request):
         asset_stage = record['status'] == 'image_review' or record['status'] in VIDEO_STAGE_STATUSES
         try:
             changed = edit_structure(record['shots'], record['scenes'], data.action, data.index,
-                                             data.boundary, [r['id'] for r in _material_references(record)])
+                                     data.boundary, [r['id'] for r in _material_references(record)],
+                                     max_duration=max_video_duration(record.get('creation_parameters')))
             _preserve_generation_options(record, changed,
                 record['shots'][data.index] if data.action in {'split', 'insert'} else None)
         except ValueError as exc:
@@ -2360,13 +2368,15 @@ def configure_shot_presenter(identity: str, shot_id: str, data: PresenterEdit, r
             return record
         if data.enabled:
             options = shot.get('video_generation_options') or {}
-            if options.get('backend', parameters.get('video_generation_backend', 'api')) != 'comfyui':
-                raise HTTPException(400, '请先在本镜生成设置中选择支持参考音频的 ComfyUI 工作流；不会自动切换通道')
-            from .comfyui_bridge import video_profile
-            profile = video_profile(user['id'], options.get('profile_id') or parameters.get('comfyui_profile_id', ''))
-            binding = (profile.get('mappings') or {}).get('audio') or {}
-            if not binding.get('node_id') or not binding.get('input_name'):
-                raise HTTPException(400, '本镜工作流不支持参考音频，请先切换工作流')
+            route = options.get('backend', parameters.get('video_generation_backend', 'api'))
+            if route == 'comfyui':
+                from .comfyui_bridge import video_profile
+                profile = video_profile(user['id'], options.get('profile_id') or parameters.get('comfyui_profile_id', ''))
+                binding = (profile.get('mappings') or {}).get('audio') or {}
+                if not binding.get('node_id') or not binding.get('input_name'):
+                    raise HTTPException(400, '本镜工作流不支持参考音频，请先切换工作流')
+            elif route != 'cloud_h3':
+                raise HTTPException(400, '请选择支持参考音频的集群 H3、Tela 或外部工作流')
             from .video_generation import _asset
             if not _asset(path, record.get('audio') or 'assets/audio.wav').is_file():
                 raise HTTPException(400, '请先完成配音并同步到本项目')
@@ -2378,6 +2388,11 @@ def configure_shot_presenter(identity: str, shot_id: str, data: PresenterEdit, r
         IMAGE_EDITS.add(edit_key)
     try:
         if data.enabled:
+            if route == 'cloud_h3':
+                from .cloud_video import workflow
+                from .video_generation import cloud_capabilities
+                if workflow(cloud_capabilities(request)).get('audio_supported') is not True:
+                    raise HTTPException(409, '当前集群未开放对口型，未修改本镜')
             from .presenter_refresh import inspect_speaker, prepare_presenter
             with project_language_scope(user['id'], parameters):
                 inspection = inspect_speaker(image_path, data.speaker.strip())
@@ -2419,7 +2434,7 @@ def configure_shot_presenter(identity: str, shot_id: str, data: PresenterEdit, r
                 raise HTTPException(409, '核心图已变化，请重新核对人物')
             options = snapshot.get('video_generation_options') or {}
             cloud = options.get('backend', parameters.get('video_generation_backend')) == 'cloud_h3'
-            invalidate = data.enabled or not cloud or any(updated.get(k) != snapshot.get(k)
+            invalidate = data.enabled or not cloud or bool((snapshot.get('video_request') or {}).get('reference_audio_file')) or any(updated.get(k) != snapshot.get(k)
                 for k in ('action','video_prompt','motion_plan'))
             if invalidate:
                 _invalidate_shot_video(current, target, '讲解员对口型方案已修改')

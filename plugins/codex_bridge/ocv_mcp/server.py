@@ -67,7 +67,7 @@ TOOLS = [
     tool('ocv_result', '按 JSON pointer 读取大结果；列表按 offset/limit 分页，不丢弃最终文案与时间轴。',
          {'result_id': STRING, 'pointer': {'type': 'string', 'maxLength': 1000},
           'offset': {'type': 'integer', 'minimum': 0}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, ['result_id']),
-    tool('ocv_preview_asset', '内联读取已下载的图片/音频（最多 8 MB）；大视频使用下载回执中的文件。',
+    tool('ocv_preview_asset', '内联读取已下载的图片/音频（最多 8 MB）。更大的文件：同机用下载回执的 path；HTTP 连接用回执的 http_download（同一 Bearer 令牌）取回完整文件。',
          {'asset_id': STRING}, ['asset_id']),
 ]
 
@@ -452,7 +452,7 @@ def register_summary(result: dict) -> str:
 
 
 # ---------------------------------------------------------------- authenticated loopback HTTP
-def create_http_app(server, token):
+def create_http_app(server, token, adapter=None):
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from starlette.applications import Starlette
     from starlette.responses import Response
@@ -507,12 +507,30 @@ def create_http_app(server, token):
                 logging.warning('MCP HTTP completed method=%s status=%s elapsed=%.3fs',
                                 method, status, time.monotonic() - started)
 
+    async def asset_download(request):
+        """Full-size download of the caller's own cached asset (the 8 MB inline limit does not apply)."""
+        from starlette.responses import FileResponse
+        if 'origin' in request.headers:
+            return Response(status_code=403)
+        if not hmac.compare_digest(request.headers.get('authorization', '').encode('utf-8'),
+                                   ('Bearer ' + token).encode('ascii')):
+            return Response(status_code=401, headers={'WWW-Authenticate': 'Bearer'})
+        if adapter is None:
+            return Response(status_code=404)
+        try:
+            path, mime = await asyncio.to_thread(adapter.asset_file, request.path_params['asset_id'])
+        except Exception:  # noqa: BLE001 - unknown, foreign or expired asset
+            return Response(status_code=404)
+        logging.warning('MCP HTTP asset download bytes=%s', path.stat().st_size)
+        return FileResponse(path, media_type=mime, filename=path.name)
+
     @asynccontextmanager
     async def lifespan(app):
         async with manager.run():
             yield
 
-    return Starlette(routes=[Route('/mcp', Endpoint(), methods=['POST', 'GET', 'DELETE'])],
+    return Starlette(routes=[Route('/mcp', Endpoint(), methods=['POST', 'GET', 'DELETE']),
+                             Route('/assets/{asset_id}', asset_download, methods=['GET'])],
                      lifespan=lifespan)
 
 
@@ -639,7 +657,7 @@ def main():
             parser.error('HTTP requires --http-token-file and a valid --http-port')
         import uvicorn
         token = args.http_token_file.read_text(encoding='utf-8-sig').strip()
-        app = create_http_app(create_server(adapter, minimal_tools=args.http_minimal_tools), token)
+        app = create_http_app(create_server(adapter, minimal_tools=args.http_minimal_tools), token, adapter)
         if args.exit_with_ocv:
             watch_ocv(args.base_url)
         uvicorn.run(app, host='127.0.0.1', port=args.http_port,

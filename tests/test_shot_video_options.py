@@ -1,4 +1,5 @@
 import copy
+import json
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -148,7 +149,7 @@ class ShotVideoOptionsTests(unittest.TestCase):
                                  'video_prompt': '图1长镜头'}], scenes)[0]
         self.assertEqual(shot['kind'], 'video')
         self.assertEqual(shot['generation_duration'], 16)
-        self.assertIn('15 秒上限', shot['warning'])
+        self.assertIn('14 秒上限', shot['warning'])
         self.record['shots'] = [shot]
         Image.new('RGB', (32, 32), 'white').save(self.path / 'core.jpg')
         video._freeze_local_request(self.path, self.record, shot, 'new',
@@ -265,6 +266,49 @@ class ShotVideoOptionsTests(unittest.TestCase):
         self.assertEqual(failure.exception.status_code, 409)
         self.assertEqual(self.record['shots'][0]['video_task_id'], 'paid-task')
         start.assert_not_called()
+
+    def test_save_next_h3_keeps_unresolved_api_order_untouched(self):
+        shot = self.record['shots'][0]
+        shot.update(video_status='unknown', video_request={'protocol':'ark'}, video_backend='api',
+                    video_state_file='old/task.json', video_task_id='possibly-billed', video_terminal=False)
+        before = copy.deepcopy(shot)
+        data = video.SaveClipOptions(revision=1, options={'backend':'cloud_h3'})
+        with patch.object(video, '_generate_for_user', side_effect=AssertionError('saving must not submit')):
+            video.save_generation_options('test', 'a', data, None)
+        self.assertEqual({k:v for k,v in shot.items() if k != 'video_generation_options'}, before)
+        self.assertEqual(shot['video_generation_options']['backend'], 'cloud_h3')
+        with self.assertRaises(HTTPException):
+            video.studio.shot_editable(self.record, 2, 'a')
+
+    def test_absent_video_key_requires_no_unlock_before_selecting_h3(self):
+        before = copy.deepcopy(self.record)
+        with patch.object(video, 'load_config', return_value={'api_key':''}), patch.object(video, '_start_worker') as worker:
+            with self.assertRaises(HTTPException) as failure:
+                video.generate('test',video.GenerateClips(revision=1,shot_ids=['a'],options={'backend':'api'}),None)
+            self.assertEqual(failure.exception.status_code,400)
+            self.assertIn('未发起生成',failure.exception.detail)
+            self.assertEqual(before,self.record)
+            video.save_generation_options('test','a',video.SaveClipOptions(revision=1,options={'backend':'cloud_h3'}),None)
+            worker.assert_not_called()
+
+    def test_legacy_pre_submit_record_recovery_requires_positive_matching_evidence(self):
+        shot = self.record['shots'][0]
+        frozen = dict(account_fingerprint='account', prompt='motion', reference_files=['core.jpg'],
+                      ratio='16:9', resolution='720p', duration=6)
+        (self.path/'core.jpg').write_bytes(b'img')
+        shot.update(video_status='unknown', video_backend='api', video_request=frozen, video_state_file='task.json',
+                    video='clip.mp4', video_terminal=False)
+        state = dict(status='UNKNOWN', provider={'account_fingerprint':'account'},
+                     fingerprint=video.request_fingerprint(video._request(self.path, shot)))
+        for fields in [{}, {'paid_submission_started':True}, {'paid_submission_started':False,'task_id':'J'},
+                       {'paid_submission_started':False,'fingerprint':'wrong'}]:
+            (self.path/'task.json').write_text(json.dumps({**state,**fields}))
+            self.assertFalse(video.recover_missing_clips(self.path,self.record))
+        (self.path/'task.json').write_text(json.dumps({**state,'paid_submission_started':False}))
+        self.assertTrue(video.recover_missing_clips(self.path,self.record))
+        self.assertTrue(shot['video_terminal'])
+        self.assertEqual(shot['video_history'][0]['video_request'], frozen)
+        self.assertFalse(video.recover_missing_clips(self.path,self.record))
 
     def test_local_queue_executes_each_shots_own_profile_and_resolution(self):
         Image.new('RGB', (32, 32), 'white').save(self.path / 'core.jpg')

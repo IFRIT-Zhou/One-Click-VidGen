@@ -22,7 +22,7 @@ from .auth import require_user
 router = APIRouter(prefix='/api/agent')
 ROOT = Path(__file__).resolve().parents[2] / 'workspace' / 'agent_activity'
 DIMENSIONS = {'image_requests': ('出图（总）', '张'), 'vibe_image_requests': ('其中 Vibe 动效出图', '张'),
-              'paid_video_shots': ('付费动态视频', '镜'),
+              'paid_video_shots': ('付费动态视频', '镜'), 'paid_tts_requests': ('付费配音', '次'),
               'language_tasks': ('规划/改写任务', '次'), 'full_jobs': ('整期制作', '期')}
 PERIODS = {'daily': '今天', 'total': '累计'}
 MAX_LINES = 20000
@@ -118,6 +118,7 @@ class PeriodLimits(BaseModel):
     image_requests: int | None = Field(default=None, ge=0, le=100000)
     vibe_image_requests: int | None = Field(default=None, ge=0, le=100000)
     paid_video_shots: int | None = Field(default=None, ge=0, le=100000)
+    paid_tts_requests: int | None = Field(default=None, ge=0, le=100000)
     language_tasks: int | None = Field(default=None, ge=0, le=100000)
     full_jobs: int | None = Field(default=None, ge=0, le=100000)
 

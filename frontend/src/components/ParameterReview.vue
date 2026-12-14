@@ -11,7 +11,7 @@ const kind = computed(()=>props.request.subtitle_only?'subtitle':props.request.m
 const labels={drama3:'本地 GPU · Drama 3（试验）',indextts25:'本地 GPU · IndexTTS-2.5',indextts2:'本地 IndexTTS（历史记录）',cluster:'集群 GPU · IndexTTS-2.5',qwen:'Qwen TTS',api:'视频 API',comfyui:'本地 ComfyUI',urban_suspense:'都市惊悚',science_explainer:'口播科普',pure_science:'纯科普',general:'通用自定义',stable:'稳健还原',enhanced_beta:'叙事增强',auto:'按作品风格自动',slow:'舒缓',standard:'标准',fast:'紧凑',custom:'自定义',both:'双版本',raw:'无字幕',subtitles:'带字幕',preset:'预设音色',uploaded:'上传音色',happy:'开心',sad:'悲伤',angry:'生气',fear:'害怕',disgust:'厌恶',surprise:'惊讶',calm:'平静'}
 function value(key, empty='未单独指定（沿用任务默认处理）'){
  if(key==='video_generation_backend'&&props.request[key]==='cloud_h3')return '集群 H3'
- if(key==='video_generation_backend'&&props.request[key]==='comfyui')return props.request.comfyui_profile_id?.startsWith('ocv-h3-')?'OCV 内置 ComfyUI':'外部 ComfyUI'
+ if(key==='video_generation_backend'&&props.request[key]==='comfyui')return props.request.comfyui_profile_id?.startsWith('ocv-h3-')?'本地 Tela'+(['ocv-h3-tela-63','ocv-h3-aiwood-v1'].includes(props.request.comfyui_profile_id)?' · 高品质 6+3':' · 均衡 4+2'):'外部 ComfyUI'
  if(key==='dynamic_max_shot_duration')return String(planningMaximum(props.request)) + (props.request.video_generation_backend==='cloud_h3'&&props.request.dynamic_cluster_duration_recommended!==false?'（采用集群推荐）':'（自定义规划上限）')
  if(key==='dynamic_text_mode')return dynamicTextModeLabel(props.request.dynamic_text_mode)
  if(!Object.hasOwn(props.request,key))return '该任务未记录'

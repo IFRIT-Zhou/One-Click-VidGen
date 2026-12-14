@@ -25,6 +25,20 @@ class CloudTtsCancelled(RuntimeError):
     pass
 
 
+class CloudTtsQueueFull(CloudApiError):
+    """The TTS create endpoint rejected this submission before reserving credits."""
+
+    error_code = "CLUSTER_TTS_QUEUE_FULL"
+    title = "集群配音暂未开始：账号的排队名额已满"
+
+    def __init__(self, refusal: CloudApiError) -> None:
+        super().__init__(
+            f"{self.title}。这次提交没有进入队列，也没有预扣积分。请等已有任务完成后，在原项目重试配音。",
+            status_code=refusal.status_code, code=self.error_code,
+            request_id=refusal.request_id, retry_after=refusal.retry_after,
+        )
+
+
 def _sanitize_pcm16_wav(path: Path, *, target_peak: float = 0.95) -> dict[str, Any]:
     """Keep a downloaded PCM16 chunk below full scale before concatenation.
 
@@ -378,8 +392,16 @@ def synthesize_cloud_tts(
         # remote job while repeated delivery of the same attempt remains
         # idempotent.
         payload = build_job_payload(request, chunks, client_job_id=idempotency_key)
-        on_log(f"正在提交集群 TTS：{len(chunks)} 个分块将全部入队，由空闲 GPU 自动调度")
-        remote = client.create_job(payload, idempotency_key=idempotency_key)
+        on_log(f"正在提交集群 TTS：本次配音共 {len(chunks)} 个分块，等待云端确认入队")
+        try:
+            remote = client.create_job(payload, idempotency_key=idempotency_key)
+        except CloudApiError as exc:
+            # Only this response on creation guarantees no job or credit hold.
+            # A generic 429, a timeout or a failure after creation does not.
+            if exc.status_code != 429 or str(exc).strip() != "Queue quota exceeded":
+                raise
+            on_log(f"云端拒绝本次配音入队：HTTP {exc.status_code} · {exc}")
+            raise CloudTtsQueueFull(exc) from exc
         remote_job_id = str(remote.get("job_id") or "").strip()
         if not remote_job_id:
             raise RuntimeError("云端创建任务响应缺少 job_id")

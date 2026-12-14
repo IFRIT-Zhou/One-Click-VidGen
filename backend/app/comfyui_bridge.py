@@ -28,6 +28,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .auth import require_user
+from . import local_tela
 
 
 router = APIRouter(prefix="/api/comfyui")
@@ -50,7 +51,7 @@ DEFAULT_CONNECTION = {
 
 
 class ConnectionRequest(BaseModel):
-    mode: Literal["external", "managed"] = "external"
+    mode: Literal["external"] = "external"
     name: str = Field(default="本机 ComfyUI", min_length=1, max_length=80)
     base_url: str = Field(default="http://127.0.0.1:8188", min_length=1, max_length=2048)
     websocket_url: str = Field(default="", max_length=2048)
@@ -115,21 +116,14 @@ def _write_json(path: Path, value: Any) -> None:
 
 
 def _saved_connection(user_id: int) -> dict[str, Any]:
-    return {**DEFAULT_CONNECTION, **_read_json(_user_root(user_id) / "connection.json", {})}
+    return {**DEFAULT_CONNECTION, **_read_json(_user_root(user_id) / "connection.json", {}), "mode": "external"}
 
 
 def _connection(user_id: int) -> dict[str, Any]:
     captured = getattr(CONNECTION_CONTEXT, "value", None)
     if captured and captured[0] == user_id:
         return captured[1]
-    value = _saved_connection(user_id)
-    if value.get("mode") == "managed":
-        from .managed_comfyui import status
-        state = status()
-        if state["state"] != "ready":
-            raise RuntimeError("内置视频引擎尚未启动；点击生成会自动启动，也可在 ComfyUI 工作台手动启动。")
-        return {**DEFAULT_CONNECTION, "mode": "managed", "name": "OCV 内置 ComfyUI", "base_url": state["base_url"]}
-    return value
+    return _saved_connection(user_id)
 
 
 def _managed_execution(function):
@@ -138,22 +132,15 @@ def _managed_execution(function):
         profile = (args[1] if len(args) > 1 and isinstance(args[1], dict) else
                    video_profile(user_id, args[0] if args else kwargs["profile_id"]))
         previous = getattr(CONNECTION_CONTEXT, "value", None)
-        if profile.get("engine", "external") != "managed":
-            CONNECTION_CONTEXT.value = (user_id, {**_saved_connection(user_id), "mode": "external"})
-            try:
-                return function(user_id, *args, **kwargs)
-            finally:
-                CONNECTION_CONTEXT.value = previous
-        from .managed_comfyui import execution_lease
-        if callable(kwargs.get("progress")):
-            kwargs["progress"]("正在检查并启动 OCV 内置视频引擎")
-        with execution_lease(required_models=profile.get("required_models"),
-                             required_nodes={n['class_type'] for n in profile.get('workflow', {}).values()}) as url:
-            CONNECTION_CONTEXT.value = (user_id, {**DEFAULT_CONNECTION, "mode": "managed", "base_url": url})
-            try:
-                return function(user_id, *args, **kwargs)
-            finally:
-                CONNECTION_CONTEXT.value = previous
+        if profile.get("runtime") == "tela":
+            return function(user_id, *args, **kwargs)
+        if profile.get("engine") == "managed":
+            raise ValueError("内置视频已切换为 Tela，请重新选择预设")
+        CONNECTION_CONTEXT.value = (user_id, {**_saved_connection(user_id), "mode": "external"})
+        try:
+            return function(user_id, *args, **kwargs)
+        finally:
+            CONNECTION_CONTEXT.value = previous
     return wrapped
 
 
@@ -183,24 +170,20 @@ def _url(connection: dict[str, Any], path: str) -> str:
 def _profiles(user_id: int) -> list[dict[str, Any]]:
     values = _read_json(_user_root(user_id) / "profiles.json", [])
     values = values if isinstance(values, list) else []
-    from .managed_comfyui import builtin_profiles, maintenance_enabled
-    builtins = builtin_profiles()
-    managed = []
-    for builtin in builtins:
-        saved = next((item for item in values if item.get("id") == builtin["id"]), None)
-        current = {**saved, "engine": "managed", "managed_builtin": True} if saved and maintenance_enabled() else builtin
-        managed.append(current)
-    builtin_ids = {item["id"] for item in builtins}
-    return [*managed, *[item for item in values if item.get("id") not in builtin_ids]]
+    return local_tela.profiles() + [item for item in values if item.get("engine") != "managed"
+                                    and not item.get("managed_builtin")
+                                    and not str(item.get("id")).startswith("ocv-h3-")]
 
 
 def video_profile(user_id: int, profile_id: str) -> dict[str, Any]:
+    profile_id = local_tela.canonical(profile_id)
     value = next((item for item in _profiles(user_id) if item.get("id") == profile_id), None)
     if not value:
         raise ValueError("所选 ComfyUI 工作流预设不存在，请回到画面编排重新选择")
     if value.get("kind") != "video":
         raise ValueError("所选 ComfyUI 预设不是跑视频工作流")
-    _api_graph(value.get("workflow") or {})
+    if value.get("runtime") != "tela":
+        _api_graph(value.get("workflow") or {})
     return value
 
 
@@ -268,6 +251,17 @@ def _video_dimensions(profile: dict[str, Any], ratio: str) -> tuple[int, int]:
             int(profile.get("default_height") or 720),
         ),
     )
+    if ratio not in ("16:9", "9:16"):
+        from .h3_limits import parse_ratio
+        parsed = parse_ratio(ratio)
+        if parsed is not None:
+            # Other ratios (1:1, 4:3, 3:4, 21:9…): exact proportion with no more pixels than the preset
+            # (same GPU cost), sides in multiples of 16.
+            from .h3_limits import same_area
+            try:
+                return same_area(ratio, base_width * base_height)
+            except ValueError:
+                pass
     landscape = ratio != "9:16"
     return (
         (max(base_width, base_height), min(base_width, base_height))
@@ -304,7 +298,8 @@ def _resource_estimate(profile: dict[str, Any], ratio: str, resolution: str, sec
         chosen["resolution_preset"] = resolution
     width, height = dimensions or _video_dimensions(chosen, ratio)
     mappings = WorkflowMappings.model_validate(profile.get("mappings") or {})
-    frames = max(1, math.ceil(seconds * mappings.fps))
+    frames = (local_tela.layout(width, height, seconds)[2] if profile.get("runtime") == "tela"
+              else max(1, math.ceil(seconds * mappings.fps)))
     pixels = width * height / (1280 * 720)
     workload = pixels * math.sqrt(frames / 240)
     # 1080p / ~13 s must remain high-risk on a 24 GB card: this class of
@@ -383,11 +378,27 @@ def _patch_graph(graph: dict[str, Any], mappings: WorkflowMappings, *, prompt: s
     return graph
 
 
-def _find_output_file(history: dict[str, Any], output_node_id: str) -> dict[str, str] | None:
+VIDEO_OUTPUT_SUFFIXES = {".mp4", ".webm", ".mov", ".mkv", ".m4v", ".avi", ".gif"}
+
+
+def _find_output_file(history: dict[str, Any], output_node_id: str, *, video_only: bool = False) -> dict[str, str] | None:
     outputs = history.get("outputs") if isinstance(history, dict) else None
     if not isinstance(outputs, dict):
         return None
     selected = outputs.get(str(output_node_id)) if output_node_id else None
+    if video_only:
+        # Workflows often also save a PNG preview; only a moving-picture file counts as the result.
+        ordered = ([selected] if isinstance(selected, dict) else []) + list(outputs.values())
+        for group in ordered:
+            if not isinstance(group, dict):
+                continue
+            for key in ("videos", "gifs", "images", "animated"):
+                for item in group.get(key) or []:
+                    if (isinstance(item, dict) and item.get("filename")
+                            and Path(str(item["filename"])).suffix.lower() in VIDEO_OUTPUT_SUFFIXES):
+                        return {"filename": str(item["filename"]), "subfolder": str(item.get("subfolder") or ""),
+                                "type": str(item.get("type") or "output")}
+        return None
     groups = [selected] if isinstance(selected, dict) else list(outputs.values())
     for group in groups:
         if not isinstance(group, dict):
@@ -478,14 +489,9 @@ def video_task_state(user_id: int, prompt_id: str, profile_id: str = "") -> str:
         return "missing"
     if profile_id:
         profile = video_profile(user_id, profile_id)
-        if profile.get("engine", "external") == "managed":
-            from .managed_comfyui import status
-            state = status()
-            if state["state"] != "ready":
-                return "missing"
-            connection = {**DEFAULT_CONNECTION, "mode": "managed", "base_url": state["base_url"]}
-        else:
-            connection = {**_saved_connection(user_id), "mode": "external"}
+        if profile.get("runtime") == "tela":
+            return "missing"  # synchronous subprocess: no persistent server queue
+        connection = {**_saved_connection(user_id), "mode": "external"}
     else:
         connection = _connection(user_id)
 
@@ -517,6 +523,37 @@ def video_task_state(user_id: int, prompt_id: str, profile_id: str = "") -> str:
     return "missing" if second == "absent" else second
 
 
+def _prompt_connection(user_id: int, profile_id: str) -> dict[str, Any] | None:
+    profile = video_profile(user_id, profile_id)
+    if profile.get("runtime") == "tela":
+        return None
+    return {**_saved_connection(user_id), "mode": "external"}
+
+
+def cancel_prompt(user_id: int, profile_id: str, prompt_id: str) -> str:
+    """Stop one prompt without touching other jobs: drop it from the pending queue, or interrupt it
+    only while it is the running prompt (the prompt_id body makes newer ComfyUI ignore a mismatch).
+    Returns removed / interrupted / finished / unknown."""
+    connection = _prompt_connection(user_id, profile_id)
+    if connection is None or not prompt_id:
+        return "unknown"
+    queued = _queued_prompt_ids(connection)
+    if queued is None:
+        return "unknown"
+    running, pending = queued
+    try:
+        if prompt_id in pending:
+            requests.post(_url(connection, "/queue"), json={"delete": [prompt_id]}, timeout=10).raise_for_status()
+            return "removed"
+        if prompt_id in running:
+            requests.post(_url(connection, connection["interrupt_path"]), json={"prompt_id": prompt_id},
+                          timeout=10).raise_for_status()
+            return "interrupted"
+    except requests.RequestException:
+        return "unknown"
+    return "finished"
+
+
 def _job_path(user_id: int, job_id: str) -> Path:
     if not re.fullmatch(r"[0-9a-f]{32}", job_id):
         raise HTTPException(404, "任务不存在")
@@ -529,11 +566,13 @@ def _save_job(path: Path, value: dict[str, Any]) -> None:
 
 
 def _upload_reference(connection: dict[str, Any], source: Path) -> str:
+    # A unique name per upload: tasks queued on the same ComfyUI must never read each other's inputs.
+    remote_name = f"ocv-{uuid.uuid4().hex[:12]}-{source.name}"
     with source.open("rb") as stream:
         response = requests.post(
             _url(connection, connection["upload_path"]),
-            files={"image": (source.name, stream, mimetypes.guess_type(source.name)[0] or "application/octet-stream")},
-            data={"type": "input", "overwrite": "true"}, timeout=120,
+            files={"image": (remote_name, stream, mimetypes.guess_type(source.name)[0] or "application/octet-stream")},
+            data={"type": "input", "overwrite": "false"}, timeout=120,
         )
     response.raise_for_status()
     payload = response.json()
@@ -553,8 +592,13 @@ def run_video_profile(user_id: int, profile_id: str, *, prompt: str, image_path:
                       duration: float, ratio: str, output_path: Path, progress=None,
                       should_stop=None, seed: int = -1, existing_prompt_id: str = '',
                       on_submitted=None, audio_path: Path | None = None,
-                      resolution: str = '', dimensions: tuple[int, int] | None = None) -> None:
-    """Run one configured video preset synchronously for a storyboard worker."""
+                      resolution: str = '', dimensions: tuple[int, int] | None = None,
+                      interrupt_on_stop: bool = True, reference_audio_lipsync: bool = False) -> None:
+    """Run one configured video preset synchronously for a storyboard worker.
+
+    interrupt_on_stop=False: stopping only ends local waiting; the caller removes its own prompt with
+    cancel_prompt (the global /interrupt could hit another job that is running at that moment).
+    """
     profile = video_profile(user_id, profile_id)
     if resolution:
         if resolution == 'custom':
@@ -563,9 +607,20 @@ def run_video_profile(user_id: int, profile_id: str, *, prompt: str, image_path:
         elif resolution not in VIDEO_RESOLUTION_PRESETS:
             raise ValueError('不支持的视频分辨率')
         profile = {**profile, 'resolution_preset': resolution}
+    width, height = dimensions or _video_dimensions(profile, ratio)
+    if profile.get("runtime") == "tela":
+        if existing_prompt_id:
+            raise ValueError("旧任务无法通过 Tela 查询，请重新生成本镜")
+        try:
+            from .managed_comfyui_worker import render
+            return render(profile["id"], prompt=prompt, image_path=image_path, duration=duration,
+                          dimensions=(width, height), output_path=output_path, progress=progress,
+                          should_stop=should_stop, seed=seed, audio_path=audio_path,
+                          reference_audio_lipsync=reference_audio_lipsync)
+        except InterruptedError as exc:
+            raise ComfyUIStopped("本地 Tela 生成已停止") from exc
     connection = _connection(user_id)
     mappings = WorkflowMappings.model_validate(profile.get("mappings") or {})
-    width, height = dimensions or _video_dimensions(profile, ratio)
     actual_seed = seed if seed >= 0 else uuid.uuid4().int % (2**63 - 1)
     prompt_id = str(existing_prompt_id or '').strip()
     if prompt_id:
@@ -602,6 +657,8 @@ def run_video_profile(user_id: int, profile_id: str, *, prompt: str, image_path:
     timeout_notified = False
     while time.monotonic() < deadline:
         if should_stop and should_stop():
+            if not interrupt_on_stop:
+                raise ComfyUIStopped("已停止等待 ComfyUI 结果。")
             if not interrupted:
                 try:
                     requests.post(_url(connection, connection["interrupt_path"]), timeout=10).raise_for_status()
@@ -620,7 +677,12 @@ def run_video_profile(user_id: int, profile_id: str, *, prompt: str, image_path:
             failure = _history_failure(history)
             if failure:
                 raise RuntimeError(failure)
-            result = _find_output_file(history, mappings.output_node_id)
+            result = _find_output_file(history, mappings.output_node_id, video_only=True)
+            status = history.get("status") if isinstance(history.get("status"), dict) else {}
+            finished = status.get("completed") is True or str(status.get("status_str") or "").lower() == "success"
+            if not result and finished:
+                # The task has definitely ended (not merely "history not there yet"): no video will come.
+                raise RuntimeError("ComfyUI 任务已结束，但没有输出视频（只有图片或没有任何输出）；请检查预设的输出节点")
             if result:
                 if progress:
                     progress("ComfyUI 已生成结果，正在下载视频")
@@ -715,13 +777,14 @@ def overview(request: Request) -> dict[str, Any]:
     user_id = int(require_user(request)["id"])
     connection = _saved_connection(user_id)
     profiles = _profiles(user_id)
-    from .managed_comfyui import maintenance_enabled
-    return {"connection": connection, "managed_maintenance": maintenance_enabled(), "profiles": [{**value, "workflow": None, "nodes": _node_summary(_api_graph(value["workflow"]))} for value in profiles]}
+    return {"connection": connection, "managed_maintenance": False,
+            "profiles": [{**value, "workflow": None, "nodes": [] if value.get("runtime") == "tela"
+                          else _node_summary(_api_graph(value["workflow"]))} for value in profiles]}
 
 
 @router.get("/resource-estimate")
 def resource_estimate(request: Request, profile_id: str = Query(min_length=1, max_length=80),
-                      ratio: Literal["16:9", "9:16"] = "16:9",
+                      ratio: str = "16:9",
                       resolution: str = Query(default="", max_length=12),
                       seconds: float = Query(default=10, gt=0, le=120),
                       width: int | None = Query(default=None, ge=32, le=8192),
@@ -735,8 +798,11 @@ def resource_estimate(request: Request, profile_id: str = Query(min_length=1, ma
         profile = video_profile(user_id, profile_id)
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
-    return _resource_estimate(profile, ratio, resolution, seconds, _available_resources(),
-                              (width, height) if resolution == 'custom' else None)
+    try:
+        return _resource_estimate(profile, ratio, resolution, seconds, _available_resources(),
+                                  (width, height) if resolution == 'custom' else None)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.put("/connection")
@@ -751,12 +817,6 @@ def save_connection(payload: ConnectionRequest, request: Request) -> dict[str, A
 def test_connection(payload: ConnectionRequest, request: Request) -> dict[str, Any]:
     require_user(request)
     value = _validate_connection(payload.model_dump())
-    if value.get("mode") == "managed":
-        from .managed_comfyui import ensure_ready
-        try:
-            value = {**DEFAULT_CONNECTION, "base_url": ensure_ready()}
-        except RuntimeError as exc:
-            raise HTTPException(400, str(exc)) from exc
     started = time.monotonic()
     try:
         response = requests.get(_url(value, "/system_stats"), timeout=8)
@@ -772,9 +832,7 @@ def test_connection(payload: ConnectionRequest, request: Request) -> dict[str, A
 @router.put("/profiles")
 def save_profile(payload: ProfileRequest, request: Request) -> dict[str, Any]:
     user_id = int(require_user(request)["id"])
-    from .managed_comfyui import builtin_profiles, maintenance_enabled
-    builtin_ids = {item["id"] for item in builtin_profiles()}
-    if not maintenance_enabled() and (payload.engine == "managed" or payload.id in builtin_ids):
+    if payload.engine == "managed" or payload.id.startswith("ocv-h3-"):
         raise HTTPException(403, "内置视频工作流由 OCV 维护，请通过 Launcher 更新；自定义工作流请使用外部 ComfyUI。")
     try:
         graph = _api_graph(payload.workflow)
@@ -792,7 +850,7 @@ def save_profile(payload: ProfileRequest, request: Request) -> dict[str, Any]:
     if mappings.output_node_id and mappings.output_node_id not in graph:
         raise HTTPException(400, f"输出节点 {mappings.output_node_id} 不存在")
     values = _profiles(user_id)
-    values = [value] + [item for item in values if item.get("id") != profile_id]
+    values = [value] + [item for item in values if not item.get("managed_builtin") and item.get("id") != profile_id]
     _write_json(_user_root(user_id) / "profiles.json", values[:50])
     return {**value, "workflow": None, "nodes": _node_summary(graph)}
 
@@ -803,7 +861,7 @@ def get_profile(profile_id: str, request: Request) -> dict[str, Any]:
     value = next((item for item in _profiles(user_id) if item.get("id") == profile_id), None)
     if not value:
         raise HTTPException(404, "工作流预设不存在")
-    return {**value, "nodes": _node_summary(_api_graph(value["workflow"]))}
+    return {**value, "nodes": [] if value.get("runtime") == "tela" else _node_summary(_api_graph(value["workflow"]))}
 
 
 @router.post("/capture-latest")
@@ -840,7 +898,7 @@ def delete_profile(profile_id: str, request: Request) -> dict[str, bool]:
     remaining = [value for value in values if value.get("id") != profile_id]
     if len(remaining) == len(values):
         raise HTTPException(404, "工作流预设不存在")
-    _write_json(_user_root(user_id) / "profiles.json", remaining)
+    _write_json(_user_root(user_id) / "profiles.json", [p for p in remaining if not p.get("managed_builtin")])
     return {"deleted": True}
 
 
@@ -850,6 +908,8 @@ async def create_job(request: Request, profile_id: str = Form(...), prompt: str 
     profile = next((value for value in _profiles(user_id) if value.get("id") == profile_id), None)
     if not profile:
         raise HTTPException(404, "工作流预设不存在")
+    if profile.get("runtime") == "tela":
+        raise HTTPException(400, "请从动态视频或 AI 图生视频使用 Tela，外部工作台只执行自定义工作流")
     if not prompt.strip():
         raise HTTPException(400, "请填写提示词")
     job_id = uuid.uuid4().hex

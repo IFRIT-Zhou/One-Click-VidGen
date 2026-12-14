@@ -151,8 +151,9 @@ def verification(path, before, after, ids, audio_hash):
         'subtitles_unchanged': before.get('scenes') == after.get('scenes'),
         'narration_groups_unchanged': before.get('narration_groups') == after.get('narration_groups'),
         'other_shots_unchanged': untouched_before == untouched_after,
-        'timing_unchanged': [{k: s.get(k) for k in ('id', 'slide_ids', 'start', 'end', 'duration', 'kind')} for s in before['shots']]
-            == [{k: s.get(k) for k in ('id', 'slide_ids', 'start', 'end', 'duration', 'kind')} for s in after['shots']],
+        # Patched shots may switch static/video (an explicit patch field); untouched shots are compared in full above.
+        'timing_unchanged': [{k: s.get(k) for k in ('id', 'slide_ids', 'start', 'end', 'duration')} for s in before['shots']]
+            == [{k: s.get(k) for k in ('id', 'slide_ids', 'start', 'end', 'duration')} for s in after['shots']],
     }
     if not all(checks.values()):
         raise ValueError('局部写入保护核查未通过')

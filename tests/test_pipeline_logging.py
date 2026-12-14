@@ -3,6 +3,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+from backend.app.cloud_client import CloudApiError
+from backend.app.cloud_tts import CloudTtsQueueFull
 from backend.app.pipeline import (
     Job,
     JobStore,
@@ -16,6 +18,29 @@ from backend.app.pipeline import (
 
 
 class PipelineLoggingTest(unittest.TestCase):
+    def test_cluster_queue_refusal_is_actionable_and_cleared_on_manual_resume(self):
+        store = JobStore()
+        job = Job(id="queue-test", status="running", step="tts", request={"tts_engine": "cluster"})
+        refused = CloudTtsQueueFull(CloudApiError("Queue quota exceeded", status_code=429))
+        with (
+            patch("backend.app.pipeline.run_pipeline", side_effect=refused),
+            patch("backend.app.pipeline.upsert_generation_job"),
+            patch("backend.app.pipeline.append_generation_job_log"),
+            patch.object(store, "run_async") as run_async,
+        ):
+            store._run_guarded(job)
+            self.assertEqual(job.status, "failed")
+            self.assertEqual(job.step, "tts")
+            self.assertEqual(job.message, CloudTtsQueueFull.title)
+            self.assertTrue(job.error.startswith("[CLUSTER_TTS_QUEUE_FULL] "))
+            self.assertNotIn("_cloud_job_id", job.request)
+            run_async.assert_not_called()
+            result = store.resume(job)
+            self.assertIsNone(result["error"])
+            self.assertEqual(result["id"], "queue-test")
+            self.assertEqual(result["request"].get("_cloud_tts_attempt", 1), 1)
+            run_async.assert_called_once_with(job, resume=True, priority=True)
+
     def test_tts_fatal_error_reaches_job_error(self) -> None:
         job = Job(id="missing-driver", step="tts")
         store = Mock()

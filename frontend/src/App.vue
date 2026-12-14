@@ -407,7 +407,7 @@
               <button class="ghost-btn stop-btn" type="button" :disabled="!canCancelGeneration || cancellingGeneration" @click="cancelGeneration">
                 {{ cancellingGeneration ? '正在停止...' : '停止生成' }}
               </button>
-              <button class="ghost-btn" type="button" :disabled="!canResumeGeneration || resumingGeneration" @click="resumeGeneration">
+              <button v-if="!activeTtsQueueNotice" class="ghost-btn" type="button" :disabled="!canResumeGeneration || resumingGeneration" @click="resumeGeneration">
                 {{ resumingGeneration ? '正在续跑...' : '断点续跑' }}
               </button>
               <button v-if="canContinueStepMode" class="primary-btn" type="button" :disabled="resumingGeneration" @click="resumeGeneration">
@@ -454,7 +454,15 @@
         </nav>
 
         <section v-if="activePage === 'workspace'" class="workspace-page stack" :class="guidedWorkspaceClass">
-        <section v-if="form.step_mode" class="guided-workflow-shell" aria-label="分步制作流程">
+        <section v-if="activeTtsQueueNotice && (!form.step_mode || guidedHasExistingWorkflow)" class="panel" role="alert">
+          <h2>{{ activeTtsQueueNotice.title }}</h2>
+          <p>{{ activeTtsQueueNotice.description }}</p>
+          <div class="inline-actions">
+            <button type="button" class="primary-btn" :disabled="resumingGeneration" @click="retryClassicQueueTts">{{ resumingGeneration ? '正在重试…' : activeTtsQueueNotice.retryLabel }}</button>
+            <a href="#jobs" @click="showFullLogs = true">查看任务日志</a>
+          </div>
+        </section>
+        <section v-else-if="form.step_mode" class="guided-workflow-shell" aria-label="分步制作流程">
           <div class="guided-stage-strip">
             <div v-for="stage in guidedStageSteps" :key="stage.key" class="guided-stage-chip" :class="guidedStageChipClass(stage.key)">
               <span>{{ stage.index }}</span>
@@ -633,7 +641,8 @@
                 </div>
               </div>
               <p v-if="ttsEngine === 'drama3'" class="local-tts-hardware-note">Drama 3 本地试验 · Built with Fish Audio。建议 24GB 显卡，串行配音；使用有授权的参考音频。暂不支持 IndexTTS 情绪参数，未接入云端。{{ health.drama3_online ? '组件就绪' : '组件尚未就绪，请先独立部署' }}</p>
-              <label v-if="ttsEngine === 'drama3'" class="stack"><span>参考音频文字稿（必填，须与上传音频逐字对应）</span><textarea v-model="form.drama3_reference_text" maxlength="2000" rows="3" placeholder="请填写参考音频实际说出的内容，不是待生成文案。"/></label>
+              <div v-if="ttsEngine === 'drama3'" class="drama3-reference-auto"><button class="ghost-btn compact-btn" type="button" :disabled="drama3ReferenceBusy || !form.tts_voice_id" @click="transcribeDrama3Reference">{{ drama3ReferenceBusy ? '听写中…' : '自动听写参考音频' }}</button><small class="muted">{{ drama3ReferenceMessage || '用本机语音识别自动填写下方文字稿，不花钱' }}</small></div>
+              <label v-if="ttsEngine === 'drama3'" class="stack"><span>参考音频文字稿（必填，须与参考音频逐字对应）</span><textarea v-model="form.drama3_reference_text" maxlength="2000" rows="3" placeholder="请填写参考音频实际说出的内容，不是待生成文案。"/></label>
               <div v-if="ttsEngine === 'indextts25'" class="local-tts-hardware-note">
                 <strong>本地配音需要 NVIDIA 显卡</strong>
                 <span>建议至少 8GB 显存，并保持并行数 1；6GB 及以下显存建议改用集群 GPU 或 Qwen-TTS。</span>
@@ -641,7 +650,8 @@
               </div>
               <div v-if="['indextts25', 'drama3'].includes(ttsEngine)" class="form-grid tts-param-grid">
                 <div class="script-upload-field tts-voice-upload">
-                  <span>上传本地参考音色</span>
+                  <label class="stack tts-voice-preset"><span>推荐音色</span><select :value="form.tts_voice_id.startsWith('ocv:') ? form.tts_voice_id : ''" @change="selectTtsVoicePreset($event.target.value)"><option value="" disabled>{{ form.tts_voice_id.startsWith('upload:') ? '正在使用上传的音色' : '示例音色（旧默认）' }}</option><option v-for="voice in ttsVoicePresets" :key="voice.id" :value="voice.id">{{ voice.name }} · {{ voice.gender }}声</option></select></label>
+                  <span>或上传本地参考音色</span>
                   <div class="tts-voice-picker-row">
                     <label class="script-file-picker">
                       <input type="file" accept=".wav,.mp3,.flac,audio/wav,audio/mpeg,audio/flac" @change="uploadTtsVoice" />
@@ -1288,7 +1298,7 @@
           <div class="panel-head">
             <div>
               <div class="eyebrow">任务</div>
-              <h2>{{ activeJob?.message || '等待任务' }}</h2>
+              <h2>{{ activeTtsQueueNotice?.title || activeJob?.message || '等待任务' }}</h2>
             </div>
             <span class="progress-percent">{{ activeJob?.progress || 0 }}%</span>
           </div>
@@ -2102,7 +2112,8 @@
             </div>
 
               <p v-if="ttsEngine === 'drama3'" class="local-tts-hardware-note">Drama 3 本地试验 · Built with Fish Audio。建议 24GB 显卡，串行配音；使用有授权的参考音频。暂不支持 IndexTTS 情绪参数，未接入云端。{{ health.drama3_online ? '组件就绪' : '组件尚未就绪，请先独立部署' }}</p>
-              <label v-if="ttsEngine === 'drama3'" class="stack"><span>参考音频文字稿（必填，须与上传音频逐字对应）</span><textarea v-model="form.drama3_reference_text" maxlength="2000" rows="3" placeholder="请填写参考音频实际说出的内容，不是待生成文案。"/></label>
+              <div v-if="ttsEngine === 'drama3'" class="drama3-reference-auto"><button class="ghost-btn compact-btn" type="button" :disabled="drama3ReferenceBusy || !form.tts_voice_id" @click="transcribeDrama3Reference">{{ drama3ReferenceBusy ? '听写中…' : '自动听写参考音频' }}</button><small class="muted">{{ drama3ReferenceMessage || '用本机语音识别自动填写下方文字稿，不花钱' }}</small></div>
+              <label v-if="ttsEngine === 'drama3'" class="stack"><span>参考音频文字稿（必填，须与参考音频逐字对应）</span><textarea v-model="form.drama3_reference_text" maxlength="2000" rows="3" placeholder="请填写参考音频实际说出的内容，不是待生成文案。"/></label>
             <div v-if="ttsEngine === 'indextts25'" class="local-tts-hardware-note module1-hardware-note">
               <strong>本地配音需要 NVIDIA 显卡</strong>
               <span>建议至少 8GB 显存，并保持并行数 1；6GB 及以下显存建议改用集群 GPU 或 Qwen-TTS。</span>
@@ -2144,6 +2155,7 @@
                     </div>
                   </div>
                   <div v-if="['indextts25', 'drama3'].includes(ttsEngine)" class="script-upload-field">
+                    <label class="stack tts-voice-preset"><span>推荐音色</span><select :value="form.tts_voice_id.startsWith('ocv:') ? form.tts_voice_id : ''" @change="selectTtsVoicePreset($event.target.value)"><option value="" disabled>{{ form.tts_voice_id.startsWith('upload:') ? '正在使用上传的音色' : '示例音色（旧默认）' }}</option><option v-for="voice in ttsVoicePresets" :key="voice.id" :value="voice.id">{{ voice.name }} · {{ voice.gender }}声</option></select></label>
                     <div class="tts-voice-picker-row">
                       <label class="script-file-picker">
                         <input type="file" accept=".wav,.mp3,.flac,audio/wav,audio/mpeg,audio/flac" @change="uploadTtsVoice" />
@@ -2725,5 +2737,14 @@ import ModelInstallGuide from './components/ModelInstallGuide.vue'
 import DynamicTextModeSelector from './components/DynamicTextModeSelector.vue'
 import ShotPlanningLimit from './components/ShotPlanningLimit.vue'
 import GuidedServiceRoutes from './components/GuidedServiceRoutes.vue'
-export default { components: { Announcements, IcanChannelHint, GuidedServiceRoutes, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, DynamicTextModeSelector, ReferenceMaterials }, setup: useWorkspace }
+import { clusterTtsQueueNotice } from './ttsEditorState.js'
+export default {
+  computed: { activeTtsQueueNotice() { return clusterTtsQueueNotice(this.activeJob) } },
+  methods: {
+    async retryClassicQueueTts() {
+      try { await this.resumeGeneration(this.activeJob.id) }
+      catch (error) { window.alert(error.message || '暂时无法重试，请查看任务日志。') }
+    },
+  },
+  components: { Announcements, IcanChannelHint, GuidedServiceRoutes, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, DynamicTextModeSelector, ReferenceMaterials }, setup: useWorkspace }
 </script>

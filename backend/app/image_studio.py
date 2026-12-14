@@ -5,11 +5,13 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import shutil
 import threading
 import time
 import uuid
 from typing import Literal
+from urllib.parse import urlsplit
 
 import requests
 from fastapi import APIRouter, HTTPException, Request
@@ -27,13 +29,37 @@ LOCK = threading.RLock()
 ACTIVE: set[tuple[int, str]] = set()
 QUEUED = []
 RUNNING_LANES = {}
+RH_STUDIO_MODELS = {
+    'sunburst_2_5': 'rhart-image-g-2.5-official-token/sunburst',
+    'flare_2_6': 'rhart-image-g-2.6-official-token/flare',
+}
+# Smallest exact-ratio canvas on RH's 16px grid above its 655,360-pixel minimum.
+FLARE_SIZES = {
+    '2:1': '1152x576', '16:9': '1280x720', '3:2': '1008x672', '1:1': '816x816',
+    '3:4': '720x960', '2:3': '672x1008', '9:16': '720x1280', '21:9': '1344x576',
+}
+
+
+def _rh_usage(value: object) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    usage = {}
+    for key in ('thirdPartyConsumeMoney', 'consumeMoney', 'consumeCoins'):
+        raw = value.get(key)
+        if type(raw) not in (str, int, float):
+            continue
+        amount = str(raw).strip()
+        if len(amount) <= 32 and re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', amount):
+            usage[key] = amount
+    return usage
 
 
 def enqueue(user, path, record, config, client=None):
     import module4_video_render as visual
     candidates = config.get('_studio_configs') or [config]
     def lane_for(item):
-        return hashlib.sha256((str(user)+'|'+str(item.get('endpoint'))+'|'+str(item.get('api_key'))).encode()).hexdigest()
+        endpoint = item.get('_studio_lane_endpoint') or item.get('endpoint')
+        return hashlib.sha256((str(user)+'|'+str(endpoint)+'|'+str(item.get('api_key'))).encode()).hexdigest()
     with LOCK:
         config = dict(min(candidates, key=lambda item: RUNNING_LANES.get(lane_for(item), 0)
                           + sum(entry[5] == lane_for(item) for entry in QUEUED)))
@@ -89,6 +115,8 @@ class ImageRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=20000)
     provider: Literal['custom', 'pool'] = 'custom'
     method: Literal['running', 'ican'] = 'running'
+    rh_model: Literal['profile', 'sunburst_2_5', 'flare_2_6'] = 'profile'
+    transparent_background: bool = False
     size: ImageSize = "2560x1440"
     profile_id: str | None = Field(default=None, max_length=80)
     ratio: Literal['2:1', '16:9', '3:2', '1:1', '3:4', '2:3', '9:16', '21:9'] = '2:1'
@@ -109,9 +137,47 @@ def save(path: Path, record: dict) -> None:
         temp.replace(path / 'record.json')
 
 
+def _official_rh_origin(url: str) -> str:
+    parsed = urlsplit(url)
+    if (parsed.scheme != 'https' or parsed.hostname not in {
+            'runninghub.ai', 'www.runninghub.ai', 'runninghub.cn', 'www.runninghub.cn'}
+            or parsed.username is not None or parsed.password is not None or parsed.port not in (None, 443)):
+        raise ValueError('RH 图片模型只能使用指向 RunningHub 官方 HTTPS 地址的个人图像 API 配置；不会转发其他服务的密钥')
+    return 'https://' + parsed.hostname
+
+
+def _rh_preset_config(item: dict, preset: str) -> dict:
+    import module4_video_render as visual
+    if item.get('cloud_pool') == '1' or item.get('protocol', 'async_task') != 'async_task':
+        raise ValueError('RH 图片模型需要个人 RunningHub 异步 API 配置，不支持号池或 OpenAI 兼容配置')
+    original = visual._runninghub_generate_url(item)
+    origin = _official_rh_origin(original)
+    if item.get('base_url') and _official_rh_origin(item['base_url']) != origin:
+        raise ValueError('RH 图片模型配置的 API 地址与密钥所属地址不一致')
+    # The legacy env configuration has no base_url in its resolved dictionary.
+    # An explicitly overridden submit URL must not repurpose a third-party key.
+    if not item.get('base_url'):
+        _official_rh_origin(visual._runninghub_url('/'))
+    model = RH_STUDIO_MODELS[preset]
+    route = origin + '/openapi/v2/' + model + '/'
+    return {**item, 'model': model, 'endpoint': route+'text-to-image', 'reference_endpoint': route+'edit',
+            'query_url': origin+'/openapi/v2/query', '_studio_lane_endpoint': original,
+            '_rh_origin': origin}
+
+
 def config_for(user: int, data: ImageRequest):
     import module4_video_render as visual
     client = None
+    rh_preset = data.rh_model in RH_STUDIO_MODELS
+    if data.transparent_background and not rh_preset:
+        raise ValueError('原生透明背景需要选择 RH 2.5 Sunburst 或 2.6 Flare')
+    if rh_preset:
+        if data.provider != 'custom' or data.method != 'running':
+            raise ValueError('该模型只使用个人 RunningHub API，不使用号池或 ICAN')
+        if not data.profile_id:
+            raise ValueError('请选择已保存的 RunningHub 官方图像配置；不会自动借用默认渠道的密钥')
+        if len(data.prompt.strip()) < 2:
+            raise ValueError('RH 图片模型的提示词至少需要 2 个字符')
     if data.provider == 'pool':
         from .cloud_client import cloud_client_for
         client = cloud_client_for(user)
@@ -127,7 +193,7 @@ def config_for(user: int, data: ImageRequest):
     else:
         if data.profile_id:
             from .image_profiles import profile_provider_configs, profile_snapshot
-            snapshot = profile_snapshot(data.profile_id, data.resolution)
+            snapshot = profile_snapshot(data.profile_id, None if data.rh_model == 'flare_2_6' else data.resolution)
             configs = profile_provider_configs(snapshot)
             config = dict(configs[0])
             config['profile_name'] = snapshot.get('name') or ''
@@ -136,6 +202,11 @@ def config_for(user: int, data: ImageRequest):
             if not configs:
                 raise ValueError('请先在接口与服务中保存图像 API 配置')
             config = dict(configs[0])
+        if rh_preset:
+            configs = [_rh_preset_config(item, data.rh_model) for item in configs]
+            config.update(configs[0])
+            if any(item['_rh_origin'] != config['_rh_origin'] for item in configs):
+                raise ValueError('请使用只包含同一 RunningHub 官方地址的配置')
     config['ratio'] = data.ratio
     from .config import _parse_env_lines
     saved = _parse_env_lines(Path(__file__).resolve().parents[2] / '.env')
@@ -185,8 +256,16 @@ def _execute(user: int, path: Path, record: dict, config: dict, cloud_pool_clien
     generation_attempted = False
     try:
         image_control.check()
-        payload = dict(prompt=record['prompt'], aspectRatio=record['ratio'], resolution=record['resolution'])
-        if config.get('model'):
+        flare = record.get('rh_model') == 'flare_2_6'
+        payload = ({'prompt': record['prompt'], 'size': record['rh_size'], 'complexity': 'low'} if flare else
+                   dict(prompt=record['prompt'], aspectRatio=record['ratio'], resolution=record['resolution']))
+        rh_preset = record.get('rh_model') in RH_STUDIO_MODELS
+        if rh_preset:
+            if not config.get('_rh_origin') or config['_rh_origin'] != record.get('rh_origin'):
+                raise ValueError('RH 图片原任务的接口地址已改变，不能换渠道提交或续查')
+            payload.update(background='transparent' if record.get('transparent_background') else 'auto',
+                           outputFormat='png', quality='low' if flare else 'medium')
+        elif config.get('model'):
             payload['model'] = config['model']
         endpoint = config['endpoint']
         if config.get('cloud_pool') == '1':
@@ -236,11 +315,16 @@ def _execute(user: int, path: Path, record: dict, config: dict, cloud_pool_clien
             task_id = record.get('remote_task_id')
             if not task_id:
                 response = visual._request_with_cloud_refresh(
-                    session, 'POST', endpoint, json=payload, headers=headers, config=config, timeout=60
+                    session, 'POST', endpoint, json=payload, headers=headers, config=config, timeout=60,
+                    **({'allow_redirects': False} if rh_preset else {})
                 )
                 response.raise_for_status()
                 result = response.json()
-                task_id = visual._find_first_key(result, {'taskId', 'taskID', 'id'})
+                task_id = result.get('taskId') if rh_preset else visual._find_first_key(result, {'taskId', 'taskID', 'id'})
+                if rh_preset and not task_id:
+                    code = visual._runninghub_error_code(result)
+                    if code in (1014, 40310):
+                        raise RuntimeError(f'RunningHub 拒绝此 Key 使用此图片模型（{code}）；请核对标准模型 API 的共享 Key 权限。未自动重试')
             else:
                 result = {}
             if not task_id:
@@ -253,17 +337,30 @@ def _execute(user: int, path: Path, record: dict, config: dict, cloud_pool_clien
                 image_control.check()
                 response = visual._request_with_cloud_refresh(
                     session, 'POST', config.get('query_url') or visual._runninghub_url('/openapi/v2/query'),
-                    json={'taskId': task_id}, headers=headers, config=config, timeout=60
+                    json={'taskId': task_id}, headers=headers, config=config, timeout=60,
+                    **({'allow_redirects': False} if rh_preset else {})
                 )
                 response.raise_for_status()
                 result = response.json()
                 status = str(visual._find_first_key(result, {'status', 'state', 'taskStatus'}) or '').upper()
+                if rh_preset and not status:
+                    detail = visual._runninghub_error_message(result) or '接口未返回任务状态'
+                    raise RuntimeError('RH 图片模型 无法查询原任务：' + detail + '；未重新提交出图')
                 record.update(remote_status=status, remote_checked_at=time.time())
+                if flare and status == 'SUCCESS':
+                    usage = _rh_usage(result.get('usage'))
+                    if usage:
+                        record['rh_usage'] = usage
                 record['message'] = ('云端排队中，尚未返回图片' if status == 'QUEUED' else '云端正在生成，等待原任务结果')
                 save(path, record)
-                url = visual._find_image_url(result, base_url=config.get('cloud_base_url'))
+                url = visual._find_image_url(result, base_url=config.get('cloud_base_url')) if not rh_preset else None
                 if status in {'FAILED','FAILURE','ERROR','CANCELLED','CANCELED','REJECTED','BLOCKED','ABORTED','TERMINATED','TIMEOUT','TIMED_OUT','EXPIRED'}:
                     raise RuntimeError(f"{status} / {visual._runninghub_result_error_code(result)}: " + (visual._runninghub_error_message(result) or '服务端未提供详细原因'))
+                if rh_preset and status == 'SUCCESS':
+                    url = next((row.get('url') for row in (result.get('results') or [])
+                                if isinstance(row, dict) and isinstance(row.get('url'), str) and row['url']), '')
+                    if not url:
+                        raise RuntimeError('RH 图片模型 已完成，但没有返回图片下载地址；未重新提交任务')
                 if url:
                     downloaded = visual._request_with_cloud_refresh(
                         session, 'GET', url, config=config, timeout=120
@@ -277,8 +374,17 @@ def _execute(user: int, path: Path, record: dict, config: dict, cloud_pool_clien
                             raise ValueError('模型输出画幅与蒙版参考不符，未使用结果')
                         picture.load()
                         image_control.check()
-                        output = (layer_image_studio.process_proposal(path, record, picture)
-                                  if 'layer_matte' in record or 'layer_plate' in record else picture)
+                        if rh_preset and record.get('transparent_background'):
+                            if picture.format != 'PNG':
+                                raise ValueError('RH 图片模型 未返回所请求的透明 PNG（结果不是 PNG）；未自动重试')
+                            rgba = picture.convert('RGBA')
+                            low, high = rgba.getchannel('A').getextrema()
+                            if low == 255 or high == 0:
+                                raise ValueError('RH 图片模型 结果没有可用的透明素材（全不透明或全透明）；未自动重试')
+                            output = rgba
+                        else:
+                            output = (layer_image_studio.process_proposal(path, record, picture)
+                                      if 'layer_matte' in record or 'layer_plate' in record else picture)
                         record['width'], record['height'] = output.size
                         output.save(path/'result.png', format='PNG')
                     record.update(status='completed', message='生成完成')
@@ -329,6 +435,8 @@ def create(data: ImageRequest, request: Request):
     path = None
     try:
         config, cloud_pool_client = config_for(user, data)
+        if data.rh_model in RH_STUDIO_MODELS and data.references and config.get('reference_images') is False:
+            raise ValueError('所选个人 API 配置未启用参考图能力')
         sources = []
         for reference in data.references:
             if reference.startswith('history:'):
@@ -341,6 +449,8 @@ def create(data: ImageRequest, request: Request):
                 source = upload_path(user, reference)
             if source.suffix.lower() not in {'.jpg','.jpeg','.png','.webp'} or not source.is_file():
                 raise ValueError('参考图片不存在或格式不支持')
+            if data.rh_model in RH_STUDIO_MODELS and source.stat().st_size >= 50 * 1024 * 1024:
+                raise ValueError('RH 图片模型 每张参考图须小于 50 MB；未提交出图任务')
             sources.append(source)
         identity = uuid.uuid4().hex
         path = folder(user, identity)
@@ -355,6 +465,12 @@ def create(data: ImageRequest, request: Request):
                       size=data.size, ratio=data.ratio,
                       profile_id=data.profile_id, profile_name=config.get('profile_name') or '',
                       resolution=data.size if data.provider == 'pool' and data.method == 'ican' else config['resolution'], references=names)
+        if data.rh_model in RH_STUDIO_MODELS:
+            record.update(rh_model=data.rh_model, transparent_background=data.transparent_background,
+                          rh_origin=config['_rh_origin'])
+            if data.rh_model == 'flare_2_6':
+                # Neither the legacy resolution nor the ICAN-only size describes this job.
+                record.update(rh_size=FLARE_SIZES[data.ratio], resolution='')
         if data.provider == 'pool' and data.method == 'ican':
             from math import gcd
             width, height = map(int, data.size.split('x'))
@@ -407,13 +523,18 @@ def resume_existing(user: int, identity: str, *, query_only=False):
             raise HTTPException(409, '原任务没有云端编号，无法继续查询；请先核对提交结果')
         try:
             config, client = config_for(user, ImageRequest(**{
-                key: record[key] for key in ('prompt', 'provider', 'method', 'profile_id', 'ratio', 'references') if key in record
+                key: record[key] for key in ('prompt', 'provider', 'method', 'profile_id', 'ratio', 'references',
+                                              'rh_model', 'transparent_background') if key in record
             }, size=record.get('size','2560x1440') if record.get('provider')=='pool' and record.get('method')=='ican' else '2560x1440',
                 resolution=record['resolution'] if record['resolution'] in ('1k', '2k', '4k') else ''))
         except Exception as exc:
             if getattr(exc, 'code', '') == 'CLOUD_LOGIN_REQUIRED':
                 raise HTTPException(401, '[CLOUD_LOGIN_REQUIRED] 登录已过期，请重新登录') from exc
+            if record.get('rh_model') in RH_STUDIO_MODELS and isinstance(exc, ValueError):
+                raise HTTPException(409, str(exc)) from exc
             raise
+        if record.get('rh_model') in RH_STUDIO_MODELS and record.get('rh_origin') != config.get('_rh_origin'):
+            raise HTTPException(409, '原 RH 图片任务的接口地址已改变；请恢复原配置后继续查询，不会重新出图')
         if record.get('remote_task_id') and config.get('cloud_pool') != '1':
             candidates = config.get('_studio_configs') or [config]
             digest = record.get('credential_fingerprint')

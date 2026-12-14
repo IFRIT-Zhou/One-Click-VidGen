@@ -1,12 +1,13 @@
 <script setup>
 import { computed } from 'vue'
-const props = defineProps({ maxDuration: {type: [Number, String], default: 14}, recommended: {type: Boolean, default: true}, backend: String })
+const props = defineProps({ maxDuration: {type: [Number, String], default: 14}, recommended: {type: Boolean, default: true}, backend: String, profileId: String })
 const emit = defineEmits(['update:maxDuration', 'update:recommended'])
 const locked = computed(() => props.backend === 'cloud_h3' && props.recommended)
-const displayed = computed(() => locked.value ? 14 : props.maxDuration)
+const tela = computed(() => props.backend === 'comfyui' && props.profileId?.startsWith('ocv-h3-'))
+const displayed = computed(() => locked.value || (tela.value && props.maxDuration > 14) ? 14 : props.maxDuration)
 function changeDuration(event) {
   const value = event.target.value === '' ? '' : Number(event.target.value)
-  emit('update:maxDuration', value)
+  emit('update:maxDuration', tela.value && value > 14 ? 14 : value)
 }
 const invalid = computed(() => !locked.value && (!Number.isInteger(props.maxDuration) || props.maxDuration < 4))
 </script>
@@ -21,7 +22,7 @@ const invalid = computed(() => !locked.value && (!Number.isInteger(props.maxDura
    <span>采用集群推荐上限：14 秒</span>
   </label>
   <small v-if="invalid" role="alert">请输入至少 4 秒的整数。</small>
-  <p v-else class="planning-limit-hint">上限不是目标时长，按最终配音与字幕规划。<template v-if="backend==='cloud_h3'">取消勾选可规划长镜头，超过 14 秒的镜头需拆分或单独更换生成通道。</template><template v-else>长镜头需所选生成模型支持。</template></p>
+  <p v-else class="planning-limit-hint">上限不是目标时长，按最终配音与字幕规划。<template v-if="backend==='cloud_h3'">取消勾选可规划长镜头，超过 14 秒的镜头需拆分或单独更换生成通道。</template><template v-else-if="tela">本地 Tela 最高 14 秒。</template><template v-else>长镜头需所选生成模型支持。</template></p>
  </div>
 </template>
 <style scoped>

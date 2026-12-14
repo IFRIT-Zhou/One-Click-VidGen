@@ -23,11 +23,11 @@ def prepare(destination, copy=False):
     manifest = {"schema": 1, "packs": {}, "files": []}
     for profile in video["profiles"]:
         pack = installation(profile_id=profile["id"])
-        paths = ["comfyui/" + x["path"] for x in pack["items"]]
+        paths = ["tela/" + x["path"] for x in pack["items"]]
         manifest["packs"][profile["id"]] = {"name": profile["name"], "paths": paths,
                                                    "bytes": sum(x["bytes"] for x in pack["items"])}
     for item in video["items"]:
-        relative = "comfyui/" + item["path"]
+        relative = "tela/" + item["path"]
         target = destination / relative
         if copy and not item["ready"]:
             raise RuntimeError("源模型缺失或不完整：" + item["path"])

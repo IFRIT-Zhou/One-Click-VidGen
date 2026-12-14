@@ -12,7 +12,7 @@ from PIL import Image, ImageOps
 
 from .gemini_client import generate_gemini_text, parse_json_response
 from .video_agents import ask_json, design_core_images, direct_motion, write_image_prompts, write_video_prompts
-from .video_director_contracts import SPEECH_ATTRIBUTION_CONTRACT
+from .video_director_contracts import MOTION_FEASIBILITY, SPEECH_ATTRIBUTION_CONTRACT
 from .video_medical_director import medical_contract
 from .video_motion_plan import normalize_motion_plan, repair_generated_participant_membership
 from .video_text_policy import (VISUAL_FIRST, dynamic_text_mode, text_mode_contract,
@@ -130,6 +130,8 @@ def revise_motion(context: dict, shot: dict, references: list[dict], action: str
                'reference_catalog': references}
     from .presenter_mode import presenter_contract
     system = MOTION_SYSTEM + medical_contract(context, 'motion') + presenter_contract(context)
+    if refresh_basis == 'image':
+        system += MOTION_FEASIBILITY
     system += '\n本次重建动作方案：不得从旧镜头补回未被当前依据要求的主体、时代、分屏或场景。refresh_basis=image 时仅以实际核心画面和本镜字幕构建自然动作；refresh_basis=action 时以 manual_action 为首要画面要求。'
     if not action.strip() and refresh_basis == 'image':
         system += '\n本镜由用户从静态改为动态，尚无 manual_action。请依据现有核心图、原文和表达目的设计适合时长的自然动作过程；保留主体与场景，不另起剧情，不受之前静态判定约束。'

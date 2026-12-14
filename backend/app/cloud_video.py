@@ -128,7 +128,7 @@ def workflow(capabilities):
     result = next((row for row in candidates if (row.get('workflow_id') or row.get('id')) == 'h3-fast'), None)
     if not result or result.get('available', capabilities.get('available', False)) is not True:
         raise ValueError('集群 H3 暂不可用，请稍后刷新')
-    return result
+    return {'audio_supported': capabilities.get('audio_supported', False), **result}
 
 
 def cloud_audio_policy(record, shot):
@@ -145,6 +145,15 @@ def dimensions_for(capabilities, options, ratio, seconds=14):
     advertised = list(allowed)
     allowed = [pair for pair in allowed if fits_dimensions(*pair, seconds)]
     portrait = ratio == '9:16'
+    if ratio not in ('16:9', '9:16') and options.get('resolution') != 'custom' and selected.get('free_dimensions') is True:
+        # Other ratios once the cluster accepts free sizes: the largest exact-ratio size inside the 1664×936 box.
+        # Without that capability the original orientation-based selection below stays unchanged.
+        from .h3_limits import fit_ratio, parse_ratio
+        if parse_ratio(ratio) is None:
+            raise ValueError(f'画面比例无效：{ratio}')
+        dimensions = fit_ratio(ratio)
+        validate_dimensions(*dimensions, seconds)
+        return selected, dimensions
     if options.get('resolution') == 'custom':
         dimensions = (options.get('width'), options.get('height'))
         validate_dimensions(*dimensions, seconds)
@@ -208,7 +217,7 @@ def handles(identity, data, user_id):
                    record.get('creation_parameters', {}).get('video_generation_backend')) == 'cloud_h3' for s in chosen)
 
 
-def generate_cloud(identity, data, user_id):
+def generate_cloud(identity, data, user_id, *, replace_api=False):
     from . import video_generation as vg
     client = cloud_client_for(user_id)
     try:
@@ -231,13 +240,17 @@ def generate_cloud(identity, data, user_id):
         shots = [s for s in record['shots'] if s['kind']=='video' and not studio.has_vibe_output(s) and (not data.shot_ids or s['id'] in data.shot_ids) and (data.regenerate_completed or s.get('video_status')!='completed')]
         if not shots:
             raise HTTPException(409, '没有需要生成的镜头')
+        if replace_api:
+            if len(shots) != 1 or not vg.unresolved_api(shots[0]) or studio.uses_vibe(shots[0]):
+                raise HTTPException(409, '原视频状态已变化，请刷新本镜后重新确认')
+            studio.shot_editable(record, data.revision, shots[0]['id'], next_options_only=True)
         resolved = {}
         try:
             for shot in shots:
                 options = vg._resolve_generation_options(record, shot, user_id, data.options or data.shot_options.get(shot['id']))
                 if options['backend'] != 'cloud_h3':
                     raise ValueError('本次请单独选择集群 H3 镜头，或将全部动态镜头统一设置为集群 H3')
-                if shot.get('video_request') and not shot.get('video_terminal') and shot.get('video_status') != 'completed':
+                if not replace_api and shot.get('video_request') and not shot.get('video_terminal') and shot.get('video_status') != 'completed':
                     if shot['video_request'].get('backend') != 'cloud_h3' or data.regenerate_completed:
                         raise ValueError('原任务尚未确认结束，请先继续查询，不能重复生成')
                 vg._inputs(path, record, shot)
@@ -246,7 +259,7 @@ def generate_cloud(identity, data, user_id):
                 if studio.image_edit_key(record['id'], shot['id']) in studio.IMAGE_EDITS or (shot.get('image_task') or {}).get('status')=='running':
                     raise ValueError('请等待图片编辑完成')
                 previous=shot.get('video_request') or {}
-                if previous and not shot.get('video_terminal') and shot.get('video_status')!='completed':
+                if not replace_api and previous and not shot.get('video_terminal') and shot.get('video_status')!='completed':
                     frozen_dimensions=(previous.get('width'),previous.get('height'))
                     if options.get('resolution')=='custom' and (options.get('width'),options.get('height'))!=frozen_dimensions:
                         raise ValueError('原任务尚未结束，不能更换尺寸，请先查询原任务')
@@ -255,7 +268,7 @@ def generate_cloud(identity, data, user_id):
                 validate_duration(shot, workflow(capabilities))
                 selected, dimensions = dimensions_for(capabilities, options, record['settings'].get('ratio','16:9'), shot['generation_duration'])
                 if cloud_audio_policy(record, shot)[0]:
-                    if selected.get('audio_supported', capabilities.get('audio_supported')) is not True:
+                    if selected.get('audio_supported') is not True:
                         raise ValueError('当前集群 H3 暂未开启参考音频，请联系管理员')
                     if not vg._asset(path, record.get('audio') or 'assets/audio.wav').is_file():
                         raise ValueError('项目缺少已确认配音，请先完成配音或上传已有配音')
@@ -263,7 +276,11 @@ def generate_cloud(identity, data, user_id):
         except ValueError as exc:
             raise HTTPException(409,str(exc)) from exc
         for shot in shots:
-            if data.regenerate_completed or (shot.get('video_terminal') and (shot.get('video_request') or {}).get('backend') != 'cloud_h3'):
+            if replace_api:
+                old_execution = shot.get('video_execution_started')
+                studio._invalidate_shot_video(record, shot, '用户要求重新生成：单独改用集群 H3，原 API 记录保留，不取消也不重发')
+                shot['video_history'][-1].update(video_backend='api', video_execution_started=old_execution)
+            elif data.regenerate_completed or (shot.get('video_terminal') and (shot.get('video_request') or {}).get('backend') != 'cloud_h3'):
                 studio._invalidate_shot_video(record,shot,'用户明确重新生成集群 H3 片段')
             shot['video_generation_options']=resolved[shot['id']][0]
             shot['video_queued']=True
@@ -299,27 +316,21 @@ def _worker(path,user_id,identities,resolved,event):
                 record=studio.read(path);shot=copy.deepcopy(studio._find_shot(record,identity))
             saved=shot.get('video_request') or {}
             if not saved or shot.get('video_terminal'):
-                prompt=shot['video_prompt']
+                prompt=vg.enforce_no_auto_subtitles(shot['video_prompt']) if options['h3_prompt_agent'] else shot['video_prompt']
                 reference_audio, lipsync = cloud_audio_policy(record, shot)
                 if reference_audio:
+                    if selected.get('audio_supported') is not True:
+                        raise ValueError('当前集群 H3 暂未开启参考音频，请联系管理员')
                     from .presenter_mode import spoken_text
                     prompt = vg._prompt_with_reference_audio(prompt, lipsync=lipsync)
                     if lipsync and spoken_text(shot).strip():
                         prompt += '\n【仅用于发音，不可上屏的台词】\n' + spoken_text(shot)
-                    shot['video_prompt'] = prompt
-                    voice = vg._asset(path, record.get('audio') or 'assets/audio.wav')
-                    digest = hashlib.sha256()
-                    with voice.open('rb') as stream:
-                        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                            digest.update(chunk)
-                    shot['reference_audio_digest'] = digest.hexdigest()
                 if options['h3_prompt_agent']:
                     stage='H3 提示词转换（语言模型）'
                     update(identity,video_progress_message='正在转换 H3 提示词（语言模型），尚未提交视频任务')
-                    with studio.project_language_scope(user_id,studio.planning_parameters(record)):
-                        prompt,_=vg.convert_for_h3(shot,int(shot['generation_duration']),image_path=studio._storyboard_image_path(path,shot),
-                            reference_audio=reference_audio, lipsync=lipsync,
-                            project_default_style=(record.get('creation_parameters') or {}).get('visual_style_prompt') or '')
+                    prompt,source,reused=vg._prepare_h3(path,record,shot,prompt,reference_audio,lipsync,user_id)
+                    update(identity,h3_prompt=prompt,h3_prompt_source=source,h3_prompt_skill=vg.H3_SKILL_SOURCE,
+                           h3_cache_version=2,video_progress_message='已复用 H3 提示词' if reused else '已缓存 H3 提示词')
                 if event.is_set(): break
                 stage='本地请求准备'
                 with studio.LOCK:

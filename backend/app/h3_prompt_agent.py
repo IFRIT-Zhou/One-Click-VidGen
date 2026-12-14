@@ -1,7 +1,6 @@
 """Convert OCV's model-neutral motion prompt into MiniMax H3 Ref2VA format.
 
-The contract is intentionally isolated from the storyboard Agents.  It runs only
-when a project explicitly enables it for a local ComfyUI video workflow.
+The conversion and validated cache belong to the shot, not the rendering engine.
 """
 from __future__ import annotations
 
@@ -20,6 +19,7 @@ from .video_text_policy import approved_visible_texts, visual_first_prompt_issue
 
 
 H3_SKILL_SOURCE = "MiniMax-AI/MiniMax-H3 h3-prompt-writing + OCV community Ref2V refinements"
+_CONTRACT_REVISION = 17
 _SECTIONS = (
     "subject_definitions",
     "summary",
@@ -37,7 +37,12 @@ _SUBTITLE_POLICY = (
     "cards, explanatory overlays, or watermarks. Only exact approved short in-scene text may appear "
     "inside its assigned object or bubble; never turn it into subtitles."
 )
-_PICTURE_ACTION_ANCHOR = (
+_PICTURE_APPEARANCE_ANCHOR = (
+    "<Picture 1> supplies the appearance of its depicted elements when they appear in the described sequence."
+)
+# A v16 repair could add this even to a shot with no visual action. Never emit
+# it again or count it as an action when validating previously generated text.
+_LEGACY_OPENING_ANCHOR = (
     "<Picture 1> anchors the opening composition; its depicted elements may unfold over time "
     "rather than remain simultaneous."
 )
@@ -77,10 +82,10 @@ Follow the official h3-prompt-writing skill contract:
    overall_soundscape, non_diegetic_music.
 2. Write the section bodies in English. Keep dialogue, lyrics, and visible scene text in their
    original language. Never translate or invent visible text.
-3. The actual core-storyboard image is attached to this request. Inspect its pixels before writing.
-   Use <Picture 1> consistently. It is the supplied core-storyboard image and a composition/action
-   anchor. It may be a near-opening image, but it is not a command to keep every depicted element
-   visible at once or to return to the same composition at the end.
+3. Inspect the core-storyboard image if attached. Use <Picture 1> as the appearance reference.
+   It may depict a later stage or combine several stages. The approved video prompt determines
+   what is visible when: match the reference composition at the opening if requested, but do not
+   show later elements early or return to that composition merely because it is in the image.
 4. Use concrete chronological stages with [Shot N] and [HH:MM-HH:MM]. The final timestamp must
    exactly equal requested_duration_seconds. Normally 4-15 seconds is recommended;
    a user-selected longer duration must be preserved exactly.
@@ -130,8 +135,8 @@ Follow the official h3-prompt-writing skill contract:
    short strings may appear only inside their approved in-scene container and must never become subtitles.
 14. Describe change rather than redundantly reconstructing the attached image. Do not restate every
    visible hairstyle, clothing color, prop, or background object inside each shot. Instead explicitly
-   preserve identity, drawing style, composition, spatial relations, lighting and palette from
-   <Picture 1>, then describe only what moves, appears, disappears, changes, or receives emphasis.
+   preserve identity, rendering style, lighting and palette from <Picture 1>; describe what moves,
+   appears, disappears or receives emphasis within the framing approved for that stage.
 15. Each [Shot N] must follow this internal order: composition and framing; referenced subjects;
    environment/light continuity; visible action arc; camera movement; precisely triggered diegetic
    sound effects; and the screen position/time at which <Picture 1> content is used. Keep one coherent
@@ -200,32 +205,29 @@ def _repair_section_structure(prompt: str) -> str:
         lambda match: '\n\n' + re.sub(r'[ \t-]+', '_', match.group(1).lower()) + ':\n',
         prompt,
     ).strip()
-    for name in _SECTIONS:
-        if len(re.findall(rf'(?im)^\s*{name}\s*:', prompt)) > 1:
+    # Split in the provider's actual order before applying defaults. _section_bounds
+    # assumes canonical order and would otherwise attach prose to the wrong label.
+    matches = list(re.finditer(rf'(?m)^({"|".join(_SECTIONS)}):', prompt))
+    bodies = {}
+    for index, match in enumerate(matches):
+        name = match.group(1)
+        if name in bodies:
             raise ValueError(f'H3 转换结果包含重复的 {name} 段落，请重新转换')
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(prompt)
+        bodies[name] = prompt[match.end():end].strip()
+    if 'detailed_description' not in bodies:
+        raise H3PromptIncomplete('H3 转换结果缺少 detailed_description 动作/阶段内容')
     defaults = {
         "subject_definitions": "<Picture 1> is the supplied core storyboard image and visual anchor.",
         "summary": "Create the approved target-video action using <Picture 1> as the visual anchor.",
-        "retention_analysis": "<Picture 1> is preserved for composition, subjects, style, lighting, and spatial relationships.",
+        "retention_analysis": "<Picture 1> supplies subject appearance, style, lighting, and palette.",
         "overall_soundscape": "Generate only scene-appropriate environmental ambience and physical action sound effects.",
         "non_diegetic_music": "N/A; no background music.",
     }
-    for index, name in enumerate(_SECTIONS):
-        if re.search(rf"(?im)^\s*{re.escape(name)}\s*:\s*", prompt):
-            continue
-        if name == 'detailed_description':
-            raise H3PromptIncomplete('H3 转换结果缺少 detailed_description 动作/阶段内容')
-        insertion = f"{name}:\n{defaults[name]}\n\n"
-        next_match = None
-        for later in _SECTIONS[index + 1:]:
-            next_match = re.search(rf"(?im)^\s*{re.escape(later)}\s*:\s*", prompt)
-            if next_match:
-                break
-        if next_match:
-            prompt = prompt[:next_match.start()] + insertion + prompt[next_match.start():]
-        else:
-            prompt = prompt.rstrip() + "\n\n" + insertion.rstrip()
-    return prompt.strip()
+    sections = {**defaults, **bodies}
+    prefix = prompt[:matches[0].start()].strip()
+    ordered = '\n\n'.join(f'{name}:\n{sections[name]}' for name in _SECTIONS)
+    return (prefix + '\n\n' + ordered).strip()
 
 
 def _section_bounds(prompt: str) -> dict[str, tuple[int, int]]:
@@ -267,7 +269,7 @@ def _require_action_description(prompt: str) -> None:
     """
     body = _section_body(prompt, 'detailed_description')
     for boilerplate in (
-        _SUBTITLE_POLICY, _PICTURE_ACTION_ANCHOR, _LIPSYNC_DIRECTION, _AUDIO_TIMING_DIRECTION,
+        _SUBTITLE_POLICY, _PICTURE_APPEARANCE_ANCHOR, _LEGACY_OPENING_ANCHOR, _LIPSYNC_DIRECTION, _AUDIO_TIMING_DIRECTION,
         'The approved action unfolds continuously while preserving <Picture 1>.',
         'The approved action unfolds continuously across the requested duration.',
         'Create the approved target-video action using <Picture 1> as the visual anchor.',
@@ -308,15 +310,15 @@ def _repair_picture_label(prompt: str) -> str:
     if "<Picture 1>" not in prompt:
         prompt = _insert_in_section(
             prompt, "subject_definitions",
-            "<Picture 1> is the supplied core storyboard image and the composition and action anchor for the target video.",
+            "<Picture 1> is the supplied core storyboard image and appearance reference.",
         )
     # The official skill expects labels to stay meaningful across the analysis
     # and playback description. Add only the missing relationship statements.
     bounds = _section_bounds(prompt)
     for section, sentence in (
         ("summary", "[reference generation] Use <Picture 1> as the visual anchor for the approved target-video action."),
-        ("retention_analysis", "<Picture 1> is partially preserved for composition, subject identity, style, and spatial relationships."),
-        ("detailed_description", _PICTURE_ACTION_ANCHOR),
+        ("retention_analysis", "<Picture 1> supplies subject identity, rendering style, palette, and materials."),
+        ("detailed_description", _PICTURE_APPEARANCE_ANCHOR),
     ):
         start, end = bounds.get(section, (0, 0))
         if start == end or "<Picture 1>" in prompt[start:end]:
@@ -418,7 +420,7 @@ def _enforce_reference_audio(prompt: str, *, reference_audio: bool, lipsync: boo
 
 
 def _validate(prompt: str, duration: int, *, reference_audio: bool = False,
-              lipsync: bool = False) -> str:
+              lipsync: bool = False, standalone: bool = False) -> str:
     prompt = _repair_section_structure(prompt)
     positions = []
     for name in _SECTIONS:
@@ -448,9 +450,20 @@ def _validate(prompt: str, duration: int, *, reference_audio: bool = False,
     # Prevent a malformed response from silently becoming an expensive GPU run.
     if len(prompt) < 500 or len(prompt) > 16000:
         raise ValueError("H3 转换结果长度异常")
-    if duration < 4:
+    if duration < 4 and not standalone:
         raise ValueError("H3 镜头请求至少需要4秒")
     return _repair_section_structure(prompt)
+
+
+def validate_standalone_h3(prompt: str, seconds: float) -> str:
+    """The calling AI supplies the conversion. Never bill a hidden language call."""
+    import math
+    if not 1 <= seconds <= 14 or '<Audio 1>' in prompt:
+        raise ValueError('单项 H3 需要 1–14 秒，暂不接收参考音频')
+    try:
+        return _validate(prompt, math.ceil(seconds), standalone=True)
+    except ValueError as exc:
+        raise ValueError(f'请先将动作描述转换为 H3 六段式提示词再提交：{exc}。未调用语言模型或视频引擎。') from exc
 
 
 def source_fingerprint(shot: dict[str, Any], duration: int, *, reference_audio: bool = False,
@@ -464,10 +477,11 @@ def source_fingerprint(shot: dict[str, Any], duration: int, *, reference_audio: 
         "core_image_digest": image_digest,
         "spoken_text": [row.get('text', '') for row in shot.get('source_subtitles', [])] if reference_audio else [],
         "audio_digest": shot.get('reference_audio_digest', '') if reference_audio else '',
-        "audio_interval": [shot.get('start'), shot.get('duration')] if reference_audio else [],
+        "audio_interval": [0 if str(shot.get('reference_audio_digest', '')).startswith('pcm:')
+                           else shot.get('start'), shot.get('duration')] if reference_audio else [],
         "skill": H3_SKILL_SOURCE,
         "project_default_style": project_default_style,
-        "contract": 16,
+        "contract": _CONTRACT_REVISION,
     }
     return hashlib.sha256(json.dumps(source, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -494,21 +508,32 @@ def _unapproved_emphasis_issues(prompt: str, source: str) -> list[str]:
     return []
 
 
-def convert_for_h3(shot: dict[str, Any], duration: int, *, reference_audio: bool = False,
-                   lipsync: bool = False, image_path: Path | None = None, project_default_style: str = '') -> tuple[str, str]:
-    """Return ``(H3 prompt, source fingerprint)`` for one frozen storyboard shot."""
-    image_data, image_digest = _image_data(image_path)
+def cached_for_h3(shot, duration, *, reference_audio, lipsync, image_digest, project_default_style):
     fingerprint = source_fingerprint(shot, duration, reference_audio=reference_audio, lipsync=lipsync,
                                      image_digest=image_digest, project_default_style=project_default_style)
     cached = str(shot.get("h3_prompt") or "").strip()
     if cached and shot.get("h3_prompt_source") == fingerprint:
         try:
             validated = _validate(cached, duration, reference_audio=reference_audio, lipsync=lipsync)
-            if not _unapproved_emphasis_issues(validated, str(shot.get('video_prompt') or '')):
+            script = '\n'.join(str(row.get('text') or '') for row in shot.get('source_subtitles', []))
+            if (not _unapproved_emphasis_issues(validated, str(shot.get('video_prompt') or ''))
+                    and not visual_first_prompt_issues(_section_body(validated, 'detailed_description'), shot.get('motion_plan'))
+                    and (not (reference_audio and lipsync) or script in _section_body(validated, 'subject_definitions'))):
                 return validated, fingerprint
-        except H3PromptIncomplete:
+        except ValueError:
             # Do not reuse old padded prompts or rewrite the user's stored shot.
             pass
+    return None, fingerprint
+
+
+def convert_for_h3(shot: dict[str, Any], duration: int, *, reference_audio: bool = False,
+                   lipsync: bool = False, image_path: Path | None = None, project_default_style: str = '') -> tuple[str, str]:
+    """Return (validated H3 prompt, source fingerprint) for one frozen storyboard shot."""
+    image_data, image_digest = _image_data(image_path)
+    cached, fingerprint = cached_for_h3(shot, duration, reference_audio=reference_audio, lipsync=lipsync,
+                                         image_digest=image_digest, project_default_style=project_default_style)
+    if cached:
+        return cached, fingerprint
     generic = str(shot.get("video_prompt") or "").strip()
     if not generic:
         raise ValueError("通用视频提示词为空，无法转换为 H3 提示词")
@@ -523,7 +548,7 @@ def convert_for_h3(shot: dict[str, Any], duration: int, *, reference_audio: bool
         "core_storyboard_image_attached": bool(image_data),
         "core_storyboard_image_sha256": image_digest,
         "reference_assets": [
-            {"label": "<Picture 1>", "role": "core storyboard image / composition and action anchor"}
+            {"label": "<Picture 1>", "role": "core storyboard image / appearance reference"}
         ] + ([{"label": "<Audio 1>", "role": "final TTS segment / timing and performance reference"}]
              if reference_audio else []),
     }
@@ -551,7 +576,7 @@ def convert_for_h3(shot: dict[str, Any], duration: int, *, reference_audio: bool
                 raise ValueError('missing h3_prompt string')
         except (json.JSONDecodeError, ValueError, TypeError) as exc:
             if attempt == 2:
-                raise ValueError('H3 提示词转换返回格式不正确，已自动重试 2 次仍未取得有效 JSON；尚未提交 ComfyUI，原提示词及素材保留。请稍后重试或切换语言模型。') from exc
+                raise ValueError('H3 提示词转换返回格式不正确，已自动重试 2 次仍未取得有效 JSON；尚未提交视频生成，原提示词及素材保留。请稍后重试或切换语言模型。') from exc
             retry_feedback = (
                 '\nYour previous response could not be parsed as the required JSON object. '
                 'Regenerate from the same approved inputs. Return only one valid JSON object '
@@ -613,7 +638,11 @@ def convert_for_h3(shot: dict[str, Any], duration: int, *, reference_audio: bool
         raise ValueError("H3 转换结果重新加入了未选用的画中文字：" + "；".join(issues))
     if reference_audio and lipsync:
         text = payload['spoken_text']
-        if text and text not in _section_body(prompt, 'subject_definitions'):
+        # Some JSON providers double-escape line breaks inside the script.
+        # Compare without changing the user's script or other quoted content.
+        definitions = _section_body(prompt, 'subject_definitions')
+        normalized = re.sub(r'\\r\\n|\\n|\r\n?', '\n', definitions)
+        if text and text not in definitions and text not in normalized:
             prompt = _insert_in_section(prompt, 'subject_definitions',
                 '<Audio 1> exact spoken script (pronunciation only, never visible text):\n' + text)
     return prompt, fingerprint

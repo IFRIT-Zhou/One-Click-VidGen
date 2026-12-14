@@ -42,7 +42,7 @@ class H3PromptAuthorityTests(unittest.TestCase):
     def test_format_retry_is_bounded_and_does_not_mutate_shot(self):
         shot = {'video_prompt': 'Approved scene.'}
         with patch.object(agent, 'generate_gemini_text', return_value='{"h3_prompt" "broken"}') as generate:
-            with self.assertRaisesRegex(ValueError, '已自动重试 2 次.*尚未提交 ComfyUI'):
+            with self.assertRaisesRegex(ValueError, '已自动重试 2 次.*尚未提交视频生成'):
                 agent.convert_for_h3(shot, 10)
         self.assertEqual(generate.call_count, 3)
         self.assertEqual(shot, {'video_prompt': 'Approved scene.'})
@@ -101,6 +101,48 @@ class H3PromptAuthorityTests(unittest.TestCase):
         self.assertIn('as a timed event', args['system_prompt'])
         self.assertNotEqual(key, agent.source_fingerprint(shot, 10))
         self.assertEqual(shot, {'video_prompt': source})
+
+    def test_reference_at_later_reveal_does_not_override_approved_opening(self):
+        # Same pattern as a storyboard that uses a later wide view as its single
+        # core reference. The converter omits the reference label in the action.
+        action = ('Start on one blue node. Only in the second stage reveal the complete diagram.')
+        shot = {'video_prompt': action}
+        raw = 'detailed_description: [Shot 1] [00:00-00:10] ' + action
+        with patch.object(agent, 'generate_gemini_text', return_value=json.dumps({'h3_prompt': raw})) as ask:
+            prompt, _ = agent.convert_for_h3(shot, 10)
+        ask.assert_called_once()
+        payload = json.loads(ask.call_args.kwargs['user_prompt'])
+        self.assertEqual(payload['model_neutral_video_prompt'], action)
+        self.assertIn('appearance reference', payload['reference_assets'][0]['role'])
+        body = agent._section_body(prompt, 'detailed_description')
+        self.assertIn('<Picture 1>', body)
+        self.assertIn(action, body)
+        self.assertNotIn('opening composition', prompt)
+        self.assertEqual(agent._validate(prompt, 10), prompt)
+
+    def test_explicit_reference_first_frame_and_hold_are_preserved(self):
+        action = 'Open on the exact composition of <Picture 1> and hold still for the full shot.'
+        raw = 'detailed_description: [Shot 1] [00:00-00:10] ' + action
+        result = agent._validate(raw, 10)
+        self.assertEqual(agent._section_body(result, 'detailed_description').count('<Picture 1>'), 1)
+        self.assertIn(action, agent._section_body(result, 'detailed_description'))
+
+    def test_appearance_anchor_without_actions_cannot_be_submitted(self):
+        with self.assertRaises(agent.H3PromptIncomplete):
+            agent._validate('detailed_description: [Shot 1] [00:00-00:10] ' + agent._PICTURE_APPEARANCE_ANCHOR, 10)
+
+    def test_old_policy_cache_only_reconverts_when_this_shot_is_requested(self):
+        shot = {'video_prompt': 'The man watches clouds.', 'h3_prompt': INLINE}
+        with patch.object(agent, '_CONTRACT_REVISION', 16):
+            shot['h3_prompt_source'] = agent.source_fingerprint(shot, 10)
+        before = dict(shot)
+        with patch.object(agent, 'generate_gemini_text', return_value=json.dumps({'h3_prompt': INLINE})) as ask:
+            prompt, key = agent.convert_for_h3(shot, 10)
+            self.assertEqual(shot, before)
+            self.assertNotEqual(key, before['h3_prompt_source'])
+            self.assertEqual(agent.convert_for_h3(dict(shot, h3_prompt=prompt, h3_prompt_source=key), 10),
+                             (prompt, key))
+            ask.assert_called_once()
 
     def test_contour_emphasis_must_not_become_glow(self):
         bad = INLINE.replace('The white-robed man stays still',

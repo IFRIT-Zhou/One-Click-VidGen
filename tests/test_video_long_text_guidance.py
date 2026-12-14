@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import Mock
 from backend.app.video_text_policy import visual_first_long_text_issues
-from backend.app.video_agents import design_core_images, _finalize_prompts
+from backend.app.video_agents import design_core_images, direct_motion, _finalize_prompts
 
 
 class LongTextGuidanceTests(unittest.TestCase):
@@ -10,18 +11,35 @@ class LongTextGuidanceTests(unittest.TestCase):
                        '移除对话气泡“这是一句很长很长的解释性台词。”'):
             self.assertEqual(visual_first_long_text_issues(prompt), [])
 
-    def test_core_gets_targeted_visual_repair(self):
-        calls = []
-        def ask(system, data):
-            calls.append(data)
-            visual = ('主持人的对话气泡写着“这是一句很长很长的解释性台词。”'
-                      if len(calls) == 1 else '主持人指向无字报纸图案，观众抬头思考。')
-            return {'shots': [{'id': 'a', 'visual_description': visual}]}
+    def test_core_keeps_complete_equipment_label_without_paid_rewrite(self):
+        visual = '设备的铭牌标签显示“再循环回水压力监测装置”。'
+        self.assertTrue(visual_first_long_text_issues(visual))
+        ask = Mock(return_value={'shots': [{'id': 'a', 'visual_description': visual}]})
         rows = design_core_images({'video_direction': {'dynamic_text_mode': 'visual_first'}},
                                   [], [{'id': 'a'}], [], ask=ask)
-        self.assertEqual(len(calls), 2)
-        self.assertIn('画中长句', calls[1]['validation_errors'][0])
-        self.assertIn('无字报纸', rows[0]['visual_description'])
+        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(rows[0]['visual_description'], visual)
+
+    def test_density_does_not_retry_but_an_unregistered_label_still_does(self):
+        context = {'video_direction': {'dynamic_text_mode': 'visual_first'}}
+        labels = [dict(text=t, owner='机器', container='面板') for t in ('压力', '流量', '温度')]
+        plan = dict(version=2, participants=['机器'], scene_anchor='设备操作台',
+                    beats=[dict(action='面板亮起，说明框显示“压力”、“流量”和“温度”。', texts=labels)],
+                    reference_beat=1, reference_visual='机器面板尚未亮起。',
+                    reference_participants=['机器'], reference_texts=[])
+        shots = [dict(id=i, kind='video', visual_description=plan['reference_visual'],
+                      intent='认识仪表', reference_ids=[]) for i in ('a', 'b')]
+        good = dict(id='a', motion_plan=plan)
+        fixed = dict(id='b', motion_plan=plan)
+        broken = dict(id='b', motion_plan={**plan, 'beats': [{**plan['beats'][0], 'texts': labels[:2]}]})
+        ask = Mock(side_effect=[{'shots': [good, broken]}, {'shots': [fixed]}])
+        rows = direct_motion(context, shots, [], ask=ask)
+        self.assertEqual(ask.call_count, 2)
+        retry = ask.call_args.args[1]
+        self.assertEqual([s['id'] for s in retry['shots']], ['b'])
+        self.assertIn('漏登', retry['validation_errors'][0])
+        self.assertEqual(rows[0]['motion_plan']['beats'][0]['texts'], labels)
+        self.assertTrue(rows[0]['text_policy_warnings'])
 
     def test_selected_long_text_is_visible_warning_without_repeated_paid_retry(self):
         text = '这是一句很长很长的解释性台词。'

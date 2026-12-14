@@ -48,8 +48,10 @@ from .gemini_client import (
 )
 from .indextts25_local import (
     EMOTIONS,
+    default_voice_id,
     load_indextts25_config,
     resolve_voice_reference,
+    voice_presets,
 )
 from .local_tts_component import component_status as local_tts_component_status, start_install as start_local_tts_install
 from .qwen_tts import DEFAULT_VOICE as DEFAULT_QWEN_VOICE, voice_supports_instructions
@@ -175,7 +177,7 @@ class GenerateRequest(BaseModel):
     skip_text_correction: bool = False
     auto_split_long_text: bool = True
     split_text_threshold: int = Field(default=3000, ge=800, le=12000)
-    tts_voice_id: str = Field(default="voice_05.wav", max_length=180)
+    tts_voice_id: str = Field(default_factory=lambda: default_voice_id(), max_length=180)
     tts_speed: float = Field(default=1, ge=0.5, le=2)
     tts_volume: float = Field(default=1, ge=0.1, le=10)
     tts_pitch: int = Field(default=0, ge=-12, le=12)
@@ -568,6 +570,12 @@ app.include_router(agent_shot_kit_router)
 app.include_router(agent_toolbox_router)
 from .agent_review import router as agent_review_router
 app.include_router(agent_review_router)
+from .agent_tools import router as agent_tools_router
+app.include_router(agent_tools_router)
+from .agent_video_tool import router as agent_video_tool_router
+app.include_router(agent_video_tool_router)
+from .voice_reference_text import router as voice_reference_router
+app.include_router(voice_reference_router)
 from .image_profiles import router as image_profiles_router
 app.include_router(image_profiles_router)
 from .subtitle_preview import router as subtitle_preview_router
@@ -700,13 +708,22 @@ def _plugin_manifest_items() -> list[dict[str, Any]]:
     return items
 
 
+def _launcher_tasks() -> list[dict[str, Any]]:
+    from . import video_studio
+    tasks = store.active_job_summary() + edit_store.active_job_summary()
+    # ACTIVE holds absolute project paths. Report only the count, never paths.
+    tasks.extend({"id": f"video-studio-{i}", "status": "running", "step": "video_studio", "progress": 0}
+                 for i in range(len(video_studio.ACTIVE)))
+    return tasks
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     from .release_version import release_info
     indextts25 = load_indextts25_config()
     local_tts_component = local_tts_component_status()
     cloud = load_cloud_config()
-    active_tasks = store.active_job_summary() + edit_store.active_job_summary()
+    active_tasks = _launcher_tasks()
     return {
         "ok": True,
         "release": release_info(),
@@ -749,7 +766,7 @@ def health() -> dict[str, Any]:
 @app.get("/api/runtime-state")
 def runtime_state() -> dict[str, Any]:
     """Lightweight lifecycle status polled by Launcher; contains no user content."""
-    active_tasks = store.active_job_summary() + edit_store.active_job_summary()
+    active_tasks = _launcher_tasks()
     return {
         "ok": True,
         "server_started_at": SERVER_STARTED_AT,
@@ -1175,6 +1192,8 @@ def settings() -> dict[str, Any]:
         "tts": {
             "model": "official IndexTTS-2.5 · local BF16",
             "voices": list(indextts25.available_voices()),
+            "presets": [{key: voice.get(key, "") for key in ("id", "name", "gender", "description")}
+                        for voice in voice_presets()["voices"]],
             "emotions": list(EMOTIONS),
             "defaults": {
                 "voice_id": indextts25.default_voice,
@@ -1790,24 +1809,26 @@ def preflight_job(payload: GenerateRequest, request: Request) -> dict[str, Any]:
             from .comfyui_bridge import video_profile
             try:
                 profile = video_profile(int(user['id']), str(data.get('comfyui_profile_id') or ''))
+                if profile.get("runtime") == "tela":
+                    from .local_tela import require_ready
+                    require_ready()
                 h3_note = ' · H3 提示词转换 Agent 已启用' if data.get('comfyui_h3_prompt_agent') else ''
                 effective_reference_audio = bool(data.get('presenter_mode') or (data.get('comfyui_reference_audio') and
-                                                 not data.get('comfyui_h3_prompt_agent')))
+                                                 (profile.get('runtime') == 'tela' or not data.get('comfyui_h3_prompt_agent'))))
                 audio_note = ' · 注入本镜 TTS 参考音频' if effective_reference_audio else ''
                 if effective_reference_audio:
                     binding = (profile.get('mappings') or {}).get('audio') or {}
                     if not binding.get('node_id') or not binding.get('input_name'):
                         raise ValueError('所选 ComfyUI 工作流没有配置参考音频节点')
-                add('video_backend', '动态镜头生成', 'passed', f"本地 ComfyUI · {profile.get('name') or profile['id']}{h3_note}{audio_note}")
+                add('video_backend', '动态镜头生成', 'passed', f"本地 · {profile.get('name') or profile['id']}{h3_note}{audio_note}")
             except ValueError as exc:
                 add('video_backend', '动态镜头生成', 'error', str(exc))
         elif data.get('dynamic_video') and data.get('video_generation_backend') == 'cloud_h3':
             try:
                 from .cloud_video import workflow
                 capabilities = cloud_client_for(int(user['id'])).video_capabilities()
-                selected_workflow = workflow(capabilities)
-                if ((data.get('presenter_mode') or data.get('comfyui_reference_audio'))
-                        and selected_workflow.get('audio_supported', capabilities.get('audio_supported')) is not True):
+                selected = workflow(capabilities)
+                if (data.get('presenter_mode') or data.get('comfyui_reference_audio')) and selected.get('audio_supported') is not True:
                     raise ValueError('当前集群 H3 暂未开启参考音频，请联系管理员')
                 add('video_backend', '动态镜头生成', 'passed', '集群 H3：费率从云端读取，生成前确认；按请求时长收费')
             except (CloudApiError, ValueError) as exc:

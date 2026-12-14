@@ -27,6 +27,18 @@ runtime|GET|/runtime-state|read|读取 OCV 当前运行状态。
 agent_toolbox|GET|/agent/toolbox|read|本机可用的制作工具：FFmpeg/ffprobe 路径、OCV 自带 Python 及已装库（numpy、OpenCV、Pillow 等）、Node 与 Remotion、中文字体、显卡，以及 OCV 锚定动效渲染器的命令行用法。自己做动效前先看它。
 video_projects|GET|/agent/video-projects|read|轻量分页列出动态视频项目（新的在前）：id、名称、状态、revision、比例、镜头数、动态镜头数、时长、是否已导出；query.search 按名称或 ID 搜索，query.offset/limit（≤100）翻页。找项目优先用它，不要用 ocv_video_list（会返回全部项目的完整数据）。
 agent_budget|GET|/agent/budget|read|读取用户设定的 AI 预算：每天上限与累计上限（出图张数（总）、其中 Vibe 动效出图张数、付费动态视频镜头数、规划/改写任务数、整期制作期数），已用与剩余；null 表示不限。对 AI 通过 MCP 做的所有生成生效，不分项目。预算只能由用户在 OCV「插件与设置 → AI 预算」修改，超出时提交会被拒绝。
+agent_tts_voices|GET|/agent/tools/voices|read|单项配音可用的引擎与音色：本机 IndexTTS-2.5/Drama 3（不计费；Drama 3 必填参考音频原话）、Qwen（个人 API，按字数计费）、集群（号池积分，每开始的 200 字 0.2 积分，单次最多 20 句；音色另用 ocv_cloud_voices）。
+agent_tts_create|POST|/agent/tools/tts|generate|单项配音：不建项目，给一段文字和音色，后台合成整段 WAV，并返回实际时长和逐句起止时间，方便放进你自己的时间线（自己做视频、用户的出镜口播之间插一段解说等）。qwen、cluster 计入 AI 预算的付费配音，本机引擎不计费。分段在受理前算好，超出限制（如集群超过 20 句）直接拒绝、不收费。用 ocv_agent_tts_status 取结果。
+agent_tts_status|GET|/agent/tools/tts/{task_id}|read|单项配音的进度与结果：status（queued/running/completed/failed/cancelled/stopped/unknown/interrupted）、result{duration, file（OCV 所在电脑的路径）, bytes, sentences[{index,text,start,end}]}、error、resume_available、resume_kind。集群任务创建时绑定账号和服务地址，stopped 不代表云端已取消或未计费。
+agent_tts_audio|GET|/agent/tools/tts/{task_id}/audio|read|下载单项配音的整段 WAV 到 MCP 缓存；不在同一台电脑时用回执里的 http_download（同一 Bearer 令牌）取回完整文件。|download
+agent_tts_cancel|POST|/agent/tools/tts/{task_id}/cancel|edit|停止自己的单项配音：本机合成连同模型进程一起停止；集群会请求取消远端任务；Qwen 在当前一段完成后停止。
+agent_tts_resume|POST|/agent/tools/tts/{task_id}/resume|generate|继续单项配音，先查状态。集群需使用原账号和原服务地址：query 只查询原单；lookup 普通继续只查找原单，查不到不代表未扣费。仅 first_submit（未发出或明确拒单）或 lookup 查找后 cluster_lookup 非空时，可征得用户同意后传 body.start_generation=true，用原请求号投递，可能首次计费。continue 表示本机重做或 Qwen 跳过已完成段落；Qwen 结果不明时仅经用户同意才可传 body.resend_unknown=true 重做，可能重复计费。
+agent_video_options|GET|/agent/tools/video/options|read|单项图生视频可用的出片方式：个人视频 API（是否已配置、协议、默认分辨率、图片是参考图还是首帧）与本地 Tela / 外部 ComfyUI 视频预设（profile_id、在哪台机器运行、takes_image 是否有图片输入）。集群 H3 暂不在单项工具里。
+agent_video_create|POST|/agent/tools/video|generate|单项图生视频：不建项目，local_path 给一张首帧图（PNG/JPG；OCV 所在电脑上的路径，或之前下载得到的 ocv://assets/<asset_id>，例如图片工作室的出图），form 填 backend、prompt、duration，可选 ratio（默认按图自动）、resolution、profile_id（comfyui 必填）。后台生成，用 ocv_agent_video_status 取结果。backend 只能是 api 或 comfyui。本地 Tela 仍用 comfyui 通道，选 ocv-h3-tela-42（默认）或 ocv-h3-tela-63，最多 14 秒。Tela 的 prompt 必须由调用方先写为 H3 六段式（subject_definitions 含 <Picture 1>、summary、retention_analysis、detailed_description 含时间轴和动作、overall_soundscape、non_diegetic_music），不接受普通动作描述，不代调付费语言接口。api 计入 AI 预算的付费动态视频 1 镜；comfyui OCV 不收费（外部 ComfyUI 服务若收费由它另计）。|upload
+agent_video_status|GET|/agent/tools/video/{task_id}|read|单项图生视频的进度与结果：status（queued/running/completed/failed/stopped/cancelled/unknown/interrupted）、result{file 本机路径, width, height, duration, bytes}、error、resume_available。
+agent_video_file|GET|/agent/tools/video/{task_id}/file|read|下载单项图生视频的 MP4 到 MCP 缓存；不在同一台电脑时用回执里的 http_download（同一 Bearer 令牌）取回完整文件。|download
+agent_video_cancel|POST|/agent/tools/video/{task_id}/cancel|edit|停止单项图生视频。本机任务只移除或中断它自己，不影响其他任务；个人 API 已受理的远端任务不会撤销，仍可能计费。
+agent_video_resume|POST|/agent/tools/video/{task_id}/resume|generate|继续一条中断/停止/状态不明的单项图生视频。resume_kind=query：只查询并取回服务商已受理的原任务，不重新提交。resume_kind=first_submit：这条首次提交前就停了，继续就是第一次付费生成，取得用户同意后 body.start_generation=true（创建时已计入预算，不再重复计）。
 agent_preferences|GET|/agent/preferences|read|读取用户希望 AI 怎样工作：confirm_mode（each_step 每个关键节点停下确认【默认】/ before_cost 只在收费生成前确认 / autopilot 在 AI 预算内一键直出）及 note（其他习惯）。开始制作前先读；set_by_user=false 表示用户还没设定，按默认 each_step。
 agent_preferences_save|PUT|/agent/preferences|edit|保存用户的工作方式偏好（confirm_mode、note）。只有用户在对话中明确表达时才保存，写用户原意，不要替用户选择或为了省事改成 autopilot。花费上限仍由用户在界面设定的 AI 预算控制。
 agent_activity|GET|/agent/activity|read|读取 AI 通过 MCP 做过的修改与生成记录（时间、项目、操作、估算用量、结果）；query.project 只看某个项目。向用户汇报做了什么、花了多少时以它为准。
@@ -38,7 +50,7 @@ preset_delete|DELETE|/parameter-presets/{name}|delete|删除指定参数预设�
 image_profiles|GET|/image-profiles|read|读取已配置的图片模型，密钥不输出。
 video_model|GET|/video-model|read|读取视频 API 模型能力和参数，不输出密钥。
 vibe_model|GET|/vibe-model|read|只读查看 Vibe 专用 API 模型、就绪状态与实际生成策略；模板和代码动效图像预算为0，原图分层背景预算以vibe_cloud_create的实时契约和单次授权为准，旧默认预算不自动启用。不输出密钥、不调用模型；配置请在 OCV 设置中修改。
-comfyui_profiles|GET|/comfyui|read|读取可用 ComfyUI 工作流及连接概要，不启动或停止引擎。
+comfyui_profiles|GET|/comfyui|read|读取可用 Tela 档位、外部 ComfyUI 工作流及连接概要，不启动或停止引擎。
 language_presets|GET|/language-presets|read|读取语言模型预设，不输出密钥。
 agent_presets|GET|/agent-prompt-presets|read|读取 Agent 提示词预设。
 agent_preset_get|GET|/agent-prompt-presets/{name}|read|读取指定 Agent 提示词预设。
@@ -231,7 +243,8 @@ draft_archive|PUT|/drafts/{identity}/archive|edit|归档或恢复草稿。
 audio_tasks|GET|/audio-tasks|read|读取可交接配音任务。
 audio_readiness|GET|/audio-tasks/{job_id}/readiness|read|只读预检正式配音能否交接，返回 can_import 与 blocked_reason；不会生成或修改配音。
 from_audio|POST|/from-audio|edit|从用户已确认配音导入制作桥。
-pack|GET|/projects/{identity}/pack|read|读取紧凑规划包、最终字幕、参考素材及版本。
+pack|GET|/projects/{identity}/pack|read|读取紧凑规划包：最终字幕、参考素材、版本、direction（表达模式、视频通道、讲解员）与 limits（本项目动态镜头时长上限 max_video_seconds、参考图上限）。自己写分镜前先读。
+schema|GET|/schema|read|读取自己写分镜所需的契约：完整方案 plan 与局部返修 shot_patch 的 JSON Schema、motion_plan_schema（分阶段方案字段说明）、示例与规则说明。写方案前读一次即可。
 shot|GET|/projects/{identity}/shots/{shot_id}|read|只读取单镜资料，减少上下文。
 references|GET|/projects/{identity}/shots/{shot_id}/references-preview|read|核查实际附图顺序、素材身份和提示词图号。
 reference_image|GET|/projects/{identity}/references/{reference_id}|read|读取绑定参考图用于审核。|download
@@ -239,9 +252,9 @@ shot_image|GET|/projects/{identity}/shots/{shot_id}/image|read|读取单镜当�
 scene_image|GET|/projects/{identity}/scene-assets/{scene_id}/image|read|读取指定场景参考图。|download
 uploaded_image|GET|/projects/{identity}/uploads/{upload_id}|read|读取项目暂存图片。|download
 upload|POST|/projects/{identity}/uploads|edit|上传局部返修图片，返回稳定素材身份。|upload
-validate|POST|/projects/{identity}/validate|read|预检完整分镜导入，不写入。
+validate|POST|/projects/{identity}/validate|read|预检完整分镜导入，不写入。不通过时一次返回全部问题 problems=[{shot_id, field, rule, message}]，按镜头逐条修改后再验。
 apply|POST|/projects/{identity}/apply|edit|导入完整分镜方案，不生成素材。
-patch_validate|POST|/projects/{identity}/patch-validate|read|预检局部返修及素材映射。
+patch_validate|POST|/projects/{identity}/patch-validate|read|预检局部返修及素材映射；不通过时一次返回全部问题 problems=[{shot_id, field, rule, message}]。
 patch_apply|POST|/projects/{identity}/patch-apply|edit|原子提交局部提示词、参考绑定与图片替换，备份并回读验证。保存不等于确认；若返回 design_review_required，检查新字幕对应的整镜设计后调用 ocv_video_design_confirm。
 scenes|GET|/projects/{identity}/scene-assets|read|读取场景参考资产。
 scene_validate|POST|/projects/{identity}/scene-validate|read|预检场景替换/解绑/恢复影响，取得确认令牌。

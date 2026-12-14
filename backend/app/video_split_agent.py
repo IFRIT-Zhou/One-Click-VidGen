@@ -3,7 +3,7 @@ import copy
 from .gemini_client import GeminiError
 from .video_group_repair import (legal_ranges, safe_partitions, _validate_children,
                                  _fallback_row, _decorate_children)
-from .video_medical_director import medical_contract
+from .video_medical_director import medical_group_contract
 
 ASSIGNMENT_FIELDS = ('role', 'focus', 'inherit', 'difference', 'continuity')
 
@@ -66,7 +66,7 @@ difference 明确本镜相对同组其他镜头的信息或阶段分工，contin
 返回 {shots:[{slide_ids:[...],kind:"video",intent:"...",motion_basis:"...",progression_plan:"...",
 semantic:{message:"...",source_basis:"原文依据",fact_status:"fact|quoted|question|hypothetical|metaphorical",progression:"...",continuity_requirement:"..."},
 split_assignment:{role:"core|support|continuation",focus:"...",inherit:"...",difference:"...",continuity:"..."}}]}。
-'''+medical_contract(context, 'groups')
+'''+medical_group_contract(context, maximum)
     payload = dict(source_text=context['final_narration_script'], scenes=scenes,
                    editable_parents=parents, max_request_seconds=maximum,
                    legal_ranges=legal_ranges(scenes, maximum),

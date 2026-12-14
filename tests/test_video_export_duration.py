@@ -48,6 +48,33 @@ class ExportResolutionTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
 class ExportDurationTests(unittest.TestCase):
+    def test_cloud_reference_voice_does_not_mix_generated_speech_into_narration(self):
+        import array
+        import math
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def ffmpeg(*args):
+                return subprocess.run([export.ffmpeg_binary(), '-y', *args], check=True, capture_output=True).stdout
+            ffmpeg('-f', 'lavfi', '-i', 'color=s=160x90:d=1', '-f', 'lavfi', '-i', 'sine=f=880:d=1',
+                   '-c:v', 'libx264', '-c:a', 'aac', str(root / 'clip.mp4'))
+            ffmpeg('-f', 'lavfi', '-i', 'sine=f=440:d=1', str(root / 'audio.wav'))
+            (root / 'subtitles.srt').write_text('1\n00:00:00,000 --> 00:00:01,000\nTest\n', encoding='utf-8')
+            shot = dict(id='s', kind='video', video='clip.mp4', video_status='completed', start=0, end=1,
+                        video_request=dict(backend='cloud_h3', reference_audio_file='voice.wav'))
+            record = dict(settings=dict(name='voice', ratio='16:9'), audio='audio.wav', subtitles='subtitles.srt',
+                          scenes=[dict(end=1)], shots=[shot], export_settings=dict(use_video_audio=True))
+            layout = dict(export.presentation(record), width=160, height=90)
+            with patch.object(export, 'PROJECT_ROOT', root), patch.object(export, 'presentation', return_value=layout):
+                _, raw, subtitled = export._render(root, record)
+            for output in (raw, subtitled):
+                samples = array.array('h', ffmpeg('-i', str(output), '-ac', '1', '-ar', '8000', '-f', 's16le', '-'))
+                def level(hz):
+                    phase = 2 * math.pi * hz / 8000
+                    return math.hypot(*(sum(x * fn(i * phase) for i, x in enumerate(samples))
+                                        for fn in (math.sin, math.cos))) / len(samples)
+                self.assertGreater(level(440), 100)
+                self.assertLess(level(880), level(440) * .02)
+
     def test_final_audio_edit_trims_slows_and_keeps_sentence_pause(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

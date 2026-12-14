@@ -177,10 +177,11 @@ LANGUAGE_PROVIDER_OPTIONS: dict[str, dict[str, Any]] = {
         "base_env": "DEEPSEEK_API_BASE",
         "model_env": "DEEPSEEK_OFFICIAL_MODEL",
         "default_base": "https://api.deepseek.com",
-        "default_model": "deepseek-v4-flash",
+        "default_model": "deepseek-flash",
         "protocol": "openai",
         "models": [
-            {"value": "deepseek-v4-flash", "label": "DeepSeek V4 Flash（推荐）"},
+            {"value": "deepseek-flash", "label": "DeepSeek V4.1 Flash（官方最新版）"},
+            {"value": "deepseek-v4-flash", "label": "DeepSeek Flash（旧版兼容名称）"},
             {"value": "deepseek-v4-pro", "label": "DeepSeek V4 Pro（高质量）"},
         ],
     },
@@ -577,13 +578,13 @@ def _generate_openai_compatible_text(
     reasoning_effort = os.getenv("GEMINI_REASONING_EFFORT", "none").strip()
     allow_reasoning_effort = True
     if provider == "deepseek_official":
+        reasoning_effort = os.getenv("DEEPSEEK_REASONING_EFFORT", "none").strip().lower()
         # DeepSeek's official Chat Completions API enables thinking by default.
         # OCV's planning stages need predictable JSON and token usage, so make
         # non-thinking explicit unless an advanced environment override asks
         # for a reasoning effort.
-        extra_body["thinking"] = {
-            "type": "enabled" if reasoning_effort and reasoning_effort.lower() != "none" else "disabled"
-        }
+        allow_reasoning_effort = reasoning_effort in {"low", "high", "max"}
+        extra_body["thinking"] = {"type": "enabled" if allow_reasoning_effort else "disabled"}
     elif provider == "custom":
         custom_thinking_mode = os.getenv("CUSTOM_LLM_THINKING_MODE", "follow").strip().lower()
         if custom_thinking_mode in {"disabled", "enabled"}:
@@ -597,6 +598,10 @@ def _generate_openai_compatible_text(
     # request makes GPT collapse a multi-item storyboard into one object.
     if response_mime_type == "application/json" and json_root != "array":
         extra_body["response_format"] = {"type": "json_object"}
+        # DeepSeek rejects json_object before inference if the messages do not
+        # explicitly mention JSON. Keep the array-returning poster agent separate.
+        if "json" not in system_prompt.lower():
+            system_prompt = system_prompt.rstrip() + "\n只返回一个有效的 JSON 对象，不附带解释或 Markdown。"
 
     errors: list[str] = []
     response: requests.Response | None = None
@@ -632,6 +637,12 @@ def _generate_openai_compatible_text(
                     response = _reasoning_post(url, seconds=max(10,min(600,float(os.getenv('CUSTOM_LLM_REPLY_TIMEOUT','120')))), headers=headers, json=payload)
                     # Never replay a potentially billed request or try another model.
                     if not response.ok:
+                        if response.status_code == 429:
+                            detail = _extract_error_message(response).lower()
+                            reason = ('语言模型接口余额不足，请充值或切换规划渠道'
+                                      if any(item in detail for item in ('insufficient balance', 'balance is insufficient', '余额不足'))
+                                      else '语言模型请求受限，请检查额度或稍后再试')
+                            raise GeminiError(f"{reason}（{config['label']} HTTP 429）；未自动重试、未切换渠道")
                         raise GeminiError(f"{config['label']} HTTP {response.status_code}；未自动重试、未切换渠道")
                     break
                 response = requests.post(
@@ -860,7 +871,13 @@ def generate_gemini_text(
 
     data = response.json()
     try:
-        parts = data["candidates"][0]["content"]["parts"]
+        candidate = data["candidates"][0]
+        # A truncated native response may contain partial text or no content at all.
+        if isinstance(candidate, dict) and candidate.get("finishReason") == "MAX_TOKENS":
+            raise GeminiOutputTruncated(
+                f"Gemini 输出被长度上限截断（MAX_TOKENS，maxOutputTokens={max_output_tokens or '默认'}）"
+            )
+        parts = candidate["content"]["parts"]
         text = "".join(part.get("text", "") for part in parts).strip()
     except (KeyError, IndexError, TypeError) as exc:
         raise GeminiError(f"无法解析 Gemini 响应: {data}") from exc

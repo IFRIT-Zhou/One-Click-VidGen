@@ -3,7 +3,7 @@ import copy
 import uuid
 
 from .gemini_client import GeminiError
-from .video_medical_director import medical_contract
+from .video_medical_director import medical_group_contract
 from .video_group_repair import validate_group_structure, legal_ranges, _missing_fields, _semantic_child
 from .video_duration_limits import max_video_duration
 
@@ -20,7 +20,7 @@ narration_groups 是与当前字幕全文核对一致的配音段落，是已有
 只提出高把握的必要移动；归属不明确时保留，不根据关键词或常识虚构联系。
 普通移动只选 legal_cuts 中的 after_slide_id，两边非空，不改顺序或字幕。
 若短补充句应与相邻镜头共用画面，可返回 repartitions，重组指定两镜的连续字幕为1～3镜；
-每个新镜头均须有完整意义，使用 legal_ranges，动态不超过15秒。不能把原动态字幕改成静态来绕过限制。
+每个新镜头均须有完整意义，使用 legal_ranges，动态不超过{max_duration}秒。不能把原动态字幕改成静态来绕过限制。
 保留合理的原边界，不为了凑时长或减少镜头数而合并不同话题。不能跨出当前两镜范围。
 如果语义正确的移动不满足时长限制，不强改；写入 notes 供用户检查。
 移动后给两镜重写 intent、motion_basis、progression_plan、semantic，仅覆盖各自的新字幕。
@@ -68,7 +68,7 @@ def review_boundaries(context, scenes, rows, ask, *, narration_groups=(), progre
         if progress:
             progress(f'Agent 1C：核对相邻镜头语义归属 {offset+1}～{offset+len(boundaries)}')
         try:
-            response = ask(SYSTEM.replace('15秒', f'{max_duration}秒') + medical_contract(context, 'groups'), dict(boundaries=boundaries, narration_groups=narration_groups,
+            response = ask(SYSTEM.replace('{max_duration}', str(max_duration)) + medical_group_contract(context, max_duration), dict(boundaries=boundaries, narration_groups=narration_groups,
                                        source_text='\n'.join(s['text'] for s in scenes)))
             if not isinstance(response, dict) or not isinstance(response.get('moves', []), list) or not isinstance(response.get('repartitions', []), list):
                 raise ValueError('语义核对返回格式无效')
@@ -145,7 +145,7 @@ def review_boundaries(context, scenes, rows, ask, *, narration_groups=(), progre
                         candidate[position]['slide_ids'] = span
                 validate_group_structure(candidate, scenes)
                 from .video_plan import normalize_shots
-                normalize_shots(candidate, scenes)  # Reject malformed metadata before accepting any change.
+                normalize_shots(candidate, scenes, max_duration=max_duration)  # Reject malformed metadata before accepting any change.
                 result = candidate
                 changed.update((entry['left_id'],entry['right_id']))
                 if progress:

@@ -10,7 +10,7 @@ import CloudImageQuality from '../CloudImageQuality.vue'
 import { imageChoice } from '../../icanImageSizes'
 import SecretField from './SecretField.vue'
 import DefaultImageRoute from './DefaultImageRoute.vue'
-import { draftChanged, imageConcurrencyRules, imageProfileRules, missingFields, parseExtraParameters, snapshotDraft } from '../../serviceDraft'
+import { draftChanged, imageConcurrencyRules, imageProfileRules, isRhProfile, rhLabels, missingFields, parseExtraParameters, snapshotDraft } from '../../serviceDraft'
 
 const props = defineProps({
   form: { type: Object, required: true },
@@ -18,7 +18,7 @@ const props = defineProps({
   concurrency: { type: Object, default: () => ({}) },
   saveConcurrency: { type: Function, default: null },
 })
-const emit = defineEmits(['saved', 'state'])
+const emit = defineEmits(['saved', 'state', 'open-studio-preset'])
 
 const ASYNC_PATHS = { text_endpoint: '/openapi/v2/{model}/text-to-image', reference_endpoint: '/openapi/v2/{model}/image-to-image', query_endpoint: '/openapi/v2/query' }
 const SYNC_PATHS = { text_endpoint: '/v1/images/generations', reference_endpoint: '/v1/images/edits' }
@@ -172,6 +172,11 @@ onMounted(load)
               <div class="svc-row-meta">{{ p.model_id }} · {{ protocolLabel(p.protocol) }} · {{ p.key_count }} 个 Key</div>
               <div class="svc-row-meta">{{ p.base_url }}</div>
               <div v-if="p.key_hints?.length" class="svc-row-meta">已保存密钥 <code v-for="h in p.key_hints" :key="h">{{ h }}</code></div>
+              <div v-if="isRhProfile(p)">
+                <div class="svc-row-meta">图片工作室可用模型 · 共用本配置的 Key，支持透明 PNG。点击只打开工作室，不出图、不修改项目默认模型。</div>
+                <div class="svc-row-actions"><button v-for="(label, model) in rhLabels" :key="model" type="button" :disabled="!!busy || conBusy"
+                  @click="emit('open-studio-preset', {profileId:p.id, model})">去试用 {{ label }}{{ model==='flare_2_6'?'（省量）':'' }}</button></div>
+              </div>
               <div class="svc-row-actions">
                 <button type="button" :disabled="!!busy || pool || form.image_profile_id === p.id || !p.configured"
                   :title="pool ? '号池开启中，出图走号池渠道' : !p.configured ? '缺少 Key，请先编辑补充' : form.image_profile_id === p.id ? '已经在使用' : ''"
@@ -189,6 +194,7 @@ onMounted(load)
           </div>
         </div>
 
+      <p v-if="!loading && !loadError && !profiles.some(isRhProfile)" class="svc-row-meta">图片工作室的 {{ Object.values(rhLabels).join(' / ') }} 需要先保存 RunningHub 官方异步图像配置，并填写企业级共享 Key。</p>
       <p v-if="msg" class="svc-status" role="status">{{ msg }}</p>
       <p v-if="err && !open" class="svc-error" role="alert">{{ err }}</p>
     </section>

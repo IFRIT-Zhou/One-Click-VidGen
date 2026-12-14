@@ -166,7 +166,98 @@ class CodexBridgeTests(unittest.TestCase):
         bridge.studio.save(self.path, self.record)
         self.payload['timeline_token'] = bridge.timeline_token(self.record, self.path)
         result = self.client.post(self.endpoint('apply'), json=self.payload).json()
-        self.assertFalse(result['ok']); self.assertIn('超过15秒', result['errors'][0])
+        self.assertFalse(result['ok']); self.assertIn('超过14秒', result['errors'][0])
+        self.assertEqual(result['problems'][0]['rule'], 'max_duration')
+
+    def test_all_problems_returned_with_shot_ids(self):
+        self.payload['shots'] = [
+            {'id': 'shot01', 'slide_ids': ['scene_001'], 'kind': 'static', 'intent': '一', 'image_prompt': '画面一',
+             'video_prompt': '不该有'},
+            {'id': 'shot02', 'slide_ids': ['scene_002'], 'kind': 'video', 'intent': '二', 'image_prompt': '画面二',
+             'motion_plan': {'version': 2, 'scene_anchor': '固定', 'participants': ['主体'], 'reference_participants': ['主体'],
+                             'reference_texts': [], 'reference_beat': 1, 'reference_visual': '主体', 'beats': []}}]
+        result = self.client.post(self.endpoint('validate'), json=self.payload).json()
+        self.assertFalse(result['ok'])
+        found = {(p['shot_id'], p['rule']) for p in result['problems']}
+        self.assertIn(('shot01', 'static_has_motion'), found)
+        self.assertIn(('shot02', 'motion_plan_format'), found)
+        self.assertEqual(result['problem_count'], len(result['errors']))
+
+    def test_coverage_problems_name_the_shot(self):
+        self.payload['shots'] = [
+            {'id': 'shot01', 'slide_ids': ['scene_002'], 'kind': 'static', 'intent': '一', 'image_prompt': '画面'},
+            {'id': 'shot02', 'slide_ids': ['scene_001', 'scene_009'], 'kind': 'static', 'intent': '二', 'image_prompt': '画面'}]
+        result = self.client.post(self.endpoint('validate'), json=self.payload).json()
+        rules = {(p['shot_id'], p['rule']) for p in result['problems']}
+        self.assertIn(('shot02', 'known_subtitles'), rules)
+        self.assertIn(('shot02', 'in_order'), rules)
+
+    def test_duration_limit_follows_project_setting(self):
+        self.dynamic(); self.record['scenes'][1]['end'] = 18.
+        self.record['creation_parameters']['dynamic_max_shot_duration'] = 20
+        bridge.studio.save(self.path, self.record)
+        self.payload['timeline_token'] = bridge.timeline_token(self.record, self.path)
+        result = self.client.post(self.endpoint('validate'), json=self.payload).json()
+        self.assertTrue(result['ok'], result)
+        applied = self.client.post(self.endpoint('apply'), json=self.payload).json()
+        self.assertTrue(applied['ok'], applied)
+        self.assertFalse(self.load()['shots'][0].get('warning'))  # no stale default-limit warning
+        pack = self.client.get(self.endpoint('pack')).json()
+        self.assertEqual(pack['limits']['max_video_seconds'], 20)
+        self.assertEqual(pack['direction']['dynamic_text_mode'], 'text_assisted')
+        self.assertNotIn('must-not-export', json.dumps(pack))
+
+    def test_motion_plan_contract_is_machine_readable(self):
+        schema = bridge.Plan.model_json_schema()
+        shot = schema['$defs']['Shot']['properties']['motion_plan']
+        self.assertIn('beats', shot['properties'])
+        self.assertIn('owner', json.dumps(shot, ensure_ascii=False))
+        omitted = self.dynamic(); omitted['video_prompt'] = ''
+        r = self.client.post(self.endpoint('apply'), json=self.payload).json()
+        self.assertTrue(r['ok'], r)
+        self.assertIn('画风、配色、材质与人物外观沿用图1', self.load()['shots'][0]['video_prompt'])
+
+    def test_speech_owner_conflict_is_caught(self):
+        row = self.dynamic()
+        row['image_prompt'] = '老师在讲台前，学生举手'
+        row['motion_plan'].update(participants=['老师', '学生'], reference_participants=['老师', '学生'],
+                                  reference_visual='老师在讲台前，学生举手')
+        row['motion_plan']['beats'] = [{'action': '学生说话', 'texts': [{'text': '第二句', 'owner': '学生', 'container': '对话气泡'}]}]
+        row['semantic'] = {'speech_mode': 'dialogue', 'speech_turns': [
+            {'source_text': '第二句', 'speaker': '老师', 'mode': 'spoken', 'on_screen': 'dialogue', 'certainty': 'explicit'}]}
+        result = self.client.post(self.endpoint('validate'), json=self.payload).json()
+        self.assertFalse(result['ok'])
+        self.assertIn('speech_owner', {p['rule'] for p in result['problems']})
+
+    def test_prompt_mentioning_unselected_reference_is_caught(self):
+        self.record['references'] = [{'id': 'ref_a', 'label': '图1'}]
+        bridge.studio.save(self.path, self.record)
+        self.payload['shots'][0]['image_prompt'] = '人物外观参照图1，简明画面'
+        result = self.client.post(self.endpoint('validate'), json=self.payload).json()
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['problems'][0]['rule'], 'reference_mentioned_not_selected')
+
+    def test_visual_first_limits_are_warnings_only(self):
+        self.record['creation_parameters']['dynamic_text_mode'] = 'visual_first'
+        bridge.studio.save(self.path, self.record)
+        row = self.dynamic()
+        long = '这是一句明显超过十个字的长标签文字'
+        row['image_prompt'] = f'主体处于初始状态，画面标注“{long}”'
+        row['motion_plan']['reference_texts'] = [{'text': long, 'owner': '画面标注', 'container': '画面标注'}]
+        result = self.client.post(self.endpoint('validate'), json=self.payload).json()
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(result['warnings'])
+        self.assertEqual(result['warnings'][0]['rule'], 'visual_first')
+
+    def test_pack_marks_legal_cuts_and_story_context(self):
+        self.record['scenes'].append({'slide_id': 'scene_003', 'start': 9.5, 'end': 12., 'text': '第三句'})
+        self.record['context'] = {'theme': '主题', 'logline': '一句话', 'secret': 'x',
+                                  'speech_attribution': {'mode': 'none', 'turns': []}}
+        bridge.studio.save(self.path, self.record)
+        pack = self.client.get(self.endpoint('pack')).json()
+        self.assertEqual([s['cut_allowed_before'] for s in pack['subtitles']], [True, True, False])
+        self.assertEqual(pack['story_context']['theme'], '主题')
+        self.assertNotIn('secret', pack['story_context'])
 
     def test_unknown_fields_rejected(self):
         self.payload['shots'][0]['start'] = 2

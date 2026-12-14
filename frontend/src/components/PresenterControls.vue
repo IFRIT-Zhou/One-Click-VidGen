@@ -21,7 +21,7 @@ function apply(value){
    <label>讲话人物（单人可留空）<input v-model="speaker" maxlength="500" placeholder="例如：左侧穿白大褂的医生；多人时请明确指定" :disabled="disabled"></label>
    <details><summary>应用镜头 · 已选 {{ids.length}} 镜</summary><div class="presenter-shots"><label v-for="(item,index) in shots" :key="item.id"><template v-if="item.kind==='video'"><input v-model="ids" type="checkbox" :value="item.id" :disabled="disabled">第 {{index+1}} 镜</template></label></div></details>
    <div class="presenter-actions"><button type="button" class="presenter-plan" :disabled="disabled||!ids.length" @click="apply(true)">核对画面并生成对口型方案</button><button type="button" :disabled="disabled||!ids.length" @click="apply(false)">关闭所选镜头对口型</button></div>
-   <small>仅更新所选镜头，不生成图片或视频；需使用支持参考音频的 ComfyUI 工作流。</small>
+   <small>仅更新所选镜头，不生成图片或视频；可使用本地 Tela、集群 H3 或支持参考音频的外部工作流。</small>
   </template>
  </section>
 </template>

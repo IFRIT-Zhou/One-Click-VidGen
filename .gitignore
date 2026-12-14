@@ -67,6 +67,7 @@ launcher/ui-preview.png
 *.mp4
 *.mp3
 *.wav
+!backend/app/voice_presets/*.wav
 *.pt
 *.pth
 *.ckpt
@@ -102,6 +103,8 @@ launcher/ui-preview.png
 /tts/*
 !/tts/README.md
 !tools/migrate_optional_components.ps1
+!tools/build_tela_components.py
+/optional_packages/
 !tools/start_ocv_mcp_http.ps1
 
 # First-party optional Vibe renderer source, never its installed runtime/cache.

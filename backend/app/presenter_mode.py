@@ -53,9 +53,9 @@ def presenter_requested(parameters, shot, references=None):
                 and design.get('presenter_visible') is True and design.get('presenter_speaking') is True
                 and shot.get('reference_audio_enabled', True) and shot.get('reference_audio_lipsync', True))
 
-def audio_policy(parameters, shot, h3_agent, references=None):
+def audio_policy(parameters, shot, h3_agent, references=None, *, tela=False):
     presenter = presenter_requested(parameters, shot, references)
-    enabled = presenter or bool(parameters.get('comfyui_reference_audio') and not h3_agent
+    enabled = presenter or bool(parameters.get('comfyui_reference_audio') and (tela or not h3_agent)
                                 and shot.get('reference_audio_enabled', True))
     return enabled, bool(enabled and shot.get('reference_audio_lipsync', True))
 

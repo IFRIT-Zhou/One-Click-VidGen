@@ -243,12 +243,51 @@ class PatchTests(unittest.TestCase):
         self.assertEqual((self.path/'record.json').read_bytes(), raw)
 
     def test_frozen_fields_null_and_empty_patch_rejected(self):
-        for field, value in [('kind', 'static'), ('slide_ids', []), ('start', 0), ('video', ''),
+        for field, value in [('kind', None), ('slide_ids', []), ('start', 0), ('video', ''),
                              ('image_prompt', None), ('reference_ids', None)]:
             self.repair['shots'] = [{'id': 'shot01', field: value}]
             self.assertEqual(self.run_patch().status_code, 422, field)
         self.repair['shots'] = [{'id': 'shot01'}]
         self.assertEqual(self.run_patch().status_code, 422)
+
+    def test_kind_change_to_static_archives_video_and_clears_motion(self):
+        self.repair['shots'] = [{'id': 'shot01', 'kind': 'static'}]
+        result = self.run_patch().json()
+        self.assertTrue(result['ok'], result)
+        self.assertNotIn('shot_kind', result['preserved'])
+        shot = self.load()['shots'][0]
+        self.assertEqual(shot['kind'], 'static')
+        self.assertEqual(shot['motion_plan'], {})
+        self.assertFalse(shot.get('video'))
+        self.assertEqual(shot['video_history'][-1]['video'], 'assets/video.mp4')
+        self.assertEqual(self.load()['scenes'], self.before['scenes'])
+
+    def test_kind_change_rules(self):
+        self.repair['shots'] = [{'id': 'shot01', 'kind': 'static', 'video_prompt': '不该有'}]
+        self.assertFalse(self.run_patch().json()['ok'])
+        self.repair['shots'] = [{'id': 'shot01', 'kind': 'static'}]
+        self.assertTrue(self.run_patch().json()['ok'])
+        r = self.load(); r['shots'][0]['duration'] = 20.0; bridge.studio.save(self.path, r)
+        motion = copy.deepcopy(self.payload['shots'][0]['motion_plan'])
+        self.repair.update(revision=r['revision'], timeline_token=bridge.timeline_token(r, self.path))
+        self.repair['shots'] = [{'id': 'shot01', 'kind': 'video', 'motion_plan': motion}]
+        result = self.run_patch(commit=False).json()
+        self.assertFalse(result['ok'])
+        self.assertIn('不能改为动态', result['errors'][0])
+        r['shots'][0]['duration'] = 9.0; bridge.studio.save(self.path, r)
+        self.repair['timeline_token'] = bridge.timeline_token(r, self.path)
+        result = self.run_patch().json()
+        self.assertTrue(result['ok'], result)
+        shot = self.load()['shots'][0]
+        self.assertEqual((shot['kind'], shot['generation_duration']), ('video', 9))
+        self.assertTrue(shot['video_prompt'])
+
+    def test_semantic_turns_must_be_found_in_shot(self):
+        self.repair['shots'] = [{'id': 'shot01', 'semantic': {'speech_mode': 'dialogue', 'speech_turns': [
+            {'source_text': '完全不存在的话', 'speaker': '老师', 'mode': 'spoken', 'on_screen': 'dialogue', 'certainty': 'explicit'}]}}]
+        result = self.run_patch(commit=False).json()
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['problems'][0]['shot_id'], 'shot01')
 
     def test_unknown_duplicate_and_atomic_batch(self):
         raw = (self.path/'record.json').read_bytes()

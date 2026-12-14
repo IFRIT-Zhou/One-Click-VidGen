@@ -1,10 +1,45 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+from http.client import HTTPException
+import json
 import os
 import subprocess
 import time
 from pathlib import Path
+from typing import Callable
+from urllib.request import ProxyHandler, build_opener
+
+
+STALE_SECONDS = 30.0
+
+
+def _track_process(pid: int, handles: ExitStack) -> Callable[[], bool]:
+    """Keep a handle to the original process, not just a reusable PID."""
+    import _winapi
+
+    handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+    handles.callback(_winapi.CloseHandle, handle)
+    return lambda: _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+
+
+def _tasks_running() -> bool | None:
+    # A busy backend can time out. An unavailable status is not an idle response.
+    try:
+        with build_opener(ProxyHandler({})).open(
+                "http://127.0.0.1:8010/api/runtime-state", timeout=3) as response:
+            state = json.loads(response.read(1048576))
+        if state.get("ok") is True and type(state.get("active_task_count")) is int:
+            count = state["active_task_count"]
+            tasks = state.get("active_tasks")
+            # A paused confirmation has no worker and can stay pending indefinitely.
+            if isinstance(tasks, list) and len(tasks) == count:
+                return any(task.get("status") != "waiting_confirmation" for task in tasks)
+            return count > 0
+    except (OSError, ValueError, AttributeError, HTTPException):
+        pass
+    return None
 
 
 def _append_log(path: Path | None, message: str) -> None:
@@ -62,14 +97,17 @@ def monitor(
     heartbeat: Path,
     pids: list[int],
     *,
-    stale_after: float = 6.0,
+    stale_after: float = STALE_SECONDS,
     poll_interval: float = 0.5,
     log_path: Path | None = None,
+    host_alive: Callable[[], bool] | None = None,
+    services: dict[int, Callable[[], bool]] | None = None,
 ) -> None:
     """Stop only this launcher's service PIDs after its heartbeat disappears."""
     last_mtime_ns: int | None = None
     last_change = time.monotonic()
     _append_log(log_path, f"watching heartbeat={heartbeat} pids={pids}")
+    held = None
     while True:
         try:
             mtime_ns = heartbeat.stat().st_mtime_ns
@@ -78,24 +116,45 @@ def monitor(
         if mtime_ns is not None and mtime_ns != last_mtime_ns:
             last_mtime_ns = mtime_ns
             last_change = time.monotonic()
-        if time.monotonic() - last_change >= stale_after:
+            if held:
+                _append_log(log_path, "heartbeat recovered; services retained")
+                held = None
+        if time.monotonic() - last_change < stale_after:
+            time.sleep(poll_interval)
+            continue
+        # START /B launches us directly from the cmd.exe that writes the
+        # heartbeat. Loading large local models can stall that loop for seconds.
+        reason = None
+        host_running = host_alive is not None and host_alive()
+        if host_running:
+            reason = "launcher host still alive"
+        elif services is not None and pids and pids[0] in services and services[pids[0]]():
+            active = _tasks_running()
+            if active is not False:
+                reason = "backend busy" if active else "backend status unavailable"
+        if not host_running and _has_live_peer_heartbeat(heartbeat, stale_after):
+            _append_log(log_path, "another launcher is active, leaving shared services running")
             break
-        time.sleep(poll_interval)
-
-    if _has_live_peer_heartbeat(heartbeat, stale_after):
-        _append_log(
-            log_path,
-            "launcher heartbeat stopped; another launcher is active, leaving shared services running",
-        )
+        if reason:
+            if held != reason:
+                _append_log(log_path, f"heartbeat delayed; {reason}; keeping services")
+            held = reason
+            time.sleep(min(stale_after, 5))
+            continue
+        # A status check may have blocked while the launcher resumed.
         try:
-            heartbeat.unlink(missing_ok=True)
+            if heartbeat.stat().st_mtime_ns != last_mtime_ns:
+                continue
         except OSError:
             pass
-        return
+        _append_log(log_path, "launcher heartbeat stopped; no active launcher remains, cleaning shared services")
+        for pid in pids:
+            if services is not None and (pid not in services or not services[pid]()):
+                _append_log(log_path, f"skipping exited or unverified service pid={pid}")
+                continue
+            _terminate_process_tree(pid, log_path)
+        break
 
-    _append_log(log_path, "launcher heartbeat stopped; no active launcher remains, cleaning shared services")
-    for pid in pids:
-        _terminate_process_tree(pid, log_path)
     try:
         heartbeat.unlink(missing_ok=True)
     except OSError:
@@ -107,17 +166,27 @@ def main() -> int:
     parser.add_argument("--heartbeat", required=True, type=Path)
     parser.add_argument("--pid", action="append", type=int, default=[])
     parser.add_argument("--log", type=Path)
-    parser.add_argument("--stale-after", type=float, default=6.0)
+    parser.add_argument("--stale-after", type=float, default=STALE_SECONDS)
     args = parser.parse_args()
     pids = list(dict.fromkeys(pid for pid in args.pid if pid > 0))
     if not pids:
         return 2
-    monitor(
-        args.heartbeat,
-        pids,
-        stale_after=max(3.0, args.stale_after),
-        log_path=args.log,
-    )
+    with ExitStack() as handles:
+        host = None
+        services = None
+        if os.name == "nt":
+            services = {}
+            try:
+                host = _track_process(os.getppid(), handles)
+            except OSError as exc:
+                _append_log(args.log, f"cannot track launcher host: {exc}")
+            for pid in pids:
+                try:
+                    services[pid] = _track_process(pid, handles)
+                except OSError as exc:
+                    _append_log(args.log, f"cannot track service pid={pid}: {exc}")
+        monitor(args.heartbeat, pids, stale_after=max(3.0, args.stale_after),
+                log_path=args.log, host_alive=host, services=services)
     return 0
 
 

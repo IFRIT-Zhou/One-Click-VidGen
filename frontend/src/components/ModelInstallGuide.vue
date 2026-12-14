@@ -1,6 +1,7 @@
 <script setup>
 import {computed,ref,watch,onBeforeUnmount} from 'vue'
 import {requestJSON} from '../api'
+import TelaMigration from './TelaMigration.vue'
 const props=defineProps({kind:{type:String,default:'comfyui'},profileId:{type:String,default:''}})
 const info=ref(null),error=ref(''),busy=ref(false),expanded=ref(false),selected=ref(''),copied=ref('')
 let sequence=0,timer=null
@@ -30,6 +31,7 @@ onBeforeUnmount(()=>{sequence++;clearTimeout(timer)})
   <div v-if="expanded&&info" class="guide-details">
    <label v-if="!profileId&&info.profiles.length">按工作流查看<select v-model="selected"><option value="">全部内置工作流</option><option v-for="p in info.profiles" :key="p.id" :value="p.id">{{p.name}}</option></select></label>
    <p>{{info.message}}</p>
+   <TelaMigration v-if="kind==='comfyui'" @installed="refresh" />
    <p v-if="info.runtime_missing.length" role="alert">缺少基础环境：{{info.runtime_missing.join('、')}}。请安装对应的 OCV 引擎组件。</p>
    <div class="guide-path"><code>{{info.directory}}</code><button type="button" @click="openFolder()">打开模型文件夹</button><button type="button" @click="copy(info.directory)">{{copied===info.directory?'已复制':'复制路径'}}</button></div>
    <small v-if="info.directory!==info.default_directory">正在兼容使用原模型目录。新版统一目录：{{info.default_directory}}</small>

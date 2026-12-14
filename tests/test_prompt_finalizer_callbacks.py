@@ -1,9 +1,10 @@
 """Exercise both public finalizers, including their bounded correction paths."""
 import copy
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from backend.app.video_agents import write_image_prompts, write_video_prompts
+from backend.app.video_text_policy import stage_display_issues
 
 
 class PromptFinalizerCallbackTests(unittest.TestCase):
@@ -89,6 +90,67 @@ class PromptFinalizerCallbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'shot-3.*阶段缺失'):
             write_video_prompts({}, [self.shot], [], ask=ask)
         self.assertEqual(ask.call_count, 2)
+
+    def test_deepseek_restores_only_bad_finalization_from_the_director(self):
+        self.shot['motion_plan']['beats'][0]['texts'] = [
+            dict(text='裂纹', owner='鸡蛋', container='提示标签')]
+        for parts in (None, [], ['乱写的段落']):
+            ask = self.ask_rows(dict(id='shot-3', beat_prompts=parts, video_prompt='乱写的剧情'))
+            with patch('backend.app.video_agents.language_model', return_value='deepseek-flash'):
+                row, = write_video_prompts({}, [self.shot], [], ask=ask)
+            self.assertEqual(ask.call_count, 1)
+            self.assertNotIn('旧 version=1', ask.call_args.args[0])
+            self.assertIn('鸡蛋出现裂纹', row['video_prompt'])
+            self.assertIn('显示“裂纹”', row['video_prompt'])
+            self.assertIn('鸡蛋裂开', row['video_prompt'])
+            self.assertNotIn('乱写', row['video_prompt'])
+            self.assertTrue(any('逐阶段动作' in note for note in row['video_prompt_warnings']))
+
+    def test_gemini_keeps_original_format_and_correction_path(self):
+        ask = self.ask_rows(dict(id='shot-3'), self.video_row)
+        with patch('backend.app.video_agents.language_model', return_value='google/gemini-3.1-flash-lite-preview'):
+            row, = write_video_prompts({}, [self.shot], [], ask=ask)
+        self.assertEqual(ask.call_count, 2)
+        self.assertIn('旧 version=1', ask.call_args.args[0])
+        self.assertIn('缺少逐阶段定稿段落', ask.call_args.args[1]['validation_errors'][0])
+        self.assertIn('鸡蛋裂开后自然停留', row['video_prompt'])
+
+    @patch('backend.app.video_agents.language_model', return_value='deepseek/deepseek-v4-flash')
+    def test_deepseek_preserves_good_draft_rejects_reordered_or_invalid_source(self, _):
+        ask = self.ask_rows(self.video_row)
+        row, = write_video_prompts({}, [self.shot], [], ask=ask)
+        self.assertIn('鸡蛋裂开后自然停留', row['video_prompt'])
+        self.video_row['beat_prompts'].reverse()
+        with self.assertRaisesRegex(ValueError, '顺序改变'):
+            write_video_prompts({}, [self.shot], [], ask=self.ask_rows(self.video_row, self.video_row))
+        self.shot['motion_plan']['beats'][0]['action'] = '鸡蛋上出现“100件”和“95件合格”'
+        bad = dict(id='shot-3')
+        with self.assertRaisesRegex(ValueError, '95件合格'):
+            write_video_prompts({}, [self.shot], [], ask=self.ask_rows(bad, bad))
+
+    def test_display_state_must_match_this_beat_not_the_next(self):
+        plan = self.shot['motion_plan']
+        first, last = plan['beats']
+        first['action'] = '乙线出现“100件”和“95件合格”，旁边带“简单样本”短标签。'
+        first['texts'] = [dict(text='乙线简单样本多', owner='乙线', container='原因标注')]
+        last['action'] = '乙线记录板与原因标注保留。'
+        last['texts'] = [dict(text=t, owner='乙线', container='记录板') for t in ('100件', '95件合格')]
+        issues = '；'.join(stage_display_issues(plan))
+        for text in ('100件', '95件合格', '简单样本', '原因标注'):
+            self.assertIn(text, issues)
+        first['action'] = '显示原因标注。'
+        last['action'] = '原因标注不再显示，乙线出现“100件”和“95件合格”。'
+        self.assertFalse(stage_display_issues(plan))
+
+    @patch('backend.app.video_agents.language_model', return_value='deepseek-flash')
+    def test_deepseek_does_not_preserve_a_removed_label_in_ending(self, _):
+        self.shot['motion_plan']['beats'][0]['texts'] = [
+            dict(text='裂纹', owner='鸡蛋', container='原因标注')]
+        self.video_row['ending_prompt'] = '原因标注保留。'
+        ask = self.ask_rows(self.video_row)
+        row, = write_video_prompts({}, [self.shot], [], ask=ask)
+        self.assertNotIn('原因标注保留', row['video_prompt'])
+        self.assertIn('显示“裂纹”', row['video_prompt'])
 
 
 if __name__ == '__main__':

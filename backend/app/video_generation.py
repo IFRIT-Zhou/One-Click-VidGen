@@ -26,13 +26,15 @@ from pydantic import BaseModel, Field
 from . import video_studio as studio
 from .video_model_config import load_config
 from .ark_video_provider import ArkVideoProvider
+from . import local_tela
 from .comfyui_bridge import ComfyUIStopped, run_video_profile, video_profile, video_task_state, _video_dimensions, VIDEO_RESOLUTION_PRESETS
-from .h3_prompt_agent import H3_SKILL_SOURCE, convert_for_h3
+from .h3_prompt_agent import H3_SKILL_SOURCE, cached_for_h3, convert_for_h3, source_fingerprint
+from .video_audio_sync import shot_audio_digest
 from .video_director_contracts import enforce_no_auto_subtitles
 from .video_duration_limits import validate_video_duration
 from module6_dynamic_video import (
     DynamicVideoStopped, DynamicVideoTaskFailed, DynamicVideoTaskUnknown,
-    FAILURE, RunningHubVideoProvider, VideoGenerationRequest, validate_request,
+    FAILURE, RunningHubVideoProvider, VideoGenerationRequest, request_fingerprint, validate_request,
 )
 
 
@@ -112,10 +114,12 @@ def _resolve_generation_options(record, shot, user_id, override=None):
     options = ClipGenerationOptions.model_validate(values).model_dump()
     if options['backend'] == 'comfyui':
         profile = video_profile(user_id, options['profile_id'])
+        if profile.get('runtime') == 'tela':
+            options.update(profile_id=profile['id'], h3_prompt_agent=True)
         if options['resolution'] == 'custom' and not (options['width'] and options['height']):
             raise ValueError('自定义分辨率需要填写宽度与高度')
     elif options['backend'] == 'cloud_h3':
-        options['profile_id'] = 'h3-fast'
+        options.update(profile_id='h3-fast', h3_prompt_agent=True)
     else:
         options.update(profile_id='', h3_prompt_agent=False)
         allowed = {'', '480p', '720p', '1080p'} if load_config().get('protocol') in {'ark', 'runninghub_workflow'} else {'', '480p', '720p'}
@@ -139,11 +143,12 @@ def save_generation_options(identity: str, shot_id: str, data: SaveClipOptions, 
         user_id = int(studio.require_user(request)['id'])
         path = studio.directory(user_id, identity)
         record = studio.read(path)
-        studio.shot_editable(record, data.revision, shot_id)
         shot = studio._find_shot(record, shot_id)
+        api_hold = unresolved_api(shot)
+        studio.shot_editable(record, data.revision, shot_id, next_options_only=api_hold)
         if shot.get('kind') != 'video':
             raise HTTPException(400, '静态镜头不需要视频生成配置')
-        if shot.get('video_request') and not shot.get('video_terminal') and shot.get('video_status') != 'completed':
+        if not api_hold and shot.get('video_request') and not shot.get('video_terminal') and shot.get('video_status') != 'completed':
             raise HTTPException(409, '原任务尚未确认结束，请先继续查询原任务')
         try:
             options = _resolve_generation_options(record, shot, user_id, data.options)
@@ -158,6 +163,23 @@ def save_generation_options(identity: str, shot_id: str, data: SaveClipOptions, 
 
 class VideoHistoryAction(BaseModel):
     revision: int
+
+
+def unresolved_api(shot):
+    frozen = shot.get('video_request') or {}
+    return bool(frozen and (frozen.get('backend') or shot.get('video_backend')) == 'api'
+                and shot.get('video_status') in {'unknown', 'stopped'}
+                and not shot.get('video_terminal'))
+
+
+@router.post('/{identity}/shots/{shot_id}/replace-api-with-h3')
+def replace_api_with_h3(identity: str, shot_id: str, data: SaveClipOptions, request: Request):
+    """Explicit single-shot order. Saving preferences, refresh, resume and batches never enter here."""
+    from .cloud_video import generate_cloud
+    if data.options.backend != 'cloud_h3':
+        raise HTTPException(400, '此操作仅限本镜改用集群 H3')
+    return generate_cloud(identity, GenerateClips(revision=data.revision, shot_ids=[shot_id], options=data.options),
+                          int(studio.require_user(request)['id']), replace_api=True)
 
 
 @router.put('/{identity}/generation-options')
@@ -229,7 +251,7 @@ def _sync_identity(path, shot):
     safe_pause = state.get('status') == 'PAUSED_BEFORE_SUBMIT' and state.get('paid_submission_started') is False
     shot.update(video_task_id=task_id, video_terminal=terminal,
                 video_resume_available=(bool(state.get('task_id')) or safe_pause) and not terminal,
-                video_not_submitted=safe_pause)
+                video_not_submitted=safe_pause or (terminal and not task_id and state.get('paid_submission_started') is False))
     return state
 
 
@@ -258,7 +280,7 @@ def recover_interrupted(path, record):
                             video_progress_message='本地处理已中断，尚未重新核对云端状态；请继续查询原任务')
             continue
         if shot.get('video_backend') == 'comfyui':
-            shot.update(video_status='failed', video_error='上次本地 ComfyUI 生成被 OCV 关闭中断，可重新生成本镜。',
+            shot.update(video_status='failed', video_error='上次本地 生成被 OCV 关闭中断，可重新生成本镜。',
                         video_resume_available=False, video_terminal=True)
             continue
         try:
@@ -280,6 +302,26 @@ def recover_missing_clips(path, record):
     """Missing local results can be retrieved again without paying for a new clip."""
     changed = False
     for shot in record.get('shots', []):
+        # Older runners marked pre-POST preparation failures UNKNOWN. Require the durable
+        # send marker AND the identity of this exact attempt; today's key is not evidence.
+        if (unresolved_api(shot) and not studio.uses_vibe(shot) and shot.get('video_status') == 'unknown' and not shot.get('video_task_id')
+                and not shot.get('video_waiting') and not shot.get('video_queued') and str(path) not in studio.ACTIVE):
+            try:
+                state = _state(path, shot) or {}
+                req = shot['video_request']
+                provider = state.get('provider')
+                proven = (state.get('paid_submission_started') is False and not state.get('task_id')
+                          and state.get('status') in {'UNKNOWN', 'SUBMITTING', 'FAILED'}
+                          and isinstance(provider, dict) and req.get('account_fingerprint')
+                          and provider.get('account_fingerprint') == req['account_fingerprint']
+                          and _asset(path, shot['video']).parent / 'task.json' == _state_path(path, shot)
+                          and state.get('fingerprint') == request_fingerprint(_request(path, shot)))
+            except (KeyError, TypeError, ValueError, OSError):
+                proven = False
+            if proven and studio._invalidate_shot_video(record, shot, '视频 API 未发起付费提交，已恢复本镜编辑'):
+                shot.update(video_status='failed', video_terminal=True, video_not_submitted=True,
+                            video_design_changed=False, video_error='本镜未发起付费生成，可修改配置后单独生成。')
+                changed = True
         if shot.get('kind') != 'video' or shot.get('video_status') != 'completed':
             continue
         try:
@@ -292,7 +334,7 @@ def recover_missing_clips(path, record):
                 changed = True
                 continue
             if shot.get('video_backend') == 'comfyui':
-                shot.update(video_status='failed', video_error='本地 ComfyUI 视频文件缺失，可重新生成本镜。',
+                shot.update(video_status='failed', video_error='本地 视频文件缺失，可重新生成本镜。',
                             video_resume_available=False, video_terminal=True)
                 changed = True
                 continue
@@ -473,6 +515,75 @@ def _prompt_with_reference_audio(prompt: str, *, lipsync: bool) -> str:
     return (LIPSYNC_REFERENCE_AUDIO_INSTRUCTION if lipsync else RHYTHM_REFERENCE_AUDIO_INSTRUCTION) + prompt
 
 
+def _recover_legacy_h3(path, shot, raw, digest, audio, lipsync, style):
+    """Rebuild a missing legacy receipt on the worker copy, never trust a bare prompt."""
+    cached = str(shot.get('h3_prompt') or '').strip()
+    if not cached or shot.get('h3_cache_version'):
+        return
+    if shot.get('h3_prompt_source'):
+        # Older versions fingerprinted the entire narration, including other shots.
+        if audio and shot['reference_audio_digest'].startswith('pcm:'):
+            old = dict(shot, reference_audio_digest=shot_audio_digest(audio, {}))
+            if source_fingerprint(old, shot['generation_duration'], reference_audio=True, lipsync=lipsync,
+                                  image_digest=digest, project_default_style=style) == shot['h3_prompt_source']:
+                shot['h3_prompt_source'] = source_fingerprint(
+                    shot, shot['generation_duration'], reference_audio=True, lipsync=lipsync,
+                    image_digest=digest, project_default_style=style)
+        return
+    prior = shot.get('video_request') or next(
+        (row['video_request'] for row in reversed(shot.get('video_history') or []) if row.get('video_request')), {})
+    if (prior.get('prompt_format') != 'h3_ref2va' or prior.get('h3_skill_source') != H3_SKILL_SOURCE
+            or prior.get('prompt') != enforce_no_auto_subtitles(cached)
+            or prior.get('source_prompt') != raw.strip()
+            or prior.get('duration') != shot.get('generation_duration')
+            or prior.get('use_duration') != shot.get('duration')
+            or bool(prior.get('reference_audio_file')) != bool(audio)
+            or bool(prior.get('reference_audio_lipsync')) != lipsync
+            or not prior.get('reference_files')):
+        return
+    try:
+        if hashlib.sha256(_asset(path, prior['reference_files'][0]).read_bytes()).hexdigest() != digest:
+            return
+        if audio:
+            from .presenter_mode import spoken_text
+            if lipsync and (not spoken_text(shot) or spoken_text(shot) not in cached):
+                return
+            with tempfile.TemporaryDirectory() as temp:
+                voice = Path(temp) / 'check.wav'
+                _freeze_shot_audio(path, shot, voice, audio_source=audio)
+                if voice.read_bytes() != _asset(path, prior['reference_audio_file']).read_bytes():
+                    return
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return
+    shot['h3_prompt_source'] = source_fingerprint(
+        shot, shot['generation_duration'], reference_audio=bool(audio), lipsync=lipsync,
+        image_digest=digest, project_default_style=style)
+
+
+def _prepare_h3(path, record, shot, effective, reference_audio, lipsync, user_id=None):
+    """Both render paths must obtain validated H3, cached or newly converted."""
+    image = studio._storyboard_image_path(path, shot)
+    style = (record.get('creation_parameters') or {}).get('visual_style_prompt') or ''
+    audio = _asset(path, record.get('audio') or 'assets/audio.wav') if reference_audio else None
+    if audio:
+        shot['reference_audio_digest'] = shot_audio_digest(audio, shot)
+    raw = shot['video_prompt']
+    shot['video_prompt'] = effective
+    duration = int(shot.get('generation_duration') or 0)
+    if shot.get('h3_prompt'):
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        _recover_legacy_h3(path, shot, raw, digest, audio, lipsync, style)
+        prompt, source = cached_for_h3(shot, duration, reference_audio=reference_audio,
+                                        lipsync=lipsync, image_digest=digest, project_default_style=style)
+        if prompt:
+            return prompt, source, True
+    # Even resolving the pool route can require login. A cache hit stays offline.
+    with studio.project_language_scope(user_id, studio.planning_parameters(record)):
+        prompt, source = convert_for_h3(shot, duration, reference_audio=reference_audio,
+                                        lipsync=lipsync, image_path=image, project_default_style=style)
+    return prompt, source, False
+
+
 def _freeze_local_request(path, record, shot, profile_id, *, prompt=None, prompt_format='generic',
                           include_reference_audio=False, resolution='', dimensions=None):
     """Freeze one local request without cloud task identity or billing state."""
@@ -500,6 +611,8 @@ def _freeze_local_request(path, record, shot, profile_id, *, prompt=None, prompt
         snapshot['resolution'] = resolution
     if dimensions:
         snapshot['width'], snapshot['height'] = dimensions
+    if local_tela.canonical(profile_id) in local_tela.RECIPES:
+        snapshot['seed'] %= 2**32
     if prompt_format == 'h3_ref2va':
         snapshot['h3_skill_source'] = H3_SKILL_SOURCE
     target.mkdir(parents=True, exist_ok=False)
@@ -596,7 +709,8 @@ def _start_local_worker(path, record, identities, user_id, profile_id, use_h3_ag
                     shot = studio._find_shot(current, identity)
                     options = shot.get('video_generation_options') or {}
                     profile_id = options.get('profile_id') or default_profile_id
-                    use_h3_agent = bool(options.get('h3_prompt_agent', default_h3_agent))
+                    tela = local_tela.canonical(profile_id) in local_tela.RECIPES
+                    use_h3_agent = tela or bool(options.get('h3_prompt_agent', default_h3_agent))
                     resolution = str(options.get('resolution') or '')
                     resume_prompt_id = _recover_local_prompt_id(current, shot) if shot.get('video_request') else ''
                     shot.update(video_status='running', video_error='', video_execution_started=False, video_queued=False,
@@ -606,7 +720,7 @@ def _start_local_worker(path, record, identities, user_id, profile_id, use_h3_ag
                     if resume_prompt_id:
                         current['logs'].append(f'{identity}：发现原 ComfyUI 任务 {resume_prompt_id}，将续查并下载，不会重复提交。')
                     elif use_h3_agent:
-                        current['logs'].append(f'{identity}：H3 提示词转换 Agent 正在读取本镜核心分镜图，并按增强 Skill 整理提示词。')
+                        current['logs'].append(f'{identity}：正在核对 H3 提示词缓存，未命中才调用语言模型。')
                     else:
                         current['logs'].append(f'{identity}：沿用通用视频提示词，正在冻结本地生成请求。')
                     current['revision'] += 1
@@ -685,7 +799,7 @@ def _start_local_worker(path, record, identities, user_id, profile_id, use_h3_ag
                                 studio._find_shot(latest, identity)['presenter_plan_status'] = 'ready'
                                 studio.save(path, latest)
                     shot_reference_audio, shot_lipsync = audio_policy(
-                        source_record.get('creation_parameters', {}), source_shot, use_h3_agent, source_record.get('references', []))
+                        source_record.get('creation_parameters', {}), source_shot, use_h3_agent, source_record.get('references', []), tela=tela)
                     effective_source_prompt = enforce_no_auto_subtitles(source_shot.get('video_prompt'))
                     if shot_reference_audio:
                         effective_source_prompt = _prompt_with_reference_audio(effective_source_prompt, lipsync=shot_lipsync)
@@ -694,16 +808,10 @@ def _start_local_worker(path, record, identities, user_id, profile_id, use_h3_ag
                         audio_source = _asset(path, source_record.get('audio') or 'assets/audio.wav')
                         if not audio_source.is_file():
                             raise ValueError('当前项目缺少完整配音，无法启用讲解员参考音频')
-                        source_shot['reference_audio_digest'] = hashlib.sha256(audio_source.read_bytes()).hexdigest()
                     if use_h3_agent and not resume_prompt_id:
-                        duration = int(source_shot.get('generation_duration') or 0)
-                        source_shot['video_prompt'] = effective_source_prompt
-                        with studio.project_language_scope(user_id, studio.planning_parameters(source_record)):
-                            h3_prompt, h3_source = convert_for_h3(
-                                source_shot, duration, reference_audio=shot_reference_audio,
-                                lipsync=bool(shot_reference_audio and shot_lipsync),
-                                image_path=studio._storyboard_image_path(path, source_shot),
-                                project_default_style=(source_record.get('creation_parameters') or {}).get('visual_style_prompt') or '')
+                        h3_prompt, h3_source, reused = _prepare_h3(
+                            path, source_record, source_shot, effective_source_prompt,
+                            shot_reference_audio, bool(shot_reference_audio and shot_lipsync), user_id)
                     if cancelled.is_set():
                         raise ComfyUIStopped('H3 提示词准备完成前已停止；尚未启动本地生成。')
                     with studio.LOCK:
@@ -719,8 +827,11 @@ def _start_local_worker(path, record, identities, user_id, profile_id, use_h3_ag
                             shot = None
                         elif use_h3_agent:
                             shot.update(h3_prompt=h3_prompt, h3_prompt_source=h3_source,
-                                        h3_prompt_skill=H3_SKILL_SOURCE)
-                            current['logs'].append(f'{identity}：H3 专用提示词已生成并缓存；通用提示词保持不变。')
+                                        h3_prompt_skill=H3_SKILL_SOURCE, h3_cache_version=2)
+                            message = '已复用本镜 H3 专用提示词，未重复转换。' if reused else 'H3 专用提示词已生成并缓存；通用提示词保持不变。'
+                            current['logs'].append(f'{identity}：{message}')
+                            current['revision'] += 1
+                            studio.save(path, current)
                         if not resume_prompt_id:
                             profile = video_profile(user_id, profile_id)
                             if resolution:
@@ -738,7 +849,7 @@ def _start_local_worker(path, record, identities, user_id, profile_id, use_h3_ag
                             )
                             shot.update(video_status='running', video_error='', video_execution_started=True,
                                         video_not_submitted=False)
-                            current['logs'].append(f'{identity}：开始调用本地 ComfyUI，使用预设“{profile.get("name") or profile_id}”，实际分辨率 {dimensions[0]} × {dimensions[1]}，本地任务串行执行。')
+                            current['logs'].append(f'{identity}：开始调用本地，使用预设“{profile.get("name") or profile_id}”，实际分辨率 {dimensions[0]} × {dimensions[1]}，本地任务串行执行。')
                             current['revision'] += 1
                             studio.save(path, current)
                             snapshot = copy.deepcopy(shot)
@@ -776,6 +887,7 @@ def _start_local_worker(path, record, identities, user_id, profile_id, use_h3_ag
                         progress=progress, should_stop=cancelled.is_set,
                         existing_prompt_id=resume_prompt_id, on_submitted=submitted,
                         audio_path=reference_audio,
+                        reference_audio_lipsync=bool(saved.get('reference_audio_lipsync')),
                         resolution=saved.get('resolution') or '',
                         dimensions=(int(saved['width']), int(saved['height'])) if saved.get('width') and saved.get('height') else None,
                     )
@@ -802,7 +914,7 @@ def _start_local_worker(path, record, identities, user_id, profile_id, use_h3_ag
                     if status == 'completed':
                         live['video_design_changed'] = False
                         live['video_version'] = _video_version(_asset(path, live['video']))
-                        latest['logs'].append(f'{identity}：本地 ComfyUI 视频已生成并归档，可直接预览。')
+                        latest['logs'].append(f'{identity}：本地 视频已生成并归档，可直接预览。')
                     else:
                         latest['logs'].append(f'{identity}：{error or "本地生成已停止"}')
                     latest['revision'] += 1
@@ -815,7 +927,7 @@ def _start_local_worker(path, record, identities, user_id, profile_id, use_h3_ag
             with studio.LOCK:
                 current = studio.read(path)
                 current['error'] = str(exc)[:1800]
-                current['logs'].append('本地 ComfyUI 动态镜头处理暂停：' + current['error'])
+                current['logs'].append('本地 动态镜头处理暂停：' + current['error'])
                 studio.save(path, current)
         finally:
             with studio.LOCK:
@@ -833,7 +945,7 @@ def _start_local_worker(path, record, identities, user_id, profile_id, use_h3_ag
                                 except ValueError:
                                     shot['video_resume_available'] = False
                             else:
-                                shot.update(video_status='failed', video_error='本地 ComfyUI 处理已中断，可重新生成。',
+                                shot.update(video_status='failed', video_error='本地 处理已中断，可重新生成。',
                                             video_resume_available=False, video_terminal=True)
                     completed = sum(shot.get('video_status') == 'completed' for shot in current['shots'] if shot['kind'] == 'video')
                     total = sum(shot['kind'] == 'video' for shot in current['shots'])
@@ -1000,8 +1112,9 @@ def _process_api_clip(path, identity, config, cancelled, halted):
             state = _sync_identity(path, live)
             if live.get('video_terminal'):
                 live['video_status'] = 'failed'
-            elif status == 'unknown' and not state:
-                live['video_status'] = 'pending'
+            elif status == 'unknown' and not state and live.get('video_execution_started') is False:
+                live.update(video_status='failed', video_terminal=True, video_not_submitted=True,
+                            video_error='本镜未发起付费生成，可修改配置后重试。' + error)
         except ValueError as exc:
             live.update(video_status='unknown', video_resume_available=False, video_terminal=False,
                         video_error=str(exc))
@@ -1105,6 +1218,8 @@ def _generate_for_user(identity, data, user_id):
                     and (data.regenerate_completed or shot.get('video_status') != 'completed')]
         if not selected:
             raise HTTPException(409, '没有需要生成的动态镜头')
+        if data.regenerate_completed and any(unresolved_api(s) for s in selected):
+            raise HTTPException(409, '原视频 API 提交尚未核实，不能直接重新生成；可单镜选择集群 H3 后单独确认。')
         try:
             resolved = {shot['id']: _resolve_generation_options(
                 record, shot, user_id, data.options or data.shot_options.get(shot['id'])) for shot in selected}
@@ -1114,13 +1229,14 @@ def _generate_for_user(identity, data, user_id):
                 if not shot.get('video_request') or shot.get('video_terminal') or data.regenerate_completed:
                     validate_video_duration(shot['duration'],
                         {**record.get('creation_parameters', {}),
-                         'video_generation_backend': resolved[shot['id']]['backend']},
+                         'video_generation_backend': resolved[shot['id']]['backend'],
+                         'comfyui_profile_id': resolved[shot['id']]['profile_id']},
                         requested_duration=shot.get('generation_duration'))
             backends = {options['backend'] for options in resolved.values()}
             backend = next(iter(backends)) if len(backends) == 1 else 'mixed'
             config = load_config() if 'api' in backends else {}
             if 'api' in backends and not str(config.get('api_key') or '').strip():
-                raise ValueError('请先到“接口与服务”保存视频 API 配置')
+                raise ValueError('未配置可用的视频 API，本次未发起生成。可以在本镜将生成方式改为集群 H3，或到“接口与服务”配置视频 API。')
         except (ValueError, OSError) as exc:
             raise HTTPException(400, str(exc)) from exc
         occupied = set().union(*VIDEO_WORKERS.get(str(path), {}).values()) if VIDEO_WORKERS.get(str(path)) else set()
@@ -1196,6 +1312,11 @@ def _generate_for_user(identity, data, user_id):
                 if options['backend'] == 'comfyui':
                     profile = profiles.setdefault(options['profile_id'], video_profile(user_id, options['profile_id']))
                     if profile.get('engine') == 'managed' and (not previous or data.regenerate_completed or shot.get('video_terminal')):
+                        if profile.get('runtime') == 'tela':
+                            chosen = {**profile, 'resolution_preset': options['resolution']}
+                            size = ((options['width'], options['height']) if options['resolution'] == 'custom'
+                                    else _video_dimensions(chosen, record['settings'].get('ratio') or '16:9'))
+                            local_tela.layout(*size, float(shot.get('generation_duration') or 0))
                         from .model_library import installation
                         model_state = installation(profile_id=profile['id'])
                         if model_state['runtime_missing'] or not model_state['ready']:
@@ -1203,7 +1324,7 @@ def _generate_for_user(identity, data, user_id):
                             raise ValueError('内置工作流模型尚未齐备：' + (missing or '引擎组件未安装') + '。请打开本镜生成设置中的「模型安装指引」，补齐后重新检查。')
                     binding = (profile.get('mappings') or {}).get('audio') or {}
                     from .presenter_mode import audio_policy
-                    needs_audio, _ = audio_policy(record.get('creation_parameters', {}), shot, options['h3_prompt_agent'], record.get('references', []))
+                    needs_audio, _ = audio_policy(record.get('creation_parameters', {}), shot, options['h3_prompt_agent'], record.get('references', []), tela=profile.get('runtime') == 'tela')
                     if needs_audio and not (binding.get('node_id') and binding.get('input_name')):
                         raise ValueError(f'{shot["id"]} 的工作流没有映射参考音频节点')
                     if needs_audio and not _asset(path, record.get('audio') or 'assets/audio.wav').is_file():
@@ -1211,7 +1332,7 @@ def _generate_for_user(identity, data, user_id):
                 elif not previous or data.regenerate_completed or shot.get('video_terminal'):
                     from .presenter_mode import presenter_requested
                     if presenter_requested(record.get('creation_parameters', {}), shot, record.get('references', [])):
-                        raise ValueError('讲解员音频对口型目前支持 ComfyUI 音频工作流；请切换本镜生成方式，或关闭本镜人物对口型后使用视频 API')
+                        raise ValueError('讲解员音频对口型支持 Tela、集群 H3 或外部音频工作流；请切换本镜生成方式，或关闭本镜人物对口型后使用视频 API')
                     validate_request(VideoGenerationRequest(str(shot.get('video_prompt') or ''),
                         _inputs(path, record, shot), path / 'unused.mp4', shot.get('generation_duration'),
                         record['settings'].get('ratio') or '16:9', options['resolution'] or config['resolution']))
@@ -1362,7 +1483,7 @@ def stop(identity: str, request: Request):
                 event.set()
                 record.update(status='video_stopping', revision=record['revision'] + 1)
                 if (record.get('active_video_backend') or record.get('creation_parameters', {}).get('video_generation_backend')) == 'comfyui':
-                    record['logs'].append('已请求停止本地 ComfyUI 当前任务，并且不再提交后续镜头。')
+                    record['logs'].append('已请求停止本地 当前任务，并且不再提交后续镜头。')
                 elif record.get('active_video_backend') == 'cloud_h3':
                     record['logs'].append('已请求取消当前集群 H3 任务，等待云端确认并释放资源；不再提交后续镜头。')
                 else:

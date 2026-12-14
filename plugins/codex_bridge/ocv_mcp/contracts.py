@@ -98,7 +98,8 @@ def bind(document):
                 if form['required']:
                     required.append('form')
             properties['local_path'] = {'type': 'string', 'minLength': 1,
-                                        'description': '授权上传目录中的本地文件绝对路径。'}
+                                        'description': 'OCV 所在电脑上、授权上传目录中的文件绝对路径；'
+                                                       '或之前通过 MCP 下载得到的素材 uri（ocv://assets/<asset_id>，只限本人）。'}
             required.append('local_path')
         elif content:
             if 'application/json' not in content:

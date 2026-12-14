@@ -107,7 +107,9 @@ class State:
         with self.connect() as db:
             db.execute('INSERT INTO assets VALUES (?,?,?,?,?)', (ident, owner, str(path), mime, path.stat().st_size))
         self.maybe_prune()
-        return {'asset_id': ident, 'uri': f'ocv://assets/{ident}', 'path': str(path),
+        # path: on the computer running OCV. http_download: for clients connected over HTTP from elsewhere
+        # (same Bearer token, relative to the MCP address without /mcp).
+        return {'asset_id': ident, 'uri': f'ocv://assets/{ident}', 'path': str(path), 'http_download': f'/assets/{ident}',
                 'mime_type': mime, 'size': path.stat().st_size}
 
     def asset(self, owner, ident):

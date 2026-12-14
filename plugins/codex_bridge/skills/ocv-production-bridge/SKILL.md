@@ -120,7 +120,7 @@ PowerShell 示例，替换占位符；全局选项放在子命令前：
 - 动态镜头填 `motion_plan`，严格参考 schema.motion_example 的阶段结构、主体和文字清单。核心变化要可辨识，必要的建立与结尾停留允许稳定，不为每阶段强加动作。`video_prompt` 可省略，由工具确定性编译，不再请求一次模型。
 - 静态镜头不填动态字段。`evidence` 可记录来源页码、客户确认或创作依据及限制，不会作为画面文字发送给模型。
 
-不要提交 `start/end/duration`，工具按字幕计算。动态时长上限以运行时 rules/schema 为准（1.5.0 为15秒）；不能为过检偷偷转静态。不能在字幕间真实空隙切镜（当前合成器约束），应将空隙两侧字幕安排在同镜；如果因此无法满足时长，说明冲突请用户调整，不改音频。
+不要提交 `start/end/duration`，工具按字幕计算。动态时长上限以资料包 `limits.max_video_seconds` 为准（按项目视频通道，默认 14 秒，不是固定 15 秒）；不能为过检偷偷转静态。不能在字幕间真实空隙切镜（当前合成器约束），应将空隙两侧字幕安排在同镜；如果因此无法满足时长，说明冲突请用户调整，不改音频。
 
 动态参考图不是必须照搬首帧。动态短标签必须在阶段文字清单中明确原文、归属与载体；静态按完整海报/图解设计控制文字量。事实、专业术语和权利由创作审核保障。
 
@@ -139,7 +139,7 @@ validate 无写入；apply 再次校验、备份、原子保存并回读，不�
 
 已有项目的参考图与已完成的新分镜图统一用 `image-upload <项目ID> <文件>`，支持单帧 PNG/JPEG/WebP、最大30MB。返回稳定 upload_id/reference_id、图片元数据和认证 URL；相同文件在同项目重试复用 ID。上传只是暂存，**不改项目版本、不绑定、不替换、不生成**。参考图将返回的 reference_id 放入本次 reference_ids；替换成图将 upload_id 放入 image_upload_id。两者可与提示词、动态方案一起提交；只换图片时仅提交 id 和 image_upload_id 即可。不要先单独写提示词、再调用原生替换接口。初始草稿/音色上传仍使用第2节的 upload，两个 ID 空间不可混用。
 
-`patch.json` 顶层仍为 `revision,timeline_token,audio_confirmed:true,shots`，但 shots **只包含本次修改的镜头**。每项为稳定 `id` 加要改的字段：`intent,image_prompt,reference_ids,motion_plan,video_prompt,evidence,image_upload_id`，未提交字段保持原值，不接受 null。禁止提交 kind、slide_ids、时间、生成配置或素材路径；改变动静类型、拆并镜头仍需单独走 OCV 原生编辑。
+`patch.json` 顶层仍为 `revision,timeline_token,audio_confirmed:true,shots`，但 shots **只包含本次修改的镜头**。每项为稳定 `id` 加要改的字段：`intent,image_prompt,reference_ids,motion_plan,video_prompt,evidence,image_upload_id,kind,semantic`，未提交字段保持原值，不接受 null。`kind` 可显式切换动静：改为 video 须同时（或已有）提供 motion_plan 且不超过 pack 的 `limits.max_video_seconds`；改为 static 时旧视频与旧导出进入历史。`semantic` 只提交要改的字段，改动已确认的发言归属须填写 `attribution_correction`。禁止提交 slide_ids、时间、生成配置或素材路径；拆并镜头仍需单独走 OCV 原生编辑。
 
 - 静态只设计完整图文画面，不填动态字段。动态修改 motion_plan 时，若省略 video_prompt，工具会按新阶段方案重编；单独修改 video_prompt 则与当前阶段方案校验。
 - **返修提示词使用局部参考图号**：reference_ids=[A,B] 时图1=A、图2=B，与原生单镜编辑相同；不是项目素材库图号。更换参考图（包括清空）须同时提交完整 image_prompt，更新形象、姓名及图号。pack 的 image_material_numbers_bound=true 表示当前提示词已是局部图号；false 表示旧项目图号，重写时转换。视频提示词的图1始终是核心分镜图，不是人物素材图1。

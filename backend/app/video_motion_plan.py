@@ -66,8 +66,10 @@ def normalize_motion_plan(value):
         raise ValueError('动态阶段方案主体名称重复')
 
     def normalize_texts(raw_texts, owners, limit, label):
-        if not isinstance(raw_texts, list) or len(raw_texts) > limit:
-            raise ValueError(f'{label}的短文字列表无效')
+        if not isinstance(raw_texts, list):
+            raise ValueError(f'{label}的短文字列表无效：必须是数组，无字填 []')
+        if len(raw_texts) > limit:
+            raise ValueError(f'{label}的短文字列表无效：收到 {len(raw_texts)} 条，最多 {limit} 条，请分阶段展示')
         texts = []
         for entry in raw_texts:
             if not isinstance(entry, dict):
@@ -91,7 +93,7 @@ def normalize_motion_plan(value):
     for raw in raw_beats:
         if not isinstance(raw, dict):
             raise ValueError('动态阶段格式无效')
-        texts = normalize_texts(raw.get('texts'), participants, 4, '动态阶段')
+        texts = normalize_texts(raw.get('texts'), participants, 4, f'动态阶段 {len(beats)+1} 的 texts')
         beats.append({'action': string(raw.get('action'), 4000, '可见变化'), 'texts': texts})
     plan = {'version': value['version'], 'scene_anchor': string(value.get('scene_anchor'), 2000, '场景基础'),
             'participants': participants, 'beats': beats, 'reference_beat': reference_beat,
@@ -108,6 +110,76 @@ def normalize_motion_plan(value):
         # can cover multiple phases or only a subset; neither side is a union.
         plan['reference_texts'] = normalize_texts(value.get('reference_texts'), reference_participants, 12, '核心参考图')
     return plan
+
+
+# Conservative advisory signals, not limits of a particular video model.
+# A statistic printed on a board is not a request to animate that many objects.
+_MANY_OBJECTS = re.compile(
+    r'(?<![第\d.])(?:[2-9]\d|\d{3,}|[二两三四五六七八九]十[一二三四五六七八九]?|'
+    r'[一二两三四五六七八九]?[百千万][一二两三四五六七八九百千万零〇十]{0,12})'
+    r'\s*(?:件|个|枚|只|颗|辆|张|次|人|台|本|箱|份|根|块|瓶|盏|支|粒)')
+_OBJECT_LAYOUT = re.compile(r'排列|排出|摆出|摆放|画出|绘制|铺满|整齐排|并配|逐[一个件张只枚颗辆]|依次|挨个|轮流|盖[上印章]|打[勾钩]|分别点亮')
+_COUNTED_SYMBOL = re.compile(r'[^，。；\d]{0,10}(?:标记|图标|圆点|勾号|对勾|方格|方块|印章|徽章|纸盒|小人|样品)')
+_NEGATED_COUNT = re.compile(r'不必|不要|不用|无需|不再|避免|禁止|不得|不要求|不逐|不依次|不画|不排|不摆|不靠|不需要')
+_KEEP_DATA = re.compile(r'保留|持续显示|继续显示|保持显示|仍然显示')
+
+
+def _without_labels(text):
+    return re.sub(r'“[^”]*”|"[^"]*"|「[^」]*」|『[^』]*』', '', text)
+
+
+def count_render_risk(text):
+    """Return evidence of literal object counts, not labels such as 100件95合格."""
+    for clause in re.split(r'[。；;，,\n]', _without_labels(text or '')):
+        if _NEGATED_COUNT.search(clause):
+            continue
+        for match in _MANY_OBJECTS.finditer(clause):
+            tail = clause[match.end():]
+            if _OBJECT_LAYOUT.search(clause) or _COUNTED_SYMBOL.match(tail):
+                return match.group().strip()
+    return ''
+
+
+def count_render_note(text):
+    count = count_render_risk(text)
+    if not count:
+        return ''
+    return (f'动作可行性：提示词要求画出或操作“{count}”对象，数量容易出错。'
+            '建议用固定数字标签表示准确数量，只用少量示意物表现变化。')
+
+
+def motion_execution_notes(plan, duration, prompt=''):
+    """Flag concrete review points without rewriting or re-submitting a plan."""
+    beats = (plan or {}).get('beats') or []
+    notes = []
+    if duration and len(beats) >= 3 and float(duration) < 0.8 * len(beats):
+        notes.append(f'动作可行性：本镜只有 {duration} 秒，安排了 {len(beats)} 个阶段，'
+                     '可能看不清变化。建议合并次要动作，给结果留出停顿。')
+    final_note = count_render_note(prompt)
+    if final_note:
+        notes.append(final_note)
+    count_flagged = bool(final_note)
+    for index, beat in enumerate(beats, 1):
+        action = _without_labels(beat['action'])
+        if not count_flagged and count_render_risk(action):
+            notes.append(f'动作可行性：第 {index} 阶段可能需要逐个表现大量对象，数量容易画错。'
+                         '建议只演示少量样本，用固定标签标明准确数字。')
+            count_flagged = True
+        if index == 1 or not _KEEP_DATA.search(action):
+            continue
+        # A retained panel may lose its numbers or disappear entirely.
+        for old in beats[index - 2]['texts']:
+            owner = old['owner']
+            if owner == '画面标注' or not re.search(r'\d', old['text']):
+                continue
+            if not any(owner in part and _KEEP_DATA.search(part) and not re.search(r'仅|只保留|不再|取消', part)
+                       for part in re.split(r'[，,。；;]', action)):
+                continue
+            if not any(t['owner'] == owner and re.search(r'\d', t['text']) for t in beat['texts']):
+                notes.append(f'动作可行性：第 {index} 阶段提到保留“{owner}”，但文字清单不再包含它的数字。'
+                             '如需继续对比，请把名称和数值合成一条短标签。')
+                break
+    return notes
 
 
 def render_motion_action(plan):

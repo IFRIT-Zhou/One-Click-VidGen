@@ -1,0 +1,62 @@
+{
+  "version": "0.5.20",
+  "base_url": "",
+  "delta": [
+    87427896,
+    "1aa9f6716347e3c2af4e1b99f58d4c70a23da87bf7349d3ff68188436437adb7"
+  ],
+  "runtime": {
+    "bin/tela.exe": [
+      129857536,
+      "d136cde5119a85a99af5a5fc0229286df5322e32a5748b4863a2bd36dccdcff2"
+    ],
+    "bin/tela.dll": [
+      128769536,
+      "90b95c0708b3b162259ac8fea0cbaa8f848fbc66f4ac2c984b21709805d21dd8"
+    ],
+    "bin/cublasLt64_13.dll": [
+      493474416,
+      "cad63434448e7141629e240ea093ad596a7ef6a0f67b468ba9bc1df6e1eeee33"
+    ],
+    "bin/cudart64_13.dll": [
+      551024,
+      "d26fd1c2629594759af569a5252f94e4568d4ebeca67dc323834deb141aa278a"
+    ],
+    "assets/qwen2-tokenizer/merges.txt": [
+      1823226,
+      "0de0bc38a29ea38eef099b677fa1ff52edd181e573529af26c4cd2136e233777"
+    ],
+    "assets/qwen2-tokenizer/vocab.json": [
+      2776833,
+      "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+    ],
+    "assets/qwen2-tokenizer/tokenizer_config.json": [
+      11106,
+      "8ccf9ad86ad541e246d4d2bc59af729f21deaa4c05809d4f284934b5178c6c29"
+    ],
+    "assets/qwen2-tokenizer/MANIFEST.json": [
+      410,
+      "da615267d2490ad27d3e1d422b91e87cf5e69d03722a8a96dca41fdff3edec1b"
+    ],
+    "assets/h3-act-scales.safetensors": [
+      3243080,
+      "fca3cb231a28b72528f13956492d6c421f6f717bf0241a3e698e8488d6729bed"
+    ],
+    "assets/qwen3vl-act-scales.safetensors": [
+      4423136,
+      "6406dfa126cc7a1d8cef76a70c55d4985531e607f48872facb1528621f1587ea"
+    ],
+    "LICENSE": [
+      6717,
+      "892a258332971a6794ba94e21a0465101a0c04f71834c4da1732c8a49bc6d60f"
+    ],
+    "THIRD_PARTY_NOTICES.txt": [
+      9009,
+      "bc039f8842b8c7c1f025f861f304c920190cd7b607f918e5144b0b1b42047429"
+    ],
+    "assets/h3-image-act-scales.safetensors": [
+      3243264,
+      "91d5b2e27f58f7cd62214b92b1565bd4baf8e3ad88ca40b8c8feba7c0b4e084b"
+    ]
+  }
+}

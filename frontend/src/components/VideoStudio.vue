@@ -226,7 +226,9 @@ function optionsFor(shot,includeDraft=true){
  const key=project.value.id+':'+shot.id
  if(includeDraft&&shotOptionDrafts.value[key])return shotOptionDrafts.value[key]
  const params=project.value.creation_parameters||{},saved=shot.video_generation_options||{},request=shot.video_request||{}
- return {backend:saved.backend||request.backend||(['api','comfyui','cloud_h3'].includes(shot.video_backend)?shot.video_backend:params.video_generation_backend)||'api',profile_id:saved.profile_id??request.profile_id??params.comfyui_profile_id??comfyProfiles.value[0]?.id??'',resolution:saved.resolution??request.resolution??'',width:saved.width??request.width,height:saved.height??request.height,h3_prompt_agent:saved.h3_prompt_agent??(request.prompt_format==='h3_ref2va'||Boolean(params.comfyui_h3_prompt_agent))}
+ const rawProfile=saved.profile_id??request.profile_id??params.comfyui_profile_id??comfyProfiles.value[0]?.id??''
+ const nextProfile={'ocv-h3-managed-v1':'ocv-h3-tela-42','ocv-h3-aiwood-v1':'ocv-h3-tela-63'}[rawProfile]||rawProfile
+ return {backend:saved.backend||request.backend||(['api','comfyui','cloud_h3'].includes(shot.video_backend)?shot.video_backend:params.video_generation_backend)||'api',profile_id:nextProfile,resolution:saved.resolution??request.resolution??'',width:saved.width??request.width,height:saved.height??request.height,h3_prompt_agent:nextProfile.startsWith('ocv-h3-tela-')?true:saved.h3_prompt_agent??(request.prompt_format==='h3_ref2va'||Boolean(params.comfyui_h3_prompt_agent))}
 }
 const normalizedOptions=value=>({backend:value.backend,profile_id:['comfyui','cloud_h3'].includes(value.backend)?value.profile_id:'',resolution:value.resolution||'',h3_prompt_agent:['comfyui','cloud_h3'].includes(value.backend)&&Boolean(value.h3_prompt_agent),...(value.resolution==='custom'?{width:value.width,height:value.height}:{})})
 const selectedOptionsDirty=computed(()=>Boolean(selectedShot.value)&&JSON.stringify(normalizedOptions(optionsFor(selectedShot.value)))!==JSON.stringify(normalizedOptions(optionsFor(selectedShot.value,false))))
@@ -244,7 +246,7 @@ async function applyGenerationOptionsToAll(value){
 }
 async function applyAllShotOptions(){if(selectedShot.value)await applyGenerationOptionsToAll(optionsFor(selectedShot.value))}
 function generationSummary(shot){return generationOptionsSummary(optionsFor(shot))}
-function generationOptionsSummary(options){const profile=comfyProfiles.value.find(item=>item.id===options.profile_id);return (options.backend==='cloud_h3'?'集群 H3':options.backend==='comfyui'?(profile?.engine==='managed'?'OCV 内置 ComfyUI · ':'外部 ComfyUI · ')+(profile?.name||'未选择工作流'):'视频 API')+' · '+(options.resolution==='custom'?options.width+' × '+options.height:options.resolution||(options.backend==='cloud_h3'?'跟随集群尺寸':profile?.resolution_preset||videoModel.value?.resolution||'跟随设置'))}
+function generationOptionsSummary(options){const profile=comfyProfiles.value.find(item=>item.id===options.profile_id);return (options.backend==='cloud_h3'?'集群 H3':options.backend==='comfyui'?(profile?.engine==='managed'?'本地 ':'外部 ComfyUI · ')+(profile?.name||'未选择工作流'):'视频 API')+' · '+(options.resolution==='custom'?options.width+' × '+options.height:options.resolution||(options.backend==='cloud_h3'?'跟随集群尺寸':profile?.resolution_preset||(profile?.runtime==='tela'?'跟随画幅':videoModel.value?.resolution)||'跟随设置'))}
 const shotConfigured=shot=>{const options=optionsFor(shot);return options.backend==='cloud_h3'?true:options.backend==='comfyui'?comfyProfiles.value.some(item=>item.id===options.profile_id):Boolean(apiVideoReady.value)}
 function confirmLongApiShots(shots){
  const invalid=shots.filter(shot=>{
@@ -259,9 +261,11 @@ function confirmLongApiShots(shots){
  const lines=longShots.map(shot=>'第 '+String(project.value.shots.findIndex(item=>item.id===shot.id)+1).padStart(2,'0')+' 镜：请求 '+Number(shot.generation_duration||Math.max(4,Math.ceil(Number(shot.duration)||0)))+' 秒')
  return confirm('长镜头 API 兼容性提醒\n\n'+lines.join('\n')+'\n\n以上镜头超过建议的 15 秒。不同服务商／模型的时长上限不同，请确认当前视频 API 支持这些请求时长。\nOCV 将按原时长提交，不会自动裁短；不支持时可能失败，费用以服务商规则为准。\n\n确认支持并继续？取消后可拆分镜头或更换模型。')
 }
-async function submitVideoBatch(shots,{automated=false,regenerate=false}={}){
+async function submitVideoBatch(shots,{automated=false,regenerate=false,replaceApi=false}={}){
  shots=shots.filter(usesVideoModel)
  if(!shots.length)return
+ const switchContext=replaceApi?{id:project.value.id,revision:project.value.revision,options:normalizedOptions(optionsFor(shots[0]))}:null
+ if(replaceApi&&(automated||regenerate||shots.length!==1||!unresolvedApi(shots[0])||switchContext.options.backend!=='cloud_h3'))return
  const unchecked=shots.filter(shot=>shot.design_needs_review)
  if(unchecked.length){
   const numbers=unchecked.map(shot=>String(project.value.shots.findIndex(item=>item.id===shot.id)+1).padStart(2,'0'))
@@ -282,6 +286,13 @@ async function submitVideoBatch(shots,{automated=false,regenerate=false}={}){
    lines.push(`集群 H3 共 ${h3Shots.length} 镜，当前预估 ${amount.toFixed(2)} 元；前${p.threshold_seconds}秒${p.first_10_seconds_rate}元/秒，超出部分${p.additional_seconds_rate}元/秒。`)
   }catch(e){error.value=e.message;return}
  }
+ if(replaceApi){
+  const shot=shots[0]
+  if(project.value.id!==switchContext.id||project.value.revision!==switchContext.revision||selectedShot.value?.id!==shot.id||JSON.stringify(normalizedOptions(optionsFor(shot)))!==JSON.stringify(switchContext.options)){error.value='镜头或配置已变化，请重新确认。';return}
+  if(!confirm(lines.join('\n')+'\n\n只为本镜新建集群 H3 任务并按报价计费。不向原视频 API 重发，也不取消原单；如果原服务商已接单，那里仍可能收费。确认生成？'))return
+  await run(async()=>{project.value=await call('/'+switchContext.id+'/shots/'+encodeURIComponent(shot.id)+'/replace-api-with-h3','POST',{revision:switchContext.revision,options:switchContext.options});delete shotOptionDrafts.value[switchContext.id+':'+shot.id];videoLogsOpen.value=true})
+  return
+ }
  if(!automated&&!confirm((regenerate?'重新生成全部所选镜头，已有片段会保留到历史记录。':'生成所选未完成镜头。')+'\n按各镜头设置执行；页面内尚未保存的配置也会随本次提交保存。\n\n'+lines.join('\n')+'\n\n'+(paid?paid+' 个镜头使用视频 API，可能产生费用。':'按各镜头配置执行，H3 按云端报价收费；失败或取消释放预留积分。')+'\n是否开始？'))return
  const shot_options=Object.fromEntries(shots.map(shot=>[shot.id,normalizedOptions(optionsFor(shot))]))
  await run(async()=>{if(dirty.value&&h3Shots.length)await save();project.value=await call('/'+project.value.id+'/videos/generate','POST',{revision:project.value.revision,shot_ids:shots.map(shot=>shot.id),shot_options,regenerate_completed:regenerate});for(const shot of shots)delete shotOptionDrafts.value[project.value.id+':'+shot.id];view.value='motions';videoLogsOpen.value=true})
@@ -289,8 +300,9 @@ async function submitVideoBatch(shots,{automated=false,regenerate=false}={}){
 const selectedOptions=computed({get:()=>selectedShot.value?optionsFor(selectedShot.value):{backend:'api',resolution:'',profile_id:'',h3_prompt_agent:false},set:value=>{if(selectedShot.value)shotOptionDrafts.value[project.value.id+':'+selectedShot.value.id]=value}})
 const selectedLocalVideo=computed(()=>selectedOptions.value.backend==='comfyui')
 const selectedVideoConfigured=computed(()=>selectedOptions.value.backend==='cloud_h3'?true:selectedLocalVideo.value?comfyProfiles.value.some(item=>item.id===selectedOptions.value.profile_id):apiVideoReady.value)
-const videoRouteMix=computed(()=>{const counts={};for(const shot of dynamicShots.value){const options=optionsFor(shot,false),profile=comfyProfiles.value.find(item=>item.id===options.profile_id);const label=options.backend==='cloud_h3'?'集群 H3':options.backend==='comfyui'?(profile?.name||'本地 ComfyUI'):'视频 API';counts[label]=(counts[label]||0)+1}return Object.entries(counts).map(([label,count])=>label+' '+count+' 镜').join(' · ')})
-const shotOptionsLocked=computed(()=>busy.value||shotRenderLocked(selectedShot.value)||selectedShot.value?.video_status==='running'||Boolean(videoRunning.value&&selectedShot.value?.video_queued)||Boolean(selectedShot.value?.video_request&&!selectedShot.value?.video_terminal&&selectedShot.value?.video_status!=='completed'))
+const videoRouteMix=computed(()=>{const counts={};for(const shot of dynamicShots.value){const options=optionsFor(shot,false),profile=comfyProfiles.value.find(item=>item.id===options.profile_id);const label=options.backend==='cloud_h3'?'集群 H3':options.backend==='comfyui'?(profile?.name||'本地视频'):'视频 API';counts[label]=(counts[label]||0)+1}return Object.entries(counts).map(([label,count])=>label+' '+count+' 镜').join(' · ')})
+const unresolvedApi=shot=>Boolean(shot?.video_request&&(shot.video_request.backend||shot.video_backend)==='api'&&!shot.video_terminal&&['unknown','stopped'].includes(shot.video_status))
+const shotOptionsLocked=computed(()=>busy.value||Boolean(selectedShot.value?.video_queued||selectedShot.value?.video_waiting)||(!unresolvedApi(selectedShot.value)&&(shotRenderLocked(selectedShot.value)||Boolean(selectedShot.value?.video_request&&!selectedShot.value?.video_terminal&&selectedShot.value?.video_status!=='completed'))))
 const localQueueRunning=computed(()=>videoRunning.value&&['comfyui','mixed'].includes(project.value?.active_video_backend||project.value?.creation_parameters?.video_generation_backend))
 const videoStageReady=computed(()=>videoStages.includes(project.value?.status))
 const videoRunning=computed(()=>['video_generating','video_stopping'].includes(project.value?.status))
@@ -301,13 +313,23 @@ const completedVideos=computed(()=>dynamicShots.value.filter(shot=>shot.video_st
 const localVideo=computed(()=>project.value?.creation_parameters?.video_generation_backend==='comfyui')
 const projectReferenceAudio=computed(()=>{
  const params=project.value?.creation_parameters||{}
- return Boolean(params.presenter_mode)||(params.comfyui_reference_audio===true&&(params.video_generation_backend==='cloud_h3'||(localVideo.value&&!params.comfyui_h3_prompt_agent)))
+ return Boolean(params.presenter_mode)||(params.comfyui_reference_audio===true&&(params.video_generation_backend==='cloud_h3'||(localVideo.value&&(params.comfyui_profile_id?.startsWith('ocv-h3-')||!params.comfyui_h3_prompt_agent))))
 })
 const videoConfigured=computed(()=>project.value?.creation_parameters?.video_generation_backend==='cloud_h3'?true:localVideo.value?Boolean(project.value?.creation_parameters?.comfyui_profile_id):videoModel.value?.source==='dedicated'&&videoModel.value?.has_api_key)
-const canProcessVideo=shot=>usesVideoModel(shot)&&!shotRenderLocked(shot)&&shot.video_status!=='completed'&&!shot.video_terminal&&shot.video_status!=='failed'&&!(shot.video_status==='unknown'&&!shot.video_resume_available)
+function videoRecovery(shot){
+ if(!shot?.video_resume_available||shot.video_terminal)return ''
+ if(String(shot.video_task_id||'').trim())return 'query'
+ if(shot.video_not_submitted===true)return 'prepare'
+ // H3 can reconcile by its idempotent client ID. A definite miss can still start its first paid job.
+ if((shot.video_request?.backend||shot.video_backend)==='cloud_h3'&&String(shot.video_request?.client_job_id||'').trim())return 'cluster'
+ return ''
+}
+const recoveryButton=shot=>({query:'继续查询原任务',prepare:'继续生成（尚未提交）',cluster:'核对并继续集群任务'}[videoRecovery(shot)]||'')
+const unknownVideoMessage=shot=>({query:'状态待核实，请继续查询原任务',prepare:'本镜尚未提交，可以继续生成',cluster:'可按原请求编号核对并继续集群任务'}[videoRecovery(shot)]||(String(shot.video_task_id||'').trim()?'已记录任务编号，但 OCV 无法安全查询原任务':'没有可查询的任务编号，暂时无法确认本镜是否生成'))
+const canProcessVideo=shot=>usesVideoModel(shot)&&!shotRenderLocked(shot)&&shot.video_status!=='completed'&&!shot.video_terminal&&shot.video_status!=='failed'&&!(shot.video_status==='unknown'&&!videoRecovery(shot))
 const pendingVideos=computed(()=>dynamicShots.value.filter(canProcessVideo))
 const videoStatusLabel=shot=>shot.vibe_reserved?'Vibe · 待采用':isVibe(shot)&&shot.video_status==='completed'?'已采用 · Vibe':shot.kind==='video'&&shot.video_request?.backend==='agent'&&shot.video_status==='completed'?'已完成 · '+(shot.video_request.agent||'AI')+' 制作':shot.kind!=='video'?'静态画面':shot.video_waiting?'等待提交':shot.video_queued&&videoRunning.value?'已加入队列':shot.video_design_changed&&shot.video_status==='pending'?'设计已更新 · 待重生成':({pending:'等待生成',running:'处理中',completed:'已完成',failed:'生成失败',unknown:'状态待核实',stopped:'已停止'}[shot.video_status]||'等待生成')
-const videoTask=shot=>({status:shot.video_queued&&videoRunning.value?'queued':shot.video_status,message:shot.video_queued&&videoRunning.value?'已加入 OCV 队列，等待处理':shot.video_status==='unknown'?'状态待核实，请继续查询原任务':['failed','stopped'].includes(shot.video_status)?videoStatusLabel(shot):shot.video_progress_message||videoStatusLabel(shot),started_at:shot.video_started_at,finished_at:shot.video_finished_at,error:shot.video_error})
+const videoTask=shot=>({status:shot.video_queued&&videoRunning.value?'queued':shot.video_status,message:shot.video_queued&&videoRunning.value?'已加入 OCV 队列，等待处理':shot.video_status==='unknown'?unknownVideoMessage(shot):['failed','stopped'].includes(shot.video_status)?videoStatusLabel(shot):shot.video_progress_message||videoStatusLabel(shot),started_at:shot.video_started_at,finished_at:shot.video_finished_at,error:shot.video_error,show_retry_hint:shot.video_status!=='unknown'})
 const videoBatchSummary=computed(()=>`已完成 ${completedVideos.value}/${dynamicShots.value.length} 镜 · 处理中 ${dynamicShots.value.filter(s=>s.video_status==='running').length} 镜 · OCV 排队 ${dynamicShots.value.filter(s=>s.video_queued||s.video_waiting).length} 镜`)
 const requestedSeconds=shot=>Number(shot.video_request?.duration||shot.generation_duration||Math.max(4,Math.ceil(Number(shot.duration)||0)))
 const requestedResolution=shot=>shot.video_request?.width&&shot.video_request?.height?`${shot.video_request.width} × ${shot.video_request.height}`:shot.video_request?.resolution||(shot.video_backend==='comfyui'&&shot.video_request?'旧记录未保存分辨率':shot.video_resolution||'尚未提交')
@@ -375,13 +397,13 @@ async function generateVideos(shots,retryFailed=false,automated=false,singleShot
    try{const query=new URLSearchParams({profile_id:profile.id,ratio:project.value.settings.ratio||'16:9',resolution:options?.resolution||'',seconds:String(requestedSeconds(shots[0])),...(options?.resolution==='custom'?{width:options.width,height:options.height}:{})});const estimate=await requestJSON('/api/comfyui/resource-estimate?'+query);resourceNote=`\n\n本镜粗估：显存 ${estimate.vram_estimate_gb.join('–')} GB（当前空闲 ${estimate.vram_free_gb??'未知'} GB），内存 ${estimate.ram_estimate_gb.join('–')} GB（当前可用 ${estimate.ram_available_gb??'未知'} GB）。${estimate.risk==='high'?'⚠ 资源溢出风险较高，请优先降低分辨率或关闭占用程序。':estimate.risk==='caution'?'资源余量接近上限。':''}\n估算不保证运行时不会溢出。`}
    catch(e){resourceNote='\n\n暂时无法读取资源预估：'+e.message}
   }
-  if(!automated&&!confirm(`将使用 ComfyUI 工作流「${profile?.name||'项目预设'}」生成 ${shots.length} 个镜头，分辨率：${options?.resolution==='custom'?options.width+' × '+options.height:options?.resolution||profile?.resolution_preset||(profile?profile.default_width+' × '+profile.default_height:'工作流默认')}。\n${queueNote}${resourceNote}\n是否开始？`))return
+  if(!automated&&!confirm(`将使用视频预设「${profile?.name||'项目预设'}」生成 ${shots.length} 个镜头，分辨率：${options?.resolution==='custom'?options.width+' × '+options.height:options?.resolution||profile?.resolution_preset||(profile?profile.default_width+' × '+profile.default_height:'工作流默认')}。\n${queueNote}${resourceNote}\n是否开始？`))return
   await run(async()=>{project.value=await call('/'+project.value.id+'/videos/generate','POST',{revision:project.value.revision,shot_ids:shots.map(shot=>shot.id),retry_failed:retryFailed,...optionsPayload});view.value='motions';videoLogsOpen.value=true});return
  }
  if(!apiVideoReady.value){error.value='请先到“接口与服务”保存视频 API 配置，再开始生成。';return}
  if(!confirmLongApiShots(shots))return
  const lines=shots.map(shot=>{const index=project.value.shots.findIndex(item=>item.id===shot.id)+1;return '第 '+String(index).padStart(2,'0')+' 镜：'+requestedSeconds(shot)+' 秒 · '+(options?.resolution||shot.video_request?.resolution||videoModel.value.resolution)+(shot.video_resume_available&&shot.video_task_id&&!retryFailed?' · 查询原任务，不重新提交':shot.video_not_submitted&&!retryFailed?' · 继续首次付费生成（尚未提交）':' · 新的付费生成')})
- const message=(retryFailed?'云端已确认上次任务失败。本操作会提交新的付费请求，服务商可能再次扣费。':'推荐先试生成 1～2 镜，确认效果后再生成其余镜头。')+'\n\n'+lines.join('\n')+'\n\n静音生成，仅上传本镜已选参考图；费用以你的服务商实际计费为准。是否继续？'
+ const message=(retryFailed?(shots.every(s=>s.video_not_submitted)?'上次未发起付费生成。本次将提交新的视频任务。':'上次任务已结束。本操作会提交新的付费请求。'):'推荐先试生成 1～2 镜，确认效果后再生成其余镜头。')+'\n\n'+lines.join('\n')+'\n\n静音生成，仅上传本镜已选参考图；费用以你的服务商实际计费为准。是否继续？'
  if(!automated&&!confirm(message))return
  await run(async()=>{project.value=await call('/'+project.value.id+'/videos/generate','POST',{revision:project.value.revision,shot_ids:shots.map(shot=>shot.id),retry_failed:retryFailed,...optionsPayload});view.value='motions';videoLogsOpen.value=true})
 }
@@ -395,11 +417,11 @@ async function regenerateVideo(shot){
  const options=optionsFor(shot),profile=comfyProfiles.value.find(item=>item.id===options.profile_id)
  const hasReference=shot.reference_audio_enabled!==false&&(shot.presenter_override?.enabled||
    (project.value.creation_parameters?.presenter_mode&&shot.visual_design?.presenter_speaking===true)||
-   (project.value.creation_parameters?.comfyui_reference_audio&&(options.backend==='cloud_h3'||!options.h3_prompt_agent)))
+   (project.value.creation_parameters?.comfyui_reference_audio&&(options.backend==='cloud_h3'||profile?.runtime==='tela'||!options.h3_prompt_agent)))
  const audioNote=options.backend!=='api'&&hasReference
   ?'本镜将传入对应配音片段'+(shot.reference_audio_lipsync!==false?'用于对口型。':'用于参考节奏。')
   :'本镜按当前参考音频设置生成。'
- const detail=options.backend==='cloud_h3'?`集群 H3 · ${options.resolution==='custom'?options.width+' × '+options.height:'集群默认尺寸'}`:options.backend==='comfyui'?`ComfyUI · ${profile?.name||'所选工作流'} · ${options.resolution==='custom'?options.width+' × '+options.height:options.resolution||profile?.resolution_preset||'工作流默认'}`:`视频 API · ${options.resolution||videoModel.value?.resolution}（可能再次计费）`
+ const detail=options.backend==='cloud_h3'?`集群 H3 · ${options.resolution==='custom'?options.width+' × '+options.height:'集群默认尺寸'}`:options.backend==='comfyui'?`视频预设 · ${profile?.name||'所选工作流'} · ${options.resolution==='custom'?options.width+' × '+options.height:options.resolution||profile?.resolution_preset||'工作流默认'}`:`视频 API · ${options.resolution||videoModel.value?.resolution}（可能再次计费）`
  if(!confirm('将按本镜生成设置重新生成：'+detail+'。\n\n'+audioNote+'\n系统自动分配新的生成编号，保留旧任务记录和视频。若原云端任务仍在运行或提交结果未知，新请求可能造成重复扣费，且不会取消原任务。\n新片段生成后将替代旧片段参与合成。确认新建生成？'))return
  await run(async()=>{if(dirty.value&&options.backend==='cloud_h3')await save();acceptImageUpdate(await call('/'+project.value.id+'/videos/generate','POST',{revision:project.value.revision,shot_ids:[shot.id],regenerate_completed:true,options}));productionPanel.value='video';videoLogsOpen.value=true})
 }
@@ -518,6 +540,46 @@ const newVisual=ref({style:'生动清晰的简笔画风格',characters:'',world:
 function chooseSource(){const source=sources.value.find(item=>item.id===sourceId.value);importName.value=source?source.name.slice(0,90)+' · 动态版':''}
 async function importProject(){await run(async()=>{if(dirty.value)await save();project.value=await call('/from-project','POST',{job_id:sourceId.value,name:importName.value,...newVisual.value});selected.value=0;view.value='storyboard';dirty.value=false;await list()})}
 let timer
+const progressUnavailable=ref(false)
+const progressNotice='暂时收不到任务进度，正在自动重连。请检查 Launcher 是否仍在运行。任务可能还在处理，先不要重复生成。'
+let progressPoll=null,progressFailures=0
+function resetProgressPoll(){
+ progressPoll?.abort()
+ progressPoll=null
+ progressFailures=0
+ progressUnavailable.value=false
+}
+watch(()=>project.value?.id,resetProgressPoll,{flush:'sync'})
+async function pollProjectProgress(){
+ const current=project.value
+ if(!current?.id||busy.value||progressPoll)return
+ if(!['planning','stopping','image_generating','image_stopping','video_generating','video_stopping','exporting'].includes(current.status)&&!imageEditRunning.value){
+  resetProgressPoll()
+  return
+ }
+ const controller=new AbortController()
+ progressPoll=controller
+ const timeout=setTimeout(()=>controller.abort(),10000)
+ try{
+  const latest=await requestJSON(base+'/'+current.id,{signal:controller.signal})
+  if(progressPoll!==controller||project.value!==current||busy.value)return
+  progressFailures=0
+  progressUnavailable.value=false
+  acceptImageUpdate(latest)
+ }catch(e){
+  if(progressPoll!==controller||project.value!==current)return
+  if(e.status&&e.status<500){
+   progressFailures=0
+   progressUnavailable.value=false
+   error.value=e.message
+  }else if(++progressFailures>=3||controller.signal.aborted){
+   progressUnavailable.value=true
+  }
+ }finally{
+  clearTimeout(timeout)
+  if(progressPoll===controller)progressPoll=null
+ }
+}
 const draftKey=id=>'ocv-video-draft:'+id
 watch(()=>project.value?.id,(id,previous)=>{if(id!==previous){resetProjectImageState();motionDrafts.value={};productionPanel.value=videoStages.includes(project.value?.status)?'video':'design';useVideoAudio.value=project.value?.export_settings?.use_video_audio!==false}},{flush:'sync'})
 watch(()=>project.value?.id,id=>emit('project-change',id||''),{immediate:true})
@@ -759,7 +821,7 @@ const stageSteps=computed(()=>[
 ])
 const shotEditingStage=computed(()=>['image_review',...videoStages].includes(project.value?.status)&&project.value?.status!=='exporting')
 // An unconfirmed task is locked, but its own "query the original task" exit must stay reachable.
-const shotAwaitingCheck=shot=>Boolean(shot?.video_resume_available&&!shot.video_queued&&!shot.video_waiting&&shot.video_status!=='running'&&shot.video_status!=='completed'&&!shot.video_terminal)
+const shotAwaitingCheck=shot=>Boolean(videoRecovery(shot)&&!shot.video_queued&&!shot.video_waiting&&shot.video_status!=='running'&&shot.video_status!=='completed')
 const shotRenderLocked=shot=>Boolean(shot?.video_queued||shot?.video_waiting||shot?.video_status==='running'||(shot?.video_request&&['unknown','stopped'].includes(shot?.video_status)&&!shot?.video_terminal&&!shot?.video_not_submitted)||(shot?.asset_kind==='scene_reference'&&videoRunning.value))
 const storyboardLocked=computed(()=>['generation_ready','image_generating','image_stopping','image_review',...videoStages,'completed'].includes(project.value?.status))
 const canEditStructure=computed(()=>project.value&&!busy.value&&!imageEditRunning.value&&!shotRenderLocked(selectedShot.value)&&!['planning','stopping','image_generating','image_stopping','video_stopping','exporting'].includes(project.value.status))
@@ -830,11 +892,11 @@ onMounted(()=>{
  })
  loadVideoModel().then(()=>advanceAutoPilot())
  loadComfyProfiles()
- timer=setInterval(async()=>{if((['planning','stopping','image_generating','image_stopping','video_generating','video_stopping','exporting'].includes(project.value?.status)||imageEditRunning.value)&&!busy.value){const id=project.value?.id;if(!id)return;try{const latest=await call('/'+id);if(project.value?.id===id){acceptImageUpdate(latest)}}catch(e){error.value=e.message}}},2500)
+ timer=setInterval(pollProjectProgress,2500)
 })
 watch([selected,view,productionPanel],()=>{stopMotionPreviewAudio();workspaceElement.value?.querySelectorAll('.motion-detail video').forEach(video=>video.pause())})
 watch(previewNarration,enabled=>{if(!enabled)stopMotionPreviewAudio()})
-onUnmounted(()=>{clearInterval(timer);stopBoundaryPreview();stopMotionPreviewAudio()})
+onUnmounted(()=>{clearInterval(timer);resetProgressPoll();stopBoundaryPreview();stopMotionPreviewAudio()})
 // ---- 分镜与动态制作：顶部配音条 + 制作进度、成片采用、项目设置弹窗（仅界面组织，调用原有函数） ----
 const deckElement=ref(null),deckTrack=ref(null),deckPlaying=ref(false),deckNow=ref(0),deckDuration=ref(0),deckScrub=ref(false)
 let deckPlayingIndex=null
@@ -961,6 +1023,7 @@ const imageStage=computed(()=>['image_generating','image_stopping','image_review
 const deckRunning=computed(()=>videoRunning.value||['planning','stopping','image_generating','image_stopping','exporting'].includes(project.value?.status))
 const completedImages=computed(()=>(project.value?.shots||[]).filter(shot=>shot.image_status==='completed').length)
 const deckTitle=computed(()=>{
+ if(progressUnavailable.value)return '任务进度暂时无法更新'
  const status=project.value?.status
  if(videoStageReady.value){
   if(videoRunning.value)return status==='video_stopping'?'正在安全停止…':'正在生成动态镜头…'
@@ -971,6 +1034,7 @@ const deckTitle=computed(()=>{
  return storyboardStageLabel.value
 })
 const deckHint=computed(()=>{
+ if(progressUnavailable.value)return progressNotice
  if(videoStageReady.value){
   if(videoRunning.value)return '按照“接口与服务”中的并发设置处理，实时进度见日志。停止不会撤销云端已提交或已计费的任务。'
   if(allVideosReady.value)return dynamicShots.value.length?'镜头素材已就绪，可以进入最终合成。':'本项目不需要生成动态片段，可直接用图片与配音合成。'
@@ -983,6 +1047,7 @@ const deckHint=computed(()=>{
 const firstUnfinishedVideo=computed(()=>{if(!videoStageReady.value)return -1;const shots=project.value?.shots||[];return shots.findIndex(s=>s.kind==='video'&&s.video_status!=='completed'&&s.video_status!=='running'&&!s.video_queued&&!s.video_waiting)})
 function goToUnfinishedVideo(){const index=firstUnfinishedVideo.value;if(index<0)return;selected.value=index;productionPanel.value='video'}
 const deckCounts=computed(()=>{
+ if(progressUnavailable.value)return []
  const shots=project.value?.shots||[]
  if(videoStageReady.value&&dynamicShots.value.length){
   const running=dynamicShots.value.filter(s=>s.video_status==='running').length,queued=dynamicShots.value.filter(s=>s.video_queued||s.video_waiting).length,attention=dynamicShots.value.filter(s=>['failed','unknown','stopped'].includes(s.video_status)).length
@@ -1000,7 +1065,7 @@ let deckObserver=null
 watch(deckElement,el=>{deckObserver?.disconnect();deckObserver=null;if(!el||typeof ResizeObserver==='undefined')return;const root=el.closest('.dv-root');const update=()=>root?.style.setProperty('--dv-top',Math.ceil(el.getBoundingClientRect().height)+16+'px');deckObserver=new ResizeObserver(update);deckObserver.observe(el);update()})
 onUnmounted(()=>deckObserver?.disconnect())
 const projectSettingsOpen=ref(''),projectSettingsBody=ref(null)
-const videoChannelLabel=computed(()=>project.value?.creation_parameters?.video_generation_backend==='cloud_h3'?'集群 H3':localVideo.value?(project.value.creation_parameters?.comfyui_profile_id?.startsWith('ocv-h3-')?'OCV 内置 ComfyUI':'外部 ComfyUI'):'视频 API')
+const videoChannelLabel=computed(()=>project.value?.creation_parameters?.video_generation_backend==='cloud_h3'?'集群 H3':localVideo.value?(project.value.creation_parameters?.comfyui_profile_id?.startsWith('ocv-h3-')?'本地 Tela':'外部 ComfyUI'):'视频 API')
 const projectImageRouteSummary=computed(()=>imageRouteLabel(imageRouteSelection(project.value?.creation_parameters||{}),project.value?.creation_parameters?.image_profile_snapshot)||'未设置')
 async function openProjectSettings(section){projectSettingsOpen.value=section;await nextTick();projectSettingsBody.value?.querySelector('[data-settings-section="'+section+'"]')?.scrollIntoView({block:'start'})}
 watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=>{if(pending&&pending===id)openProjectSettings('image')},{immediate:true})
@@ -1027,7 +1092,8 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
   <button :disabled="!videoStageReady" @click="view='motions'">试看本镜</button>
   <button :disabled="busy" @click="confirmAudioReview(selectedShot)">确认沿用</button>
  </section>
- <OperationStatus v-if="project&&(busy||(productionPanel!=='video'&&videoRunning)||['planning','stopping','image_generating','image_stopping','exporting'].includes(project.status))" title="项目运行状态" :pending="busy" :task="{status:'running',message:project.status==='exporting'?'正在合成成片':storyboardStageLabel}" :summary="videoRunning?videoBatchSummary:''"/>
+ <div v-if="progressUnavailable" class="studio-notice error" role="alert">{{progressNotice}}</div>
+ <OperationStatus v-else-if="project&&(busy||(productionPanel!=='video'&&videoRunning)||['planning','stopping','image_generating','image_stopping','exporting'].includes(project.status))" title="项目运行状态" :pending="busy" :task="{status:'running',message:project.status==='exporting'?'正在合成成片':storyboardStageLabel}" :summary="videoRunning?videoBatchSummary:''"/>
  <section v-if="project&&view==='storyboard'&&overlongCloudShots.length" class="auto-split-notice">
   <div><strong>第 {{overlongCloudShots.map(item=>String(item.index+1).padStart(2,'0')).join('、')}} 镜需要拆分</strong><p>超过集群 14 秒请求上限。配音与字幕保留；选择镜头自动拆分并重新规划提示词。</p></div>
   <div class="auto-split-targets"><button v-for="item in overlongCloudShots" :key="item.shot.id" type="button" :title="item.detail" :disabled="busy||shotRenderLocked(item.shot)" @click="openAutoSplit(item.index)">第 {{String(item.index+1).padStart(2,'0')}} 镜 · {{item.seconds}} 秒</button></div>
@@ -1128,8 +1194,8 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
    </section>
   </div>
   <p v-if="project.error" class="studio-notice error">{{readableShotError(project.error)}} <button v-if="project.cloud_login_required" @click="requestCloudLogin">重新登录</button></p>
-  <section v-if="warnedShots" class="prompt-warning-index" aria-label="建议核对的镜头"><div><strong>{{warnedShots}} 个镜头存在需要留意的提示词差异</strong><p class="muted">可能涉及遗漏的短文字、阶段内容混用或要求冲突，不代表生成失败。点击镜头查看详情；可检查后继续确认。</p></div><button v-for="row in warnedShotRows" :key="row.shot.id" type="button" :class="{active:selected===row.index}" @click="showWarning(row.index)"><b>第 {{String(row.index+1).padStart(2,'0')}} 镜</b><span>{{row.notes.map(note=>note.label).join('；')}}</span></button></section>
-  <details v-if="promptWarnings.length" :key="selected" class="shot-subtitles current-shot-warning"><summary>第 {{String(selected+1).padStart(2,'0')}} 镜{{shotHasPromptWarning(selectedShot)?'核对详情':'措辞比对记录'}} · {{promptWarnings.length}} 条</summary><p class="muted">以下来自字面比对，不是语义判定。称呼、说法或气泡名称不同，不一定影响画面；请结合实际提示词判断。</p><p v-for="(note,i) in promptWarnings" :key="i" :class="{'prompt-note-warning':note.severity==='warning'}"><span class="prompt-note-level">{{note.severity==='warning'?'建议核对':'措辞记录'}}</span>{{note.label}}</p></details>
+  <section v-if="warnedShots" class="prompt-warning-index" aria-label="建议核对的镜头"><div><strong>{{warnedShots}} 个镜头建议核对</strong><p class="muted">可能涉及动作难以完成、文字遗漏或阶段冲突。点击查看建议，不影响继续确认。</p></div><button v-for="row in warnedShotRows" :key="row.shot.id" type="button" :class="{active:selected===row.index}" @click="showWarning(row.index)"><b>第 {{String(row.index+1).padStart(2,'0')}} 镜</b><span>{{row.notes.map(note=>note.label).join('；')}}</span></button></section>
+  <details v-if="promptWarnings.length" :key="selected" class="shot-subtitles current-shot-warning"><summary>第 {{String(selected+1).padStart(2,'0')}} 镜{{shotHasPromptWarning(selectedShot)?'核对详情':'措辞比对记录'}} · {{promptWarnings.length}} 条</summary><p class="muted">以下是对动作安排和提示词的检查建议，不代表生成失败。请结合本镜时长和画面判断。</p><p v-for="(note,i) in promptWarnings" :key="i" :class="{'prompt-note-warning':note.severity==='warning'}"><span class="prompt-note-level">{{note.severity==='warning'?'建议核对':'措辞记录'}}</span>{{note.label}}</p></details>
   <details v-if="project.planning_recovery&&project.shots[selected]?.visual_description&&!project.shots[selected]?.image_prompt" open class="shot-subtitles"><summary>当前镜头已保存的核心画面草案（尚未定稿）</summary><p>{{project.shots[selected].visual_description}}</p><p class="muted">可参考此草案，在下方补齐核心分镜图提示词和视频提示词；保存并确认前不会生成图片。</p></details>
   <details v-if="project.logs.length&&!project.shots.length" class="planning-log" open><summary>任务日志 <span class="muted">{{project.logs.length}} 条</span></summary><div class="video-logs" role="log" aria-live="polite"><div v-for="(line,i) in project.logs" :key="i">{{line}}</div></div></details>
   <p v-if="project.status==='image_review'&&sceneReferencesBlockConfirm" class="studio-notice">{{sceneReadiness.blockers.map(item=>item.message).join('；')}}</p>
@@ -1137,8 +1203,8 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
   <button v-if="sceneReferencesEnabled&&project.status==='image_review'&&sceneReferencesNeedGeneration" :disabled="busy||imageEditRunning" @click="generateSceneReferences">补充 / 重试场景参考（调用 API）</button>
   <template v-if="videoStageReady">     <audio v-if="project.audio" ref="motionAudio" :key="narrationUrl" preload="auto" :src="narrationUrl" class="motion-narration-audio"/>
    <p v-if="videoModelError&&modelShots.some(shot=>shot.video_status!=='completed'&&optionsFor(shot).backend==='api')" class="studio-notice error">{{videoModelError}}</p>
-   <p v-if="dynamicShots.some(shot=>shot.video_status!=='completed'&&(shot.video_terminal||shot.video_status==='failed'||(shot.video_status==='unknown'&&!shot.video_resume_available)))" class="duration-repair-note needs-review">批量处理会跳过失败或状态待核实的镜头，请在左侧选择相应镜头查看原因。确认失败的任务需单独点击“重新付费生成”。</p>
-   <OperationStatus v-if="videoRunning||busy" title="动态镜头运行状态" :pending="busy" :task="{status:videoRunning?'running':'',message:project.status==='video_stopping'?'正在停止后续处理；已提交的服务端任务可能继续运行':'当前批次正在处理，可切换镜头查看各自状态'}" :summary="videoBatchSummary"/>
+   <p v-if="dynamicShots.some(shot=>shot.video_status!=='completed'&&(shot.video_terminal||shot.video_status==='failed'||(shot.video_status==='unknown'&&!videoRecovery(shot))))" class="duration-repair-note needs-review">批量处理会跳过失败或状态待核实的镜头，请在左侧选择相应镜头查看原因。确认失败的任务需单独点击“重新付费生成”。</p>
+   <OperationStatus v-if="!progressUnavailable&&(videoRunning||busy)" title="动态镜头运行状态" :pending="busy" :task="{status:videoRunning?'running':'',message:project.status==='video_stopping'?'正在停止后续处理；已提交的服务端任务可能继续运行':'当前批次正在处理，可切换镜头查看各自状态'}" :summary="videoBatchSummary"/>
    <p v-if="project.error" class="studio-notice error">{{readableShotError(project.error)}}</p>
   </template>
   <div v-if="project.video_waiting_queue?.length&&!videoRunning" class="production-queue-notice"><span>已保存的生成队列待继续，刷新或关闭页面不会丢失。</span><button class="primary-btn" :disabled="busy" @click="resumeVideoQueue">继续等待队列</button></div>
@@ -1156,8 +1222,8 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
    <header v-if="selectedShot" class="dv-head">
     <div class="dv-nav"><button type="button" :disabled="selected<=0" aria-label="上一个镜头" @click="moveShot(-1)">←</button><button type="button" :disabled="selected<0||selected>=project.shots.length-1" aria-label="下一个镜头" @click="moveShot(1)">→</button></div>
     <div class="dv-where"><template v-if="selected>=0"><b>第 {{String(selected+1).padStart(2,'0')}} 镜</b><span>/ {{project.shots.length}}</span><small>{{Number(selectedShot.start).toFixed(1)}}–{{Number(selectedShot.end).toFixed(1)}} 秒 · 使用 {{selectedShot.duration}} 秒<template v-if="selectedShot.kind==='video'"> · 请求 {{requestedSeconds(selectedShot)}} 秒</template></small></template><template v-else><b>场景 {{-selected}}</b><small>场景参考 · 不占视频时长</small></template></div>
-    <span v-if="selected>=0" class="dv-lock" :class="{on:shotRenderLocked(selectedShot)}">{{shotRenderLocked(selectedShot)?selectedShot.video_status==='running'?'本镜生成中 · 编辑已锁定':(selectedShot.video_queued||selectedShot.video_waiting)?'本镜已排队 · 可取消后编辑':'本镜任务结果待核实 · 先继续查询原任务':'本镜可编辑'}}</span>
-    <button v-if="selected>=0&&(selectedShot.video_queued||selectedShot.video_waiting)" type="button" :disabled="busy||selectedShot.video_status==='running'" @click="cancelVideoQueue(selectedShot)">取消排队并编辑</button><button v-else-if="selected>=0&&videoStageReady&&shotAwaitingCheck(selectedShot)" type="button" class="primary-btn" :disabled="busy" title="只向原渠道查询这个任务编号的结果，不会重新提交；任务已取消则本镜解锁，已完成则下载结果" @click="generateVideos([selectedShot],false,false,true)">继续查询原任务</button>
+    <span v-if="selected>=0" class="dv-lock" :class="{on:shotRenderLocked(selectedShot)}">{{shotRenderLocked(selectedShot)?selectedShot.video_status==='running'?'本镜生成中 · 编辑已锁定':(selectedShot.video_queued||selectedShot.video_waiting)?'本镜已排队 · 可取消后编辑':'本镜任务结果待核实 · '+(recoveryButton(selectedShot)||'请核对原渠道记录'):'本镜可编辑'}}</span>
+    <button v-if="selected>=0&&(selectedShot.video_queued||selectedShot.video_waiting)" type="button" :disabled="busy||selectedShot.video_status==='running'" @click="cancelVideoQueue(selectedShot)">取消排队并编辑</button><button v-else-if="selected>=0&&videoStageReady&&shotAwaitingCheck(selectedShot)" type="button" class="primary-btn" :disabled="busy" @click="generateVideos([selectedShot],false,false,true)">{{recoveryButton(selectedShot)}}</button>
    </header>
    <section v-if="selectedShot&&selected>=0" class="dv-adoption" aria-label="成片采用">
     <div><b>成片采用</b><small>导出时这一镜用哪一种。切换不会重新生成，也不删除已有素材。</small></div>
@@ -1193,10 +1259,10 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
        <p v-if="selectedShot.audio_timing_adjustment" class="motion-preview-note">当前试听与导出均使用新版配音：{{previewAdaptRate<1?'画面降速至 '+previewAdaptRate.toFixed(2)+' 倍':'画面按新时长裁切'}}，目标 {{Number(selectedPlaybackRange?.duration||selectedShot.duration).toFixed(2)}} 秒。播放器进度显示原片时间。<strong v-if="previewAdaptRate<0.8">降速较明显，建议重点检查，必要时重新生成本镜。</strong></p>
        <p v-if="selectedShot.kind!=='video'" class="motion-preview-note muted">静态镜头使用已确认图片，不提交视频 API，也不产生视频生成费用。</p>
        </template>
-       <OperationStatus v-if="selectedShot.kind==='video'" title="本镜运行状态" :task="videoTask(selectedShot)"/>
+       <OperationStatus v-if="selectedShot.kind==='video'" title="本镜运行状态" :task="progressUnavailable ? {status:'unknown',message:progressNotice} : videoTask(selectedShot)"/>
        <div v-if="selectedShot.video_error" class="studio-notice error"><p>{{selectedShot.video_error}}</p><button v-if="/同编号.*视频.*资产/.test(selectedShot.video_error)" type="button" :disabled="busy||rerunQueued(selectedShot)" @click="regenerateVideo(selectedShot)">确认新建编号并重新生成</button></div>
        <p v-if="selectedShot.video_task_id" class="motion-task-id muted">云端任务编号：<code>{{selectedShot.video_task_id}}</code><span v-if="selectedShot.video_attempt"> · 第 {{selectedShot.video_attempt}} 次请求</span></p>
-       <p v-if="selectedShot.kind==='video'&&selectedShot.video_status==='unknown'&&!selectedShot.video_resume_available" class="duration-repair-note needs-review">本次提交结果未知，且无法安全查询原任务。请先向服务商核实，不要重新提交，避免重复扣费。</p>
+       <p v-if="selectedShot.kind==='video'&&selectedShot.video_status==='unknown'&&!videoRecovery(selectedShot)" class="duration-repair-note needs-review">请在原视频渠道核对任务记录及扣费记录，核实前不要向原渠道重复提交。若已经生成，可下载 MP4，点击本镜的“上传本地视频替换”，无需再生成。</p>
        <details v-if="selectedShot.kind==='video'&&selectedVideoHistory.length" class="motion-history"><summary>历史生成结果 · {{selectedVideoHistory.length}} 个</summary><p class="muted">重生成和本地替换都不会覆盖旧片段。可先预览，再决定采用或删除。</p><div class="motion-history-list"><div v-for="(row,position) in selectedVideoHistory" :key="row.index+':'+(row.entry.video_version||row.entry.video)" class="motion-history-row"><span><b>{{historyVersionLabel(row,position)}}</b><small>{{row.entry.invalidated_reason||'此前生成的动态片段'}}</small></span><div class="actions"><button type="button" @click="historyPreviewIndex=historyPreviewIndex===row.index?null:row.index">{{historyPreviewIndex===row.index?'收起':'预览'}}</button><button type="button" class="primary-btn" :disabled="busy||videoRunning" @click="adoptHistoryVersion(selectedShot,row.index)">采用</button><button type="button" :disabled="busy||videoRunning" @click="deleteHistoryVersion(selectedShot,row.index)">删除</button></div><video v-if="historyPreviewIndex===row.index" controls muted playsinline preload="metadata" :src="historyVideoUrl(selectedShot,row.index)"></video></div></div></details>
        <details v-if="selectedShot.kind==='video'&&selectedShot.video_status==='completed'&&selectedShot.image" class="motion-core-reference"><summary>查看核心分镜图</summary><div class="storyboard-result"><img :src="imageUrl(selectedShot)" :alt="'第 '+(selected+1)+' 镜核心分镜图'"></div></details>
        <details class="planning-log motion-result-log"><summary>任务日志 · {{project.logs?.length||0}} 条</summary><div class="video-logs" role="log" aria-live="polite"><div v-for="(line,index) in project.logs" :key="index">{{line}}</div><p v-if="!project.logs?.length">暂无任务日志</p></div></details>
@@ -1207,13 +1273,17 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
         <summary>本镜视频生成方式 · {{generationOptionsSummary(selectedOptions)}} <span>{{selectedOptionsDirty?'有未保存配置':'下次生成使用'}}</span></summary>
         <p v-if="!videoStageReady" class="muted">可以在核心图阶段提前设好：普通镜头用本地模型、重点镜头用云端 API。保存后，确认核心分镜图并生成动态视频时按这里的配置执行。</p>
         <ShotVideoOptions v-if="selectedShot.kind==='video'" v-model="selectedOptions" :profiles="comfyProfiles" :loading="comfyLoading" :disabled="shotOptionsLocked" :dirty="selectedOptionsDirty" :saved="Boolean(selectedShot.video_generation_options)" :save-disabled="shotOptionsLocked" :api-ready="Boolean(apiVideoReady)" :api-resolution="videoModel?.resolution||'720p'" :ratio="project.settings.ratio||'16:9'" :seconds="requestedSeconds(selectedShot)" :image-src="imageUrl(selectedShot)" @refresh="loadComfyProfiles" @save="saveShotOptions" @apply-all="applyAllShotOptions"/>
-        <p v-if="selectedShot.video_request" class="muted">当前片段实际使用：{{isVibe(selectedShot)?'Vibe 本地图层合成':selectedShot.video_request.backend==='agent'?(selectedShot.video_request.agent||'AI')+' 自行制作'+(selectedShot.video_request.method?'（'+selectedShot.video_request.method+'）':''):selectedShot.video_request.backend==='cloud_h3'?'集群 H3':selectedShot.video_request.backend==='comfyui'?'ComfyUI · '+(comfyProfiles.find(item=>item.id===selectedShot.video_request.profile_id)?.name||selectedShot.video_request.profile_id):'视频 API'}} · {{requestedResolution(selectedShot)}}。修改配置不会改变已有片段。</p>
+        <p v-if="selectedShot.video_request" class="muted">当前片段实际使用：{{isVibe(selectedShot)?'Vibe 本地图层合成':selectedShot.video_request.backend==='agent'?(selectedShot.video_request.agent||'AI')+' 自行制作'+(selectedShot.video_request.method?'（'+selectedShot.video_request.method+'）':''):selectedShot.video_request.backend==='cloud_h3'?'集群 H3':selectedShot.video_request.backend==='comfyui'?'视频预设 · '+(comfyProfiles.find(item=>item.id===selectedShot.video_request.profile_id)?.name||selectedShot.video_request.profile_id):'视频 API'}} · {{requestedResolution(selectedShot)}}。修改配置不会改变已有片段。</p>
         <p v-if="selectedLocalVideo&&comfyError" class="studio-notice error">工作流读取失败：{{comfyError}}</p>
        </details>
-     <div v-if="videoStageReady&&selectedShot.kind==='video'&&(!shotRenderLocked(selectedShot)||shotAwaitingCheck(selectedShot))" class="motion-shot-actions">
+     <div v-if="videoStageReady&&usesVideoModel(selectedShot)&&unresolvedApi(selectedShot)&&selectedOptions.backend==='cloud_h3'" class="motion-shot-actions">
+      <span>已选集群 H3 作为下次生成方式。保存配置不会发单，也不会取消原 API 任务。</span>
+      <button type="button" class="primary-btn" :disabled="shotOptionsLocked||videoRunning" @click="submitVideoBatch([selectedShot],{replaceApi:true})">仅用集群 H3 生成本镜…</button>
+     </div>
+     <div v-else-if="videoStageReady&&selectedShot.kind==='video'&&(!shotRenderLocked(selectedShot)||shotAwaitingCheck(selectedShot))" class="motion-shot-actions">
       <button v-if="selectedShot.video_status==='completed'" type="button" class="primary-btn" :disabled="busy||isVibe(selectedShot)||rerunQueued(selectedShot)||selectedShot.video_queued||!selectedVideoConfigured" @click="regenerateVideo(selectedShot)">{{isVibe(selectedShot)?'已采用 Vibe · 撤回后可用视频模型':rerunQueued(selectedShot)?'已加入重生成队列':videoRunning?'加入重生成队列':'按此配置重新生成本镜'}}</button>
       <button v-else-if="selectedShot.video_terminal" type="button" class="primary-btn" :disabled="busy||!selectedVideoConfigured" @click="generateVideos([selectedShot],true,false,true)">{{selectedLocalVideo||selectedOptions.backend==='cloud_h3'?'重新生成本镜':'重新付费生成本镜'}}</button>
-      <button v-else-if="selectedShot.video_resume_available" type="button" class="primary-btn" :disabled="busy||!selectedVideoConfigured" @click="generateVideos([selectedShot],false,false,true)">{{selectedShot.video_not_submitted?'继续生成（尚未提交）':'继续查询原任务'}}</button>
+      <button v-else-if="videoRecovery(selectedShot)" type="button" class="primary-btn" :disabled="busy||!selectedVideoConfigured||(unresolvedApi(selectedShot)&&selectedOptions.backend!=='api')" @click="generateVideos([selectedShot],false,false,true)">{{recoveryButton(selectedShot)}}</button>
       <button v-else-if="canProcessVideo(selectedShot)" type="button" class="primary-btn" :disabled="busy||!selectedVideoConfigured||Boolean(videoRunning&&selectedShot.video_queued)" @click="generateVideos([selectedShot],false,false,true)">{{videoRunning&&selectedShot.video_queued?'已加入生成队列':selectedLocalVideo&&videoRunning?'加入本地生成队列':selectedShot.video_not_submitted?'重新准备并生成本镜':'试生成当前镜头'}}</button>
      </div>
       </template>

@@ -1,4 +1,4 @@
-"""OCV-owned, optional ComfyUI runtime. Never manages an external installation."""
+"""Local GPU arbitration and model inventory. Legacy service routes are retired."""
 from __future__ import annotations
 
 import atexit
@@ -7,7 +7,6 @@ import json
 import hashlib
 import os
 from pathlib import Path
-import socket
 import subprocess
 import threading
 import time
@@ -42,31 +41,12 @@ def maintenance_enabled():
 
 
 def builtin_profile():
-    """Compatibility accessor for the original fast-sampling profile."""
-    profiles = builtin_profiles()
-    return next((p for p in profiles if p["id"] == "ocv-h3-managed-v1"), profiles[0] if profiles else None)
+    return builtin_profiles()[0]
 
 
 def builtin_profiles():
-    release, manifest = runtime_info()
-    if release is None:
-        return []
-    if manifest.get("profiles") == "profiles.json":
-        profiles = read_json(release / "profiles.json", [])
-    else:
-        profiles = [read_json(release / "profile.json", None)]
-    if not isinstance(profiles, list):
-        return []
-    result, seen = [], set()
-    for profile in profiles:
-        if not isinstance(profile, dict) or not isinstance(profile.get("id"), str) or not profile["id"] or profile["id"] in seen:
-            continue
-        seen.add(profile["id"])
-        from .presenter_mode import with_optional_h3_audio
-        profile = with_optional_h3_audio(profile)
-        result.append({**profile, "engine": "managed", "managed_builtin": True,
-                       "component_version": manifest["version"]})
-    return result
+    from .local_tela import profiles
+    return profiles()
 
 
 def read_json(path: Path, default):
@@ -242,10 +222,10 @@ def standalone_gpu_lease(*, cancelled=None, timeout=120):
 
     def remaining():
         if cancelled and cancelled():
-            raise InterruptedError('已停止等待独立抠图')
+            raise InterruptedError('已停止等待本地显卡')
         value = deadline - time.monotonic()
         if value <= 0:
-            raise TimeoutError('本机显卡仍在执行任务，或无法确认内置引擎队列空闲；未开始独立抠图')
+            raise TimeoutError('本机显卡仍在执行任务，或无法确认内置引擎队列空闲；未开始本地任务')
         return value
 
     while True:
@@ -286,77 +266,7 @@ def ensure_ready(timeout=180, required_models=None):
             raise RuntimeError("H3 模型缺失或不完整：" + "、".join(missing) + "。请在生成设置的「模型安装指引」查看下载入口和存放目录，补齐后重新检查。")
         if status()["state"] == "ready":
             return status()["base_url"]
-        DATA.mkdir(parents=True, exist_ok=True)
-        for name in ("input", "output", "user", "cache", "temp"):
-            (DATA / name).mkdir(exist_ok=True)
-        _extra_paths()
-        # Bind only loopback. Never reuse/terminate whatever occupies a port.
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        env = os.environ.copy()
-        for key in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
-            env.pop(key, None)
-        env.update(PYTHONNOUSERSITE="1", PYTHONUNBUFFERED="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8", HF_HOME=str(DATA / "cache"),
-                   TORCH_HOME=str(DATA / "cache" / "torch"), TEMP=str(DATA / "temp"), TMP=str(DATA / "temp"))
-        env.update(TRITON_CACHE_DIR=str(DATA / "cache" / "triton"),
-                   TORCHINDUCTOR_CACHE_DIR=str(DATA / "cache" / "inductor"),
-                   NUMBA_CACHE_DIR=str(DATA / "cache" / "numba"),
-                   CUDA_CACHE_PATH=str(DATA / "cache" / "cuda"))
-        ffmpeg = PROJECT / "tools" / "ffmpeg" / "bin"
-        env["PATH"] = str(release / "python") + os.pathsep + str(ffmpeg) + os.pathsep + env.get("PATH", "")
-        command = [str(release / "python" / "python.exe"), "-s", str(PROJECT / "backend" / "app" / "managed_comfyui_worker.py"),
-                   str(os.getpid()), str(release / "ComfyUI"), "--listen", "127.0.0.1", "--port", str(port),
-                   "--disable-auto-launch", "--extra-model-paths-config", str(DATA / "model_paths.yaml"),
-                   "--input-directory", str(DATA / "input"), "--output-directory", str(DATA / "output"),
-                   "--user-directory", str(DATA / "user"), "--database-url", "sqlite:///" + (DATA / "comfy.db").as_posix()]
-        with LOCK:
-            STATE, ERROR, PORT = "starting", "", port
-            if LOG_HANDLE:
-                LOG_HANDLE.close()
-            LOG_HANDLE = (DATA / "engine.log").open("ab")
-            try:
-                PROCESS = subprocess.Popen(command, cwd=release / "ComfyUI", env=env, stdin=subprocess.DEVNULL,
-                                           stdout=LOG_HANDLE, stderr=subprocess.STDOUT,
-                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            except Exception:
-                LOG_HANDLE.close()
-                LOG_HANDLE = None
-                STATE = "failed"
-                raise
-        session = requests.Session()
-        session.trust_env = False
-        url = f"http://127.0.0.1:{port}"
-        try:
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                if PROCESS.poll() is not None:
-                    raise RuntimeError("内置 ComfyUI 启动失败，请查看引擎日志。")
-                try:
-                    response = session.get(url + "/system_stats", timeout=2)
-                    response.raise_for_status()
-                    node_response = session.get(url + "/object_info", timeout=30)
-                    node_response.raise_for_status()
-                    # Optional workflows must not prevent the engine or other
-                    # workflows from starting. Validate the selected graph at execution.
-                    LOADED_NODES = set(node_response.json())
-                    if PROCESS.poll() is not None:
-                        raise RuntimeError("内置引擎启动过程中退出。")
-                    with LOCK:
-                        STATE = "ready"
-                    return url
-                except requests.RequestException:
-                    time.sleep(.5)
-            raise RuntimeError("内置引擎启动超时，请查看日志检查依赖和显卡驱动。")
-        except Exception as exc:
-            with LOCK:
-                ERROR, STATE = str(exc), "failed"
-            if PROCESS.poll() is None:
-                PROCESS.terminate()
-                PROCESS.wait(timeout=15)
-            raise
-        finally:
-            session.close()
+        raise RuntimeError("旧内置引擎已停用，请在动态视频中选择本地 Tela。")
 
 
 def stop(*, shutdown=False):
@@ -409,89 +319,36 @@ def _local_user(request):
     return user
 
 
-@router.get("")
-def get_status(request: Request):
-    _local_user(request)
-    return status()
-
-
-@router.post("/start")
-def start_engine(request: Request):
-    _local_user(request)
-    if status()["state"] not in {"starting", "ready"}:
-        def start():
-            global ERROR, STATE
-            try:
-                ready = status()["ready_profiles"]
-                selected = next((p for p in builtin_profiles() if p["id"] in ready), None)
-                ensure_ready(required_models=selected.get("required_models") if selected else None)
-            except Exception as exc:
-                with LOCK:
-                    ERROR, STATE = str(exc), "failed"
-        threading.Thread(target=start, daemon=True).start()
-    return status()
-
-
-@router.post("/stop")
-def stop_engine(request: Request):
-    _local_user(request)
-    try:
-        stop()
-    except Exception as exc:
-        raise HTTPException(409, str(exc)) from exc
-    return status()
-
-
-class Settings(BaseModel):
-    model_directory: str = Field(default="", max_length=2048)
-
-
-@router.put("/settings")
-def save_settings(payload: Settings, request: Request):
-    _local_user(request)
-    with START_LOCK:
-        if status()["state"] in {"starting", "ready"}:
-            raise HTTPException(409, "请先关闭内置引擎，再修改模型目录。")
-        path = payload.model_directory.strip()
-        if path and (not Path(path).is_absolute() or not Path(path).is_dir()):
-            raise HTTPException(400, "请选择现有的模型根目录，例如 ComfyUI/models。")
-        write_json(DATA / "settings.json", {"model_directory": path})
-    return status()
-
-
-@router.get("/logs")
-def get_logs(request: Request):
-    _local_user(request)
-    try:
-        with (DATA / "engine.log").open("rb") as stream:
-            stream.seek(max(0, stream.seek(0, 2) - 24000))
-            content = stream.read().decode("utf-8", errors="replace")
-    except FileNotFoundError:
-        content = "尚无启动日志"
-    return {"text": content}
-
-
-@router.get('/nodes')
-def get_nodes(request: Request):
-    _local_user(request)
-    return node_status()
-
-
-@router.post('/nodes/open-folder')
-def open_nodes_folder(request: Request):
-    _local_user(request)
-    directory = PROJECT / 'comfyui' / 'custom_nodes'
-    directory.mkdir(parents=True, exist_ok=True)
-    if os.name == 'nt':
-        os.startfile(str(directory))
-    return {'directory': str(directory)}
-
-
 @router.get("/models")
 def get_model_installation(request: Request, kind: str = "comfyui", profile_id: str = ""):
     _local_user(request)
     from .model_library import installation
     return installation(kind, profile_id)
+
+
+class TelaInstall(BaseModel):
+    download: int
+    full: bool = False
+
+
+@router.get("/tela-migration")
+def tela_plan(request: Request, full: bool = False):
+    _local_user(request)
+    from .tela_migration import Migration, state
+    try:
+        return {**Migration(PROJECT, model_roots(), full=full).plan(), **state()}
+    except (OSError, ValueError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/tela-migration")
+def tela_install(payload: TelaInstall, request: Request):
+    _local_user(request)
+    from .tela_migration import Migration, start
+    try:
+        return start(Migration(PROJECT, model_roots(), full=payload.full), payload.download)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 class ModelFolder(BaseModel):
@@ -511,39 +368,9 @@ def open_model_folder(payload: ModelFolder, request: Request):
 def verify_model_files(payload: ModelFolder, request: Request):
     _local_user(request)
     if payload.kind != "comfyui":
-        raise HTTPException(400, "此完整校验用于内置 ComfyUI 模型")
+        raise HTTPException(400, "此完整校验用于本地 Tela 模型")
     from .model_library import verify_models
     return verify_models(payload.profile_id)
-
-
-class Selection(BaseModel):
-    mode: str = Field(pattern="^(managed|external)$")
-
-
-@router.put("/selection")
-def select_engine(payload: Selection, request: Request):
-    user = _local_user(request)
-    from . import comfyui_bridge as bridge
-    user_id = int(user["id"])
-    with LOCK, bridge.LOCK:
-        if LEASES:
-            raise HTTPException(409, "内置引擎有任务进行中，请结束后再切换。")
-        if payload.mode == "managed":
-            release, manifest = runtime_info()
-            if release is None:
-                raise HTTPException(409, "请先安装内置引擎组件。")
-            profile = read_json(release / "profile.json", None)
-            if not profile:
-                raise HTTPException(409, "组件缺少预置工作流。")
-            profile = bridge.ProfileRequest.model_validate(profile).model_dump()
-            profiles = bridge._profiles(user_id)
-            # Never overwrite a user's edits to a previously imported preset.
-            if not any(item.get("id") == profile["id"] for item in profiles):
-                bridge._write_json(bridge._user_root(user_id) / "profiles.json", [profile, *profiles])
-        value = bridge._saved_connection(user_id)
-        value["mode"] = payload.mode
-        bridge._write_json(bridge._user_root(user_id) / "connection.json", value)
-    return {"mode": payload.mode}
 
 
 atexit.register(lambda: stop(shutdown=True))

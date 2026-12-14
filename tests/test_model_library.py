@@ -57,26 +57,31 @@ class ModelLibraryTests(unittest.TestCase):
         self.put("runtime/comfyui/models/vae/test.bin", b"abc")
         self.assertFalse(engine.model_inventory({"models": [{"path": "vae/test.bin", "bytes": 3}]})[0]["ready"])
 
-    def test_workflow_only_checks_its_own_weights(self):
-        self.put("models/comfyui/vae/fast.bin")
-        manifest = {"models": [{"path": "vae/fast.bin", "bytes": 3}, {"path": "vae/other.bin", "bytes": 3}]}
-        profiles = [{"id": "fast", "name": "fast", "required_models": ["vae/fast.bin"]}]
-        with patch.object(engine, "runtime_info", return_value=(self.root, manifest)), patch.object(engine, "builtin_profiles", return_value=profiles):
-            self.assertTrue(model_library.installation(profile_id="fast")["ready"])
+    def test_tela_profiles_share_only_the_new_weights(self):
+        from backend.app import local_tela
+        self.put("models/tela/vae/test.bin")
+        with patch.object(local_tela, "ROOT", self.root), patch.object(local_tela, "WEIGHTS", {"vae/test.bin": 3}):
+            for profile in local_tela.RECIPES:
+                info = model_library.installation(profile_id=profile)
+                self.assertTrue(info["ready"])
+                self.assertTrue(info["runtime_missing"])
+            self.put("models/tela/vae/test.bin", b"x")
             self.assertFalse(model_library.installation()["ready"])
             with self.assertRaises(HTTPException): model_library.installation(profile_id="unknown")
-            with self.assertRaises(HTTPException): model_library.open_folder("comfyui", "fast", "../../secret")
+            with self.assertRaises(HTTPException): model_library.open_folder("comfyui", "", "../../secret")
 
     def test_lightweight_package_excludes_new_model_locations(self):
         self.assertTrue(is_excluded(Path("models/tts/indextts25/gpt.pth"), without_local_tts=True))
         self.assertTrue(is_excluded(Path("models/comfyui/vae/a.safetensors"), without_local_video=True))
         self.assertFalse(is_excluded(Path("models/tts/indextts25/gpt.pth")))
 
-    def test_model_free_package_keeps_both_engine_environments(self):
+    def test_package_keeps_tts_but_excludes_local_video_components(self):
         for relative in ("models/tts/indextts25/gpt.pth", "models/comfyui/vae/a.safetensors", "tools/IndexTTS25/checkpoints/gpt.pth", "runtime/comfyui/models/vae/a.safetensors"):
             self.assertTrue(is_excluded(Path(relative), without_models=True))
-        for relative in ("runtime/comfyui/releases/v1/python/python.exe", "tools/IndexTTS25/indextts/infer_v2_5.py"):
-            self.assertFalse(is_excluded(Path(relative), without_models=True))
+        for relative in ("runtime/comfyui/releases/v1/python/python.exe", "runtime/tela/bin/tela.exe",
+                         "models/tela/vae/test.bin", "models/comfyui/vae/test.bin", "comfyui/engine/active.json"):
+            self.assertTrue(is_excluded(Path(relative)))
+        self.assertFalse(is_excluded(Path("tools/IndexTTS25/indextts/infer_v2_5.py"), without_models=True))
 
     def test_full_check_detects_same_size_corruption(self):
         file = self.put("models/comfyui/vae/test.bin", b"bad")

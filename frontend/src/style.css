@@ -3058,3 +3058,7 @@ input:focus, select:focus, textarea:focus { border-color: rgba(124, 219, 255, 0.
   .guided-subtitle-list { grid-template-columns: 1fr; }
 }
 .tts-emotion-strength:has(input:disabled){opacity:.55;color:#929a98}.tts-emotion-strength input:disabled{cursor:not-allowed;accent-color:#737b78;filter:grayscale(1)}.tts-emotion-strength:has(input:disabled)::after{content:'参考原音频时，情绪强度不生效';display:block;font-size:12px;margin-top:4px}
+
+/* OCV recommended voices and Drama 3 auto transcript (2026-12-10) */
+.tts-voice-preset { margin-bottom: 8px; }
+.drama3-reference-auto { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }

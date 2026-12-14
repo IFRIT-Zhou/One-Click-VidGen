@@ -5,13 +5,13 @@
    <button class="brand" @click="goHome"><img src="/one-click-vidgen-logo.png" alt="OCV"/><span>OCV<small>创作工作台</small></span></button>
    <button class="new-button" @click="newProject()">＋ 新建图文视频</button>
    <button class="new-button" @click="newProject('dynamic')">▷ 新建动态视频</button>
-   <nav><button :class="{active:studioPage==='home'}" @click="goHome"><span>▦</span>项目首页</button><button :class="{active:studioPage==='logs'}" @click="openLogs()" aria-label="任务日志"><span>≋</span>任务日志</button><p>附加功能</p><button @click="newProject('audio')"><span>◉</span>配音工作室</button><button @click="newProject('subtitle')"><span>≡</span>字幕识别</button><button :class="{active:studioPage==='images'}" @click="studioPage='images'"><span>▧</span>图片工作室</button><button :class="{active:studioPage==='comfyui'}" @click="studioPage='comfyui'"><span>⌘</span>ComfyUI 工作台</button></nav>
+   <nav><button :class="{active:studioPage==='home'}" @click="goHome"><span>▦</span>项目首页</button><button :class="{active:studioPage==='logs'}" @click="openLogs()" aria-label="任务日志"><span>≋</span>任务日志</button><p>附加功能</p><button @click="newProject('audio')"><span>◉</span>配音工作室</button><button @click="newProject('subtitle')"><span>≡</span>字幕识别</button><button :class="{active:studioPage==='images'}" @click="studioPage='images'"><span>▧</span>图片工作室</button><button :class="{active:studioPage==='comfyui'}" @click="studioPage='comfyui'"><span>⌘</span>外部 ComfyUI</button></nav>
    <button v-for="job in studioLiveJobs" :key="job.id" class="running running-project-entry" @click="openProject(job)" :aria-label="'返回进行中项目：'+(job.request?.project_name||job.id)" title="返回此项目当前进度页面"><b>{{job.progress}}%</b><span class="dot"/> 任务进行中<progress :value="job.progress" max="100"/><span class="running-project-name">{{job.request?.project_name||job.id}} →</span></button>
    <div class="rail-bottom"><Announcements :enabled="!!session.user" /><button :class="{active:studioPage==='services'}" @click="studioDrawer='接口与服务'">⚙ <span>接口与服务</span><i v-if="health.ok" class="dot"/></button><button :class="{active:studioPage==='agent'}" @click="studioPage='agent'">✦ <span>AI 助手</span></button><button @click="studioPage='plugins';openPluginsPage()">⊞ <span>插件与设置</span></button><a class="legacy-link" href="/legacy.html">返回经典界面 ↗</a><div class="local"><span class="avatar">本</span><div>本地工作空间<small>{{health.ok?'后端已连接':'正在连接后端…'}}</small></div></div>
    </div>
   </aside>
   <main>
-   <header class="studio-topbar"><div>工作空间 <span>/</span> {{studioPage==='agent'?'AI 助手':studioPage==='services'?'接口与服务':studioPage==='videos'?'动态视频':studioPage==='images'?'图片工作室':studioPage==='comfyui'?'ComfyUI 工作台':studioPage==='home'?'项目首页':studioPage==='logs'?'任务日志':studioPage==='plugins'?'插件与设置':studioTitle}}</div><div class="cloud-account-entry">
+   <header class="studio-topbar"><div>工作空间 <span>/</span> {{studioPage==='agent'?'AI 助手':studioPage==='services'?'接口与服务':studioPage==='videos'?'动态视频':studioPage==='images'?'图片工作室':studioPage==='comfyui'?'外部 ComfyUI':studioPage==='home'?'项目首页':studioPage==='logs'?'任务日志':studioPage==='plugins'?'插件与设置':studioTitle}}</div><div class="cloud-account-entry">
           <a
             class="cloud-website-entry"
             href="https://oneclickvidgen.com/"
@@ -50,7 +50,7 @@
    <div v-if="studioError" class="studio-notice error" role="alert">{{studioError}}<button @click="studioError=''">×</button></div>
    <div v-if="!health.ok" class="studio-notice">尚未连接本地后端，请通过 Launcher 启动 OCV。<button :disabled="studioBusy" @click="reconnectStudio">重新连接</button></div>
    <VideoStudio v-if="studioPage==='videos'" :pending-image-route="pendingVideoImageRoute" @project-change="activeVideoProjectId=$event" @image-route-applied="imageRouteApplied" @new-project="newProject('dynamic')" @duplicate-config="newProject('dynamic',$event)" @edit-config="newProject('dynamic',$event)" @edit-audio="openDynamicAudio($event)" />
-   <ImageStudio v-else-if="studioPage==='images'" />
+   <ImageStudio v-else-if="studioPage==='images'" :initial-preset="studioImagePreset" @preset-consumed="studioImagePreset=null" />
    <ComfyUIWorkbench v-else-if="studioPage==='comfyui'" />
    <section v-else-if="studioPage==='home'" class="content home">
     <div class="page-heading"><div><p class="eyebrow">YOUR CREATIVE SPACE</p><h1>让想法，成为作品。</h1><p class="muted">从一段文字开始，继续上次的创作。</p></div><button class="primary" @click="newProject()">＋ 新建图文视频</button></div>
@@ -170,7 +170,7 @@
         <div class="sidebar-label">{{ serviceTab==='language' ? '语言模型 · 文案与分镜规划' : '图像接口 · 分镜图生成与重绘' }}</div>
         <div class="muted small">密钥仅保存到本机 `.env`，页面不会回显原文。OCV 不指定或推荐第三方接口，请只向可信地址发送 API Key。</div>
         <div v-show="serviceTab==='language'" id="service-language" role="tabpanel" aria-labelledby="service-tab-language"><LanguageServicePanel :status="apiKeyStatus.language || {}" :form="apiKeyForm" :save-account="saveLanguageAccount" :saving="savingApiKeys" :pool-mode="form.use_cloud_image_pool" :runtime-error="apiKeyRuntimeErrors.language" @keys="setApiKeyStatus" @state="serviceState.language=$event" /></div>
-        <div v-show="serviceTab==='images'" id="service-images" role="tabpanel" aria-labelledby="service-tab-images"><ImageServicePanel :form="form" :concurrency="apiKeyStatus.image?.concurrency || {}" :save-concurrency="saveImageConcurrency" @saved="serviceImageProfileSaved" @state="serviceState.images=$event" /></div>
+        <div v-show="serviceTab==='images'" id="service-images" role="tabpanel" aria-labelledby="service-tab-images"><ImageServicePanel :form="form" :concurrency="apiKeyStatus.image?.concurrency || {}" :save-concurrency="saveImageConcurrency" @open-studio-preset="openStudioPreset" @saved="serviceImageProfileSaved" @state="serviceState.images=$event" /></div>
       </div>
       <div v-if="session.user" v-show="serviceTab==='video'" class="sidebar-card service-config-card">
         <div class="sidebar-label">视频接口 · 动态片段生成</div>
@@ -463,7 +463,7 @@
     </div>
     <aside class="creation-side" aria-label="制作设置">
       <div v-if="studioKind!=='subtitle'" class="creation-side-head"><b>制作设置</b><small>点击卡片修改对应设置</small></div>
-<div class="setting-summaries creation-settings-top"><button v-if="studioKind!=='subtitle'" @click="studioDrawer='声音设置'"><span>◉</span><div><small>配音</small><b>{{ttsEngine==='cluster'?'集群 GPU · IndexTTS-2.5':ttsEngine==='qwen'?'Qwen TTS':'IndexTTS-2.5'}} · {{form.tts_emotion?emotionLabel(form.tts_emotion):'参考原音频'}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='作品风格'"><span>▧</span><div><small>作品风格</small><b>{{styleName||contentModeOptions.find(m=>m.key===form.content_mode)?.label||'自定义'}}{{styleDirty?' · 已修改':''}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='画面编排'"><span>⊞</span><div><small>画面编排 · {{form.video_orientation==='portrait'?'竖屏 9:16':'横屏 16:9'}}</small><b>{{visualPacingSummary}} · {{form.dynamic_video?(form.video_generation_backend==='cloud_h3'?'集群 H3':form.video_generation_backend==='comfyui'?'本地 ComfyUI'+(form.comfyui_h3_prompt_agent?' · H3 Agent':''):'视频 API')+' · '+dynamicTextModeLabel(form.dynamic_text_mode):form.director_strategy==='enhanced_beta'?'叙事增强':'稳健还原'}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='字幕样式'"><span>字</span><div><small>字幕样式</small><b>{{form.video_render_variant==='raw'?'仅无字幕版':form.video_render_variant==='subtitles'?'仅字幕版':'字幕版 + 无字幕版'}}</b></div><span>›</span></button></div>
+<div class="setting-summaries creation-settings-top"><button v-if="studioKind!=='subtitle'" @click="studioDrawer='声音设置'"><span>◉</span><div><small>配音</small><b>{{ttsEngine==='cluster'?'集群 GPU · IndexTTS-2.5':ttsEngine==='qwen'?'Qwen TTS':'IndexTTS-2.5'}} · {{form.tts_emotion?emotionLabel(form.tts_emotion):'参考原音频'}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='作品风格'"><span>▧</span><div><small>作品风格</small><b>{{styleName||contentModeOptions.find(m=>m.key===form.content_mode)?.label||'自定义'}}{{styleDirty?' · 已修改':''}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='画面编排'"><span>⊞</span><div><small>画面编排 · {{form.video_orientation==='portrait'?'竖屏 9:16':'横屏 16:9'}}</small><b>{{visualPacingSummary}} · {{form.dynamic_video?(form.video_generation_backend==='cloud_h3'?'集群 H3':form.video_generation_backend==='comfyui'?(form.comfyui_profile_id?.startsWith('ocv-h3-')?'本地 Tela '+(['ocv-h3-tela-63','ocv-h3-aiwood-v1'].includes(form.comfyui_profile_id)?'6+3':'4+2'):'外部 ComfyUI'):'视频 API')+' · '+dynamicTextModeLabel(form.dynamic_text_mode):form.director_strategy==='enhanced_beta'?'叙事增强':'稳健还原'}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='字幕样式'"><span>字</span><div><small>字幕样式</small><b>{{form.video_render_variant==='raw'?'仅无字幕版':form.video_render_variant==='subtitles'?'仅字幕版':'字幕版 + 无字幕版'}}</b></div><span>›</span></button></div>
     <LanguageModelPresets v-if="studioKind!=='subtitle'" :disabled="studioBusy" :cloud-pool="form.use_cloud_image_pool"/>
       <div class="creation-side-actions">
     <div v-if="studioKind==='video'" class="create-footer dynamic-create-footer">
@@ -482,11 +482,18 @@
 <div class="editor-heading"><div><h1>{{studioTitle}}</h1><span class="muted">{{typeLabel(studioKind)}} · {{statusLabel(studioJob?.status)}}</span></div><button v-if="studioTab!=='参数回顾'" @click="studioDrawer='我的预设'">我的预设⌄</button></div>
     <div v-if="!editingDynamicAudio" class="editor-tabs"><button v-for="t in studioTabs" :key="t" :class="{active:studioTab===t}" @click="chooseTab(t)">{{t}}</button><span class="tab-spacer"/><button @click="refreshEditorData">刷新资产 ↻</button></div>
     <div v-if="studioBusy" class="empty">正在读取项目…</div>
-    <div v-if="['failed','cancelled','completed'].includes(studioJob?.status)" class="studio-notice" :class="{error:studioJob?.status==='failed'}"><span>{{studioJob.message}}</span><button v-if="['failed', 'cancelled'].includes(studioJob?.status)" :disabled="resumingGeneration" @click="resumeGeneration">{{ resumingGeneration ? '正在续跑…' : '断点续跑' }}</button></div>
+    <div v-if="studioTtsQueueNotice" class="studio-notice queue-notice" role="alert">
+      <div><strong>{{ studioTtsQueueNotice.title }}</strong><p>{{ studioTtsQueueNotice.description }}</p></div>
+      <div class="queue-actions">
+        <button type="button" @click="openLogs()">查看任务日志</button>
+        <button type="button" class="primary" :disabled="studioBusy || resumingGeneration" @click="retryStudioClusterTts">{{ resumingGeneration ? '正在重试…' : studioTtsQueueNotice.retryLabel }}</button>
+      </div>
+    </div>
+    <div v-else-if="['failed','cancelled','completed'].includes(studioJob?.status)" class="studio-notice" :class="{error:studioJob?.status==='failed'}"><span>{{studioJob.message}}</span><button v-if="['failed', 'cancelled'].includes(studioJob?.status)" :disabled="resumingGeneration" @click="resumeGeneration">{{ resumingGeneration ? '正在续跑…' : '断点续跑' }}</button></div>
     <ParameterReview v-if="studioTab==='参数回顾'" :request="studioJob?.request||{}" :reference-assets="studioReferenceAssets" :status="studioJob?.status" :busy="studioBusy" @duplicate="duplicateStudioProject" @reset="resetStudioProject"/>
     <template v-else-if="studioTab==='文案'"><div class="studio-original-script"><h2>本次任务文案</h2><p class="muted">原始文案用于核对。发音修正请在“配音”里操作，显示文字请在“画面与字幕”里修改。</p><textarea :value="studioJob?.request?.script||''" readonly rows="14"/></div></template>
     <template v-else-if="studioTab==='素材'"><p class="muted">当前任务已创建，替换素材请新建字幕识别任务。</p><button @click="newProject('subtitle')">新建字幕任务</button></template>
-    <template v-else-if="studioTab==='配音'"><AudioWorkbench /></template>
+    <template v-else-if="studioTab==='配音'"><AudioWorkbench v-if="!studioTtsQueueNotice || studioAudio || ttsEditor.available" /></template>
     <template v-else-if="studioTab==='画面与字幕'"><VisualWorkbench /></template>
     <template v-else-if="studioTab==='字幕'">
      <audio v-if="studioAudio" :src="studioAudio" controls/>
@@ -543,7 +550,7 @@
             </div>
           </article></template>
     </template>
-    <section v-if="['video','dynamic'].includes(studioKind) && isGuidedWorkflowJob(studioJob) && studioJob?.status !== 'completed' && !['配音','画面与字幕'].includes(studioTab)" class="guided-workflow-shell" aria-label="分步制作流程">
+    <section v-if="!studioTtsQueueNotice && ['video','dynamic'].includes(studioKind) && isGuidedWorkflowJob(studioJob) && studioJob?.status !== 'completed' && !['配音','画面与字幕'].includes(studioTab)" class="guided-workflow-shell" aria-label="分步制作流程">
           <div class="guided-stage-strip">
             <div v-for="stage in guidedStageSteps" :key="stage.key" class="guided-stage-chip" :class="guidedStageChipClass(stage.key)">
               <span>{{ stage.index }}</span>
@@ -605,7 +612,7 @@
             <small>{{ activeJob?.message || '正在处理当前阶段' }} · {{ activeJob?.progress || 0 }}%</small>
           </div>
         </section>
-<div class="task-strip"><button v-if="studioTab!=='画面与字幕'||!visualEditor.items.length" @click="studioLogsOpen=!studioLogsOpen">{{studioLogsOpen?'⌄':'›'}} 任务日志</button><span class="muted">{{studioJob?.message}} · {{studioJob?.progress||0}}%</span><span class="tab-spacer"/><button v-if="['running','queued'].includes(studioJob?.status)" @click="studioKind==='audio'?cancelModule1():studioKind==='subtitle'?cancelSubtitleJob():cancelGeneration()">停止任务</button><button @click="openLogs()">查看完整日志 ↗</button></div><TaskConsole v-if="studioLogsOpen&&(studioTab!=='画面与字幕'||!visualEditor.items.length)" :lines="studioTaskLogs" compact :diagnostic-available="!!studioJob" :diagnostic-exporting="diagnosticExporting" @export-diagnostic="exportDiagnosticPackage(studioJob)"/><p v-if="studioLogsOpen && diagnosticMessage&&(studioTab!=='画面与字幕'||!visualEditor.items.length)" class="muted" role="status">{{diagnosticMessage}}</p>
+<div class="task-strip"><button v-if="studioTab!=='画面与字幕'||!visualEditor.items.length" @click="studioLogsOpen=!studioLogsOpen">{{studioLogsOpen?'⌄':'›'}} 任务日志</button><span class="muted">{{studioTtsQueueNotice?.title || studioJob?.message}}<template v-if="!studioTtsQueueNotice"> · {{studioJob?.progress||0}}%</template></span><span class="tab-spacer"/><button v-if="['running','queued'].includes(studioJob?.status)" @click="studioKind==='audio'?cancelModule1():studioKind==='subtitle'?cancelSubtitleJob():cancelGeneration()">停止任务</button><button @click="openLogs()">查看完整日志 ↗</button></div><TaskConsole v-if="studioLogsOpen&&(studioTab!=='画面与字幕'||!visualEditor.items.length)" :lines="studioTaskLogs" compact :diagnostic-available="!!studioJob" :diagnostic-exporting="diagnosticExporting" @export-diagnostic="exportDiagnosticPackage(studioJob)"/><p v-if="studioLogsOpen && diagnosticMessage&&(studioTab!=='画面与字幕'||!visualEditor.items.length)" class="muted" role="status">{{diagnosticMessage}}</p>
    </section>
 <footer class="legal-footer" aria-label="开源许可证与官方源码">
         <strong class="official-disclaimer">
@@ -695,7 +702,8 @@
                 </div>
               </div>
               <p v-if="ttsEngine === 'drama3'" class="local-tts-hardware-note">Drama 3 本地试验 · Built with Fish Audio。建议 24GB 显卡，串行配音；使用有授权的参考音频。暂不支持 IndexTTS 情绪参数，未接入云端。{{ health.drama3_online ? '组件就绪' : '组件尚未就绪，请先独立部署' }}</p>
-              <label v-if="ttsEngine === 'drama3'" class="stack"><span>参考音频文字稿（必填，须与上传音频逐字对应）</span><textarea v-model="form.drama3_reference_text" maxlength="2000" rows="3" placeholder="请填写参考音频实际说出的内容，不是待生成文案。"/></label>
+              <div v-if="ttsEngine === 'drama3'" class="drama3-reference-auto"><button class="ghost-btn compact-btn" type="button" :disabled="drama3ReferenceBusy || !form.tts_voice_id" @click="transcribeDrama3Reference">{{ drama3ReferenceBusy ? '听写中…' : '自动听写参考音频' }}</button><small class="muted">{{ drama3ReferenceMessage || '用本机语音识别自动填写下方文字稿，不花钱' }}</small></div>
+              <label v-if="ttsEngine === 'drama3'" class="stack"><span>参考音频文字稿（必填，须与参考音频逐字对应）</span><textarea v-model="form.drama3_reference_text" maxlength="2000" rows="3" placeholder="请填写参考音频实际说出的内容，不是待生成文案。"/></label>
               <div v-if="ttsEngine === 'indextts25'" class="local-tts-hardware-note">
                 <div>
                   <strong>本地配音需要 NVIDIA 显卡</strong>
@@ -707,7 +715,8 @@
               </div>
               <div v-if="['indextts25', 'drama3'].includes(ttsEngine)" class="form-grid tts-param-grid">
                 <div class="script-upload-field tts-voice-upload">
-                  <span>上传本地参考音色</span>
+                  <label class="stack tts-voice-preset"><span>推荐音色</span><select :value="form.tts_voice_id.startsWith('ocv:') ? form.tts_voice_id : ''" @change="selectTtsVoicePreset($event.target.value)"><option value="" disabled>{{ form.tts_voice_id.startsWith('upload:') ? '正在使用上传的音色' : '示例音色（旧默认）' }}</option><option v-for="voice in ttsVoicePresets" :key="voice.id" :value="voice.id">{{ voice.name }} · {{ voice.gender }}声</option></select></label>
+                  <span>或上传本地参考音色</span>
                   <div class="tts-voice-picker-row">
                     <label class="script-file-picker">
                       <input type="file" accept=".wav,.mp3,.flac,audio/wav,audio/mpeg,audio/flac" @change="uploadTtsVoice" />
@@ -1183,7 +1192,7 @@
                     <option value="custom">自定义</option>
                   </select>
                 </label>
-                <ShotPlanningLimit v-if="form.dynamic_video" v-model:max-duration="form.dynamic_max_shot_duration" v-model:recommended="form.dynamic_cluster_duration_recommended" :backend="form.video_generation_backend" />
+                <ShotPlanningLimit v-if="form.dynamic_video" v-model:max-duration="form.dynamic_max_shot_duration" v-model:recommended="form.dynamic_cluster_duration_recommended" :backend="form.video_generation_backend" :profile-id="form.comfyui_profile_id" />
                 <div v-if="form.visual_pacing_preset === 'custom'" class="form-grid visual-pacing-custom">
                   <label>
                     <span>最低停留（秒）</span>
@@ -1729,14 +1738,21 @@ function useServicesPage(workspace, studio) {
     if (!ok) Object.assign(f, before)
     return { ok, message: workspace.apiKeyMessage.value }
   }
-  function closeServicesChecked() {
-    if (Object.values(serviceState).some((state) => state?.dirty) && !window.confirm('接口配置有未保存的修改，返回后草稿会丢失。仍要返回工作页面？')) return
-    studio.closeServices()
+  const studioImagePreset = ref(null)
+  function mayLeaveServices() {
+    return !Object.values(serviceState).some((state) => state?.dirty) || window.confirm('接口配置有未保存的修改，离开后草稿会丢失。仍要离开？')
   }
-  return { serviceTabs, serviceState, serviceMark, onServiceTabKey, setApiKeyStatus, saveLanguageAccount, saveImageConcurrency, ttsReady, closeServicesChecked }
+  function closeServicesChecked() { if (mayLeaveServices()) studio.closeServices() }
+  function openStudioPreset(selection) {
+    if (!mayLeaveServices()) return
+    studioImagePreset.value = selection
+    studio.studioPage.value = 'images'
+  }
+  return { serviceTabs, serviceState, serviceMark, onServiceTabKey, setApiKeyStatus, saveLanguageAccount, saveImageConcurrency, ttsReady, closeServicesChecked, openStudioPreset, studioImagePreset }
 }
 </script>
 <style scoped>
+.queue-notice{flex-wrap:wrap;gap:12px}.queue-notice p{margin:4px 0 0}.queue-actions{display:flex;gap:8px;flex-wrap:wrap}
 .live-studio .studio-sentence-list>div.narration-current{background:rgba(70,180,220,.17);box-shadow:inset 4px 0 #66dcff}.narration-marker{display:block;color:#66dcff;font-size:10px;white-space:nowrap;margin-top:4px}.studio-sentence-list{scroll-behavior:auto}
 .service-header-actions{display:flex;gap:10px;flex-wrap:wrap}.services-page .services-nav{border-bottom:1px solid var(--border,#35423f);gap:6px;padding-bottom:14px}.services-nav button{padding:10px 18px}.services-nav button.active{background:var(--accent,#81d9bd);color:#132720;border-color:var(--accent,#81d9bd)}.live-studio .services-page .api-key-card{display:flex;flex-direction:column;gap:18px}.services-page .api-key-card>*{width:100%;min-width:0}.services-page .api-key-card>.sidebar-label,.services-page .service-config-card>.sidebar-label{font-size:16px;color:var(--text,#eef3f1)}.services-page .service-config-card{display:grid;gap:12px}.services-page .service-config-card>.muted{margin-bottom:6px}.services-nav button:focus-visible{outline:2px solid var(--accent,#81d9bd);outline-offset:2px}.service-tab-mark{margin-left:7px;font-size:10px;vertical-align:1px}.service-tab-mark.ready{color:var(--accent,#81d9bd)}.service-tab-mark.missing{color:var(--warning,#d6bc87)}.service-tab-mark.error{color:var(--danger,#ed9292)}.service-tab-mark.dirty{font-size:11px;padding:1px 6px;border-radius:99px;border:1px solid currentColor;color:var(--warning,#d6bc87);vertical-align:1px}.services-nav button.active .service-tab-mark{color:inherit}.service-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.services-page :deep(.video-model-settings),.services-page :deep(.image-profile-selector){margin:0}
 .services-page{max-width:2400px;margin:0 auto;width:100%}

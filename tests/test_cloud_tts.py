@@ -4,10 +4,12 @@ import unittest
 import wave
 from array import array
 from pathlib import Path
+from unittest.mock import Mock
 
-from backend.app.cloud_client import CloudConfig
+from backend.app.cloud_client import CloudApiError, CloudConfig
 from backend.app.cloud_tts import (
     CloudTtsCancelled,
+    CloudTtsQueueFull,
     CLOUD_MAX_CHUNKS,
     _sanitize_pcm16_wav,
     _wav_info,
@@ -29,6 +31,41 @@ def write_wav(path: Path, frames: int, value: int = 1000) -> None:
 
 
 class CloudTtsTest(unittest.TestCase):
+    def test_only_a_confirmed_queue_refusal_on_create_gets_the_no_hold_notice(self):
+        for remote_id, status, detail, rejected in [
+            ("", 429, "Queue quota exceeded", True),
+            ("", 429, "Concurrent job quota exceeded", False),
+            ("", 403, "Daily quota exceeded", False),
+            ("", 429, "Too many requests", False),
+            ("", 503, "Queue quota exceeded", False),
+            ("", 503, "Connection timed out", False),
+            ("existing", 429, "Queue quota exceeded", False),
+        ]:
+            with self.subTest(remote_id=remote_id, status=status, detail=detail):
+                cause = CloudApiError(detail, status_code=status)
+                client = Mock()
+                (client.get_job if remote_id else client.create_job).side_effect = cause
+                on_remote = Mock()
+                logs = []
+                with self.assertRaises(CloudApiError) as caught:
+                    synthesize_cloud_tts(
+                        client=client, local_job_id="local-queue-test",
+                        request={"cluster_voice_type": "preset", "cluster_voice_id": "voice_01.wav",
+                                 "_cloud_job_id": remote_id},
+                        output_dir=Path("unused"), segment_archive_dir=Path("unused"), temp_dir=Path("unused"),
+                        is_cancelled=lambda: False, on_progress=Mock(), on_log=logs.append,
+                        on_remote_job=on_remote, chunks_override=["测试。"],
+                    )
+                self.assertEqual(client.create_job.call_count, 0 if remote_id else 1)
+                self.assertEqual(client.get_job.call_count, 1 if remote_id else 0)
+                on_remote.assert_not_called()
+                if rejected:
+                    self.assertIsInstance(caught.exception, CloudTtsQueueFull)
+                    self.assertIn("没有预扣积分", str(caught.exception))
+                    self.assertTrue(any("HTTP 429 · Queue quota exceeded" in line for line in logs))
+                else:
+                    self.assertIs(caught.exception, cause)
+
     def test_cancellation_during_chunk_download_also_cancels_upstream(self):
         from types import SimpleNamespace
         from unittest.mock import Mock

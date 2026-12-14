@@ -165,5 +165,72 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(error['code'], 'AGENT_BUDGET_UNAVAILABLE')
 
 
+class AgentVideoToolCostTests(unittest.TestCase):
+    def test_personal_api_counts_one_paid_shot_and_local_is_free(self):
+        op = OPS['ocv_agent_video_create']
+        self.assertEqual(op.transfer, 'upload')
+        units, _, _ = estimate_units(op, {'form': {'backend': 'api'}}, None)
+        self.assertEqual(units, {'paid_video_shots': 1})
+        self.assertEqual(estimate_units(op, {'form': {'backend': 'comfyui'}}, None)[0], {})
+        self.assertIn('服务商计费', operation_cost(op, {'form': {'backend': 'api'}}))
+        self.assertIn('OCV 不收费', operation_cost(op, {'form': {'backend': 'comfyui'}}))
+
+    def test_resume_never_adds_budget(self):
+        op = OPS['ocv_agent_video_resume']
+        self.assertEqual(estimate_units(op, {'path': {'task_id': 'vid_0123456789abcdef'}}, None)[0], {})
+        self.assertIn('不重新提交', operation_cost(op, {}))
+        first = {'path': {'task_id': 'vid_0123456789abcdef'}, 'body': {'start_generation': True}}
+        self.assertEqual(estimate_units(op, first, None)[0], {})  # reserved once at creation
+        self.assertIn('第一次付费生成', operation_cost(op, first))
+
+    def test_unknown_video_backend_is_refused(self):
+        op = OPS['ocv_agent_video_create']
+        for backend in (' api', 'API', 'cloud_h3', None):
+            with self.subTest(backend=backend):
+                with self.assertRaises(ValueError):
+                    estimate_units(op, {'form': {'backend': backend}}, None)
+        self.assertIn('外部 ComfyUI', operation_cost(op, {'form': {'backend': 'comfyui'}}))
+
+    def test_explicit_null_body_is_accepted(self):
+        for name in ('ocv_agent_video_resume', 'ocv_agent_tts_resume'):
+            with self.subTest(name=name):
+                op = OPS[name]
+                args = {'path': {'task_id': 'x'}, 'body': None}
+                self.assertEqual(estimate_units(op, args, None)[0], {})
+                self.assertTrue(operation_cost(op, args))
+
+    def test_tts_resume_costs_follow_the_real_task(self):
+        op = OPS['ocv_agent_tts_resume']
+        qwen = {'engine': 'qwen', 'resume_kind': 'continue'}
+        cluster_first = {'engine': 'cluster', 'resume_kind': 'first_submit'}
+        cluster_query = {'engine': 'cluster', 'resume_kind': 'query'}
+        cluster_lookup = {'engine': 'cluster', 'resume_kind': 'lookup'}
+        plain, resend, start = {'body': {}}, {'body': {'resend_unknown': True}}, {'body': {'start_generation': True}}
+        # Normal single paths: wording, budget and action agree.
+        self.assertEqual(estimate_units(op, resend, qwen)[0], {'paid_tts_requests': 1})
+        self.assertIn('Qwen 段落', operation_cost(op, resend, task=qwen))
+        self.assertEqual(estimate_units(op, start, cluster_first)[0], {})  # reserved once at creation
+        self.assertIn('第一次付费提交', operation_cost(op, start, task=cluster_first))
+        self.assertIn('不新建付费任务', operation_cost(op, plain, task=cluster_query))
+        self.assertIn('找不到也不会新建', operation_cost(op, plain, task=cluster_lookup))
+        self.assertEqual(estimate_units(op, plain, qwen)[0], {})
+        self.assertNotIn('付费提交', operation_cost(op, plain, task=qwen))
+        # Both flags, a flag for the wrong engine, or a plain continue that would be a first charge: refused.
+        both = {'body': {'resend_unknown': True, 'start_generation': True}}
+        for args, task in ((both, qwen), (both, cluster_first), (resend, cluster_first), (start, qwen),
+                           (start, cluster_query), (plain, cluster_first), (resend, None), (start, None)):
+            with self.subTest(args=args, task=task):
+                with self.assertRaises(ValueError):
+                    estimate_units(op, args, task)
+                with self.assertRaises(ValueError):
+                    operation_cost(op, args, task=task)
+        # After a read-only lookup found nothing, re-sending is allowed (with consent); before it, not.
+        looked = {'engine': 'cluster', 'resume_kind': 'lookup', 'cluster_lookup': 'absent'}
+        self.assertIn('第一次付费提交', operation_cost(op, start, task=looked))
+        self.assertIn('查不到不代表没有扣费', operation_cost(op, plain, task=looked))
+        with self.assertRaises(ValueError):
+            operation_cost(op, start, task=cluster_lookup)
+        self.assertIn('每开始的 200 字', operation_cost(OPS['ocv_agent_tts_create'], {'body': {'engine': 'cluster'}}))
+
 if __name__ == '__main__':
     unittest.main()

@@ -20,6 +20,13 @@ def medical_contract(context, stage, *, include_common=True):
     profile = _profile()
     return (profile['common'] if include_common else '') + profile['stages'].get(stage, '')
 
+def medical_group_contract(context, max_duration):
+    """Render the planning limit without rewriting timings in medical examples."""
+    # Installed optional profiles may predate the duration placeholder. Only
+    # translate the legacy grouping rule, not every occurrence of a number.
+    text = medical_contract(context, 'groups').replace('动态最多15秒', '动态最多{max_duration}秒')
+    return text.replace('{max_duration}', str(max_duration))
+
 def medical_example(kind):
     return _profile()[kind + '_example']
 

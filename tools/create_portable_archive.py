@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import json
+import sys
 import zipfile
 from pathlib import Path
 
@@ -29,6 +29,9 @@ ROOT_EXCLUDES = {
     "saved_parameters",
     "saved_agent_prompts",
     "TTS_Output",
+    "support_patches",
+    "tmp",
+    ".codex",
 }
 
 
@@ -40,6 +43,12 @@ def is_excluded(relative: Path, *, without_local_tts: bool = False, without_loca
     # edition. Its optional weights and locally provisioned interpreter are
     # never application files; in particular they are not an ordinary upgrade.
     lower = tuple(p.lower() for p in parts)
+    if lower and (lower[0].startswith(('puppeteer_dev_chrome_profile-', '.tmp_diagnostic_', 'tmp'))
+                  or lower[0] == 'runtime' and len(lower) > 1 and lower[1] in {
+                      'release_packages', 'dev', 'ui-handoff', 'patches', 'ocv_mcp', 'agent-mailbox'}):
+        return True
+    if relative.name.lower().startswith('.env') and relative.name != '.env.example':
+        return True
     if unmanaged_rmbg_file(relative.as_posix()) or lower[:2] in {
         ("runtime", "rmbg"), ("runtime", "vibe_ocr"),
     }:
@@ -51,8 +60,12 @@ def is_excluded(relative: Path, *, without_local_tts: bool = False, without_loca
         return True
     if parts and (parts[0].startswith('local_integration_bundle_') or parts[0] == 'optional_packages'):
         return True
-    if without_local_video and parts[:1] == ('comfyui',):
+    # Neither the archived local service nor unaudited native binaries are app updates.
+    if lower[:1] == ('comfyui',):
         return relative.as_posix() != 'comfyui/README.md'
+    if lower[:2] in {('runtime', 'comfyui'), ('models', 'comfyui'), ('components', 'comfyui'),
+                      ('runtime', 'tela'), ('models', 'tela')}:
+        return True
     if without_local_tts and parts[:1] == ('tts',):
         return relative.as_posix() != 'tts/README.md'
     if parts[:1] == ('comfyui_plugins',):
@@ -69,11 +82,7 @@ def is_excluded(relative: Path, *, without_local_tts: bool = False, without_loca
         return True
     if without_local_tts and parts[:2] == ("models", "tts"):
         return True
-    if without_local_video and parts[:2] == ("models", "comfyui"):
-        return True
     if len(parts) >= 2 and parts[0] == 'plugins' and parts[1].startswith('private_'):
-        return True
-    if without_local_video and parts[:2] == ("runtime", "comfyui"):
         return True
     if without_local_tts and parts[:2] == ("tools", "IndexTTS25"):
         return True
@@ -105,6 +114,16 @@ def is_excluded(relative: Path, *, without_local_tts: bool = False, without_loca
     }
 
 
+def tela_payload(root):
+    """Explicitly opt into exactly the pinned runtime, notices and seven models."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from backend.app.tela_migration import catalog, check, safe_target
+    for name, entry in catalog().items():
+        file = safe_target(root, name)
+        check(file, entry)
+        yield file
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -115,8 +134,9 @@ def main() -> int:
         action="store_true",
         help="Omit IndexTTS-2.5 checkpoints while retaining PyTorch and all other runtimes.",
     )
-    parser.add_argument("--without-local-video", action="store_true", help="Omit the optional managed ComfyUI runtime and weights.")
-    parser.add_argument("--without-models", action="store_true", help="Omit optional TTS and ComfyUI model weights, retaining both engine environments.")
+    parser.add_argument("--without-local-video", action="store_true", help="Compatibility flag; native Tela and weights are separate components.")
+    parser.add_argument("--with-tela", action="store_true", help="Include the hash-verified Tela environment and weights.")
+    parser.add_argument("--without-models", action="store_true", help="Omit optional TTS weights; local video components are always separate.")
     args = parser.parse_args()
 
     source = args.source.resolve()
@@ -125,18 +145,10 @@ def main() -> int:
         raise SystemExit(f"Source directory does not exist: {source}")
     if archive.exists():
         raise SystemExit(f"Archive already exists: {archive}")
-
-    # A local development snapshot may include unaudited third-party packages.
-    # Never accidentally publish it merely because it lives under runtime/.
-    for components in (source / "comfyui" / "engine" / "releases", source / "runtime" / "comfyui" / "releases"):
-      if components.is_dir() and not args.without_local_video:
-        for release in components.iterdir():
-            if not release.is_dir():
-                continue
-            manifest_path = release / "component.json"
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
-            if not manifest.get("redistribution_audited"):
-                raise SystemExit("Managed video component is not approved for redistribution: " + release.name + "; use --without-local-video for a base package.")
+    if archive.is_relative_to(source) or (source / '.git').exists():
+        parser.error('请使用无 .git 的干净发布目录，ZIP 放在目录外。')
+    if args.with_tela and (args.without_models or args.without_local_video):
+        parser.error('--with-tela 与排除模型或视频组件的选项不兼容')
 
     files = [
         path
@@ -145,17 +157,20 @@ def main() -> int:
             path.relative_to(source), without_local_tts=args.without_local_tts, without_local_video=args.without_local_video, without_models=args.without_models
         )
     ]
+    if args.with_tela:
+        files.extend(tela_payload(source))
     print(f"[zip] Preparing {len(files)} files", flush=True)
     with zipfile.ZipFile(
         archive,
-        "w",
+        "x",
         compression=zipfile.ZIP_DEFLATED,
         compresslevel=1,
         allowZip64=True,
     ) as package:
         for index, file_path in enumerate(files, start=1):
             relative = file_path.relative_to(source)
-            package.write(file_path, Path(args.prefix) / relative)
+            method = zipfile.ZIP_STORED if file_path.suffix == '.safetensors' else zipfile.ZIP_DEFLATED
+            package.write(file_path, Path(args.prefix) / relative, compress_type=method)
             if index % 500 == 0 or index == len(files):
                 print(f"[zip] {index}/{len(files)}", flush=True)
     print(f"[zip] Complete: {archive}", flush=True)

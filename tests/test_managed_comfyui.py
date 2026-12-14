@@ -112,18 +112,15 @@ class ManagedComfyTests(unittest.TestCase):
             self.assertEqual(bridge._connection(1)["base_url"], "http://example.test:8188")
             start.assert_not_called()
 
-    def test_execution_captures_route_preserves_external_address(self):
+    def test_tela_never_sends_input_to_saved_external_address(self):
         bridge._write_json(bridge.ROOT / "1" / "connection.json", {"mode": "managed", "base_url": "http://external:8188"})
-
-        @bridge._managed_execution
-        def work(user_id, profile_id=""):
-            self.assertEqual(engine.LEASES, 1)
-            return bridge._connection(user_id)["base_url"]
-
-        with patch.object(engine, "ensure_ready", return_value="http://127.0.0.1:8199"), patch.object(bridge, "video_profile", return_value={"engine": "managed"}):
-            self.assertEqual(work(1, profile_id="builtin"), "http://127.0.0.1:8199")
+        with patch("backend.app.managed_comfyui_worker.render") as render, patch.object(bridge.requests, "post") as submit:
+            bridge.run_video_profile(1, "ocv-h3-managed-v1", prompt="test", image_path=self.root/"a.png",
+                                     duration=5, ratio="9:16", output_path=self.root/"b.mp4")
+            submit.assert_not_called()
+            self.assertEqual(render.call_args.args[0], "ocv-h3-tela-42")
+            self.assertEqual(render.call_args.kwargs["dimensions"], (936, 1664))
         self.assertEqual(bridge._saved_connection(1)["base_url"], "http://external:8188")
-        self.assertEqual(engine.LEASES, 0)
 
     def test_workbench_start_failure_is_saved(self):
         bridge._write_json(bridge.ROOT / "1" / "connection.json", {"mode": "managed"})
@@ -131,7 +128,7 @@ class ManagedComfyTests(unittest.TestCase):
             bridge._execute(1, "a" * 32, {"engine": "managed"}, None, None, {})
         record = bridge._read_json(bridge._job_path(1, "a" * 32) / "record.json", {})
         self.assertEqual(record["status"], "failed")
-        self.assertIn("模型缺失", record["message"])
+        self.assertIn("Tela", record["message"])
 
     def test_dead_managed_engine_does_not_poll_for_hours(self):
         with patch.object(engine, "status", return_value={"state": "failed", "error": "引擎崩溃"}), patch.object(bridge.requests, "get") as get:
@@ -152,18 +149,16 @@ class ManagedComfyTests(unittest.TestCase):
         self.assertEqual(value["mode"], "external")
         start.assert_not_called()
 
-    def test_builtin_tracks_component_update_instead_of_stale_user_copy(self):
-        engine.write_json(self.release / "profile.json", {"id": "builtin", "name": "new workflow", "workflow": {"1": {"class_type": "NewNode", "inputs": {}}}})
+    def test_stale_user_copy_cannot_replace_tela(self):
         bridge._write_json(bridge.ROOT / "1" / "profiles.json", [
-            {"id": "builtin", "name": "old workflow", "workflow": {}},
+            {"id": "ocv-h3-tela-42", "name": "stale", "workflow": {}},
+            {"id": "other", "name": "obsolete", "engine": "managed"},
             {"id": "external", "name": "my workflow", "engine": "external", "workflow": {}},
         ])
-        with patch.object(engine, "maintenance_enabled", return_value=False):
-            profiles = bridge._profiles(1)
-        self.assertEqual(profiles[0]["name"], "new workflow")
-        self.assertEqual(profiles[0]["component_version"], "test1")
+        profiles = bridge._profiles(1)
+        self.assertEqual([p["id"] for p in profiles], ["ocv-h3-tela-42", "ocv-h3-tela-63", "external"])
+        self.assertEqual(profiles[0]["runtime"], "tela")
         self.assertTrue(profiles[0]["managed_builtin"])
-        self.assertEqual(profiles[1]["name"], "my workflow")
 
     def test_builtin_cannot_be_overwritten_or_deleted_by_regular_user(self):
         from fastapi import HTTPException
@@ -174,7 +169,7 @@ class ManagedComfyTests(unittest.TestCase):
                 bridge.save_profile(payload, None)
             self.assertEqual(save.exception.status_code, 403)
             with self.assertRaises(HTTPException) as delete:
-                bridge.delete_profile("builtin", None)
+                bridge.delete_profile("ocv-h3-tela-42", None)
             self.assertEqual(delete.exception.status_code, 403)
 
     def test_multiple_builtin_profiles_keep_legacy_id_and_external_profiles(self):
@@ -191,8 +186,9 @@ class ManagedComfyTests(unittest.TestCase):
         ])
         with patch.object(engine, "maintenance_enabled", return_value=False):
             profiles = bridge._profiles(1)
-        self.assertEqual([p["name"] for p in profiles], ["fast", "aiwood", "user workflow"])
-        self.assertEqual(engine.builtin_profile()["id"], "ocv-h3-managed-v1")
+        self.assertEqual([p["name"] for p in profiles], ["Tela · 均衡 4+2（默认）", "Tela · 高品质 6+3", "user workflow"])
+        self.assertEqual(engine.builtin_profile()["id"], "ocv-h3-tela-42")
+        self.assertEqual(bridge.video_profile(1, "ocv-h3-aiwood-v1")["id"], "ocv-h3-tela-63")
         self.assertEqual(profiles[1]["engine"], "managed")
         from fastapi import HTTPException
         with patch.object(engine, "maintenance_enabled", return_value=False), patch.object(bridge, "require_user", return_value={"id": 1}):

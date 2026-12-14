@@ -43,7 +43,7 @@ onMounted(refresh)
   <p v-if="capabilities?.pricing">云端当前费率：前 {{capabilities.pricing.threshold_seconds}} 秒 {{capabilities.pricing.first_10_seconds_rate}} 元/秒，超过部分 {{capabilities.pricing.additional_seconds_rate}} 元/秒。按请求时长计费，补帧不加收；总价向上取整到分。</p>
   <p v-else>尚未取得云端费率，生成前会重新获取并确认报价。</p>
   <p>尺寸上限 {{maximum[0]}} × {{maximum[1]}}，竖屏交换宽高。仅列出集群支持的尺寸。</p>
-  <p>由集群排队并按需启动；模型首次加载会增加等待时间。参考配音、对口型暂不支持，原配音在导出时合成。</p>
+  <p>由集群排队并按需启动。{{capabilities?.audio_supported?'支持讲解员对口型，仅上传本镜配音片段。':'当前未确认集群支持参考配音或对口型。'}}最终成片使用原配音。</p>
   <label>视频尺寸 <select :value="selected" :disabled="sizeDisabled" @change="choose"><option v-if="!selected" value="" disabled>{{!capabilities?(error?'集群尺寸读取失败':'正在读取集群尺寸…'):sizes.length?'请选择视频尺寸':'集群未提供可用尺寸'}}</option><option v-if="unavailableSelected" :value="selected" disabled>{{selected}}（当前选择）</option><option v-for="item in sizes" :key="item.width+'x'+item.height" :value="item.width+'x'+item.height">{{item.width}} × {{item.height}}</option></select></label>
   <p v-if="capabilities && unavailableSelected" role="alert">已选尺寸超过集群尺寸上限或不在支持列表中。请刷新或重新选择；不会自动缩小尺寸。</p>
   <p v-if="invalidDefault && sizes.length && !selected" role="alert">集群默认尺寸与能力列表不一致，请选择支持的尺寸。</p>

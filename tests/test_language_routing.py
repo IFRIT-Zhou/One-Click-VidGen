@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import os
 import threading
 import tempfile
@@ -14,15 +15,18 @@ from backend.app import language_routing as routing
 
 class LanguageRoutingTests(unittest.TestCase):
     def test_scene_and_parallel_image_workers_keep_pool_language_route(self):
+        from PIL import Image
         from backend.app import video_studio as studio
         import module4_video_render as visual
         observed = []
         def observe(*args, **kwargs):
             observed.append((client.gemini_configured(), client.language_model(), client.language_base_url()))
-        def render(*args):
+        def render(macro, pool):
             observe()
-            return SimpleNamespace(is_file=lambda: True,
-                                   stat=lambda: SimpleNamespace(st_size=1), name='new.jpg')
+            # Replace the paid renderer only: downstream versioning needs the actual output.
+            target = Path(macro['_output_path'])
+            Image.new('RGB', (8, 8), 'blue').save(target, format='JPEG')
+            return target
         record = dict(id='test', revision=1, logs=[], settings={},
                       creation_parameters={'use_cloud_image_pool': True},
                       shots=[dict(id='shot1', image_prompt='a', image_status='pending')])
@@ -33,7 +37,6 @@ class LanguageRoutingTests(unittest.TestCase):
              patch.object(studio, '_prepare_scene_assets', side_effect=observe), \
              patch.object(studio, '_bind_material_numbers', side_effect=lambda r, s, p: p), \
              patch.object(studio, '_image_inputs', return_value=('a', [], None)), \
-             patch.object(studio, '_normalize_rgb_image'), patch.object(studio, '_image_version'), \
              patch.object(visual, 'shared_runninghub_account_pool'), \
              patch.object(visual, '_render_poster_with_retry', side_effect=render):
             workers = []
@@ -41,8 +44,13 @@ class LanguageRoutingTests(unittest.TestCase):
                 studio._start_storyboard_images(Path(folder) / '7' / 'test', record, [{'cloud_pool': '1'}])
             workers[0]()
             self.assertFalse(client.gemini_configured())
+            shot = record['shots'][0]
+            self.assertEqual(shot['image_status'], 'completed', shot.get('image_error'))
+            image = Path(folder) / '7' / 'test' / shot['image']
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            self.assertEqual(shot['image_version'], digest)
+            self.assertEqual(shot['image_reference_snapshot']['image_sha256'], digest)
         self.assertEqual(observed, [(True, 'auto', 'https://pool.example/model-pool/v1')] * 2)
-        self.assertEqual(record['shots'][0]['image_status'], 'completed')
 
     def runtime(self, user_id):
         return SimpleNamespace(image_pool_runtime=lambda: {

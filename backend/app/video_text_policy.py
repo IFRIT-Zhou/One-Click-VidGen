@@ -101,7 +101,7 @@ def approved_visible_texts(plan: Any, *, include_reference: bool = True, medium:
 
 
 def visual_first_plan_issues(plan: Any, *, inspect_reference: bool = True) -> list[str]:
-    """Enforce an H3-friendly *small text budget* without becoming no-text mode."""
+    """Flag potentially crowded text for review, not for automatic rejection."""
     if not isinstance(plan, dict):
         return []
     issues = []
@@ -110,11 +110,11 @@ def visual_first_plan_issues(plan: Any, *, inspect_reference: bool = True) -> li
     for index, beat in enumerate(beats, 1):
         texts = beat.get('texts') or [] if isinstance(beat, dict) else []
         if len(texts) > 1:
-            issues.append(f'第{index}阶段同时安排了{len(texts)}处文字；画面优先模式每阶段最多保留一处必要短字')
+            issues.append(f'第{index}阶段同时出现{len(texts)}处文字；若影响阅读，可只突出当前重点')
         all_texts.extend(texts)
     reference = plan.get('reference_texts') or []
     if inspect_reference and len(reference) > 2:
-        issues.append(f'核心参考图安排了{len(reference)}处文字；应最多保留两处必要短字，其余改用动作或图案')
+        issues.append(f'核心参考图有{len(reference)}处文字；请核对是否都需要同时可见')
     if inspect_reference:
         all_texts.extend(reference)
     distinct = []
@@ -124,11 +124,11 @@ def visual_first_plan_issues(plan: Any, *, inspect_reference: bool = True) -> li
             continue
         compact = re.sub(r'\s+', '', text)
         if len(compact) > 10 or (len(compact) > 5 and re.search(r'[，。！？；：,.!?;:]', compact)):
-            issues.append(f'可见文字“{text}”过长或近似完整句；请改成图案、动作，或最多十个字的必要短词')
+            issues.append(f'可见文字“{text}”较长；可保留必要原文，或用更短的文字配合画面')
         if text not in distinct:
             distinct.append(text)
     if len(distinct) > 2:
-        issues.append(f'本镜共安排了{len(distinct)}组不同文字；短视频动效应最多保留两组必要短词并依次出现')
+        issues.append(f'本镜有{len(distinct)}组不同文字；请核对观众是否有时间看清')
     return list(dict.fromkeys(issues))
 
 
@@ -199,6 +199,57 @@ def motion_text_handoff_issues(plan: Any) -> list[str]:
                               '若确需显示，请补齐本阶段的 text、owner、container；'
                               '否则将该处改为具体动作或图案，不要把后续阶段文字加入核心图')
     return issues
+
+
+def stage_display_issues(plan, paragraphs=None):
+    """Check individual display states, not the union of all approved captions.
+
+    A board can stay in place after its labels change. Only treat explicit
+    retention of a unique label/container as a request to retain its text.
+    """
+    issues = []
+    previous = []
+    for index, beat in enumerate(plan['beats']):
+        prose = paragraphs[index] if paragraphs is not None else beat['action']
+        current = beat['texts']
+        visible = {_visible_text_key(t['text']) for t in current}
+        label = f'第{index + 1}阶段'
+        # Quoted numbers after a display verb, including a list with a shared
+        # verb. Do not interpret quoted narration or removal as new labels.
+        for part in re.split(r'[。；;，,\n]', prose):
+            for quote in _QUOTED_TEXT.finditer(part):
+                if (_visible_text_key(quote['text']) in visible
+                        and re.match(r'\s*(?:不再显示|已消失|已移除|已撤去)', part[quote.end():])):
+                    issues.append(f"{label}的 texts 仍有“{quote['text']}”，但正文说它已消失。")
+            if re.search(r'不再|移除|消失|撤去|清除|不显示|禁止|不要|淡出', part):
+                continue
+            for match in re.finditer(
+                    r'(?:出现|显示|亮出|浮现|写着|标有|写有|标注为|写上|呈现)\s*'
+                    r'((?:[“「『"][^”」』"]{1,80}[”」』"]\s*[、和及与]?\s*)+)', part):
+                for quote in _QUOTED_TEXT.finditer(match[1]):
+                    text = quote['text']
+                    if re.search(r'\d', text) and _visible_text_key(text) not in visible:
+                        issues.append(f'{label}显示“{text}”却未登记在本阶段 texts，不能用其他阶段代替。')
+            for match in re.finditer(r'带(?:有)?[“「『"]([^”」』"]{1,80})[”」』"](?:短)?标签', part):
+                if _visible_text_key(match[1]) not in visible:
+                    issues.append(f'{label}要求标签“{match[1]}”，请在本阶段 texts 登记或去掉这个标签要求。')
+        for old in previous:
+            container = old['container']
+            if (len(container) < 3 or not container.endswith(('标注', '标签', '气泡', '标题', '注释'))
+                    or any(item['container'] == container for item in current)
+                    or sum(t['container'] == container for t in previous) != 1):
+                continue
+            for clause in re.split(r'[。；;，,\n]', prose):
+                if (container not in clause or re.search(r'不再|不保留|先保留.*再|随后消失', clause)):
+                    continue
+                keep = r'(?:保留|继续显示|保持可见|仍然可见)'
+                if (re.search(re.escape(container) + r'(?:同时|继续|仍然|仍)?' + keep, clause)
+                        or re.search(keep + r'.{0,12}' + re.escape(container), clause)):
+                    issues.append(f'{label}要求保留{container}，但本阶段 texts 已移除它。'
+                                  '若已移除，请明确消失，不可同时保留。')
+                    break
+        previous = current
+    return list(dict.fromkeys(issues))
 
 
 def _visible_text_key(text: str) -> str:

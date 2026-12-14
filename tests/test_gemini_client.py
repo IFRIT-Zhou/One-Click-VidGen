@@ -7,6 +7,33 @@ from backend.app import gemini_client, html_generator
 
 
 class GeminiClientTest(unittest.TestCase):
+    def test_flash_official_json_contract_and_array_exception(self):
+        response = Mock(ok=True)
+        response.json.return_value = {'choices':[{'message':{'content':'{}'},'finish_reason':'stop'}]}
+        with patch.object(gemini_client.requests,'post',return_value=response) as post, patch.dict('os.environ', {
+            'LANGUAGE_PROVIDER':'deepseek_official','DEEPSEEK_API_KEY':'test','DEEPSEEK_OFFICIAL_MODEL':'',
+            'GEMINI_REASONING_EFFORT':'high','DEEPSEEK_REASONING_EFFORT':'none'}):
+            for root in ('object','array'):
+                gemini_client.generate_gemini_text(system_prompt='按要求返回方案', user_prompt='测试',
+                    response_mime_type='application/json', json_root=root)
+                body = post.call_args.kwargs['json']
+                self.assertEqual(body['model'], 'deepseek-flash')
+                self.assertEqual(body['thinking'], {'type':'disabled'})
+                self.assertNotIn('reasoning_effort',body)
+                self.assertEqual('response_format' in body, root=='object')
+                self.assertEqual('JSON' in body['messages'][0]['content'], root=='object')
+
+    def test_429_does_not_leak_body_or_retry(self):
+        response = Mock(ok=False, status_code=429)
+        response.json.return_value = {'error':{'message':'Insufficient balance. confidential'}}
+        with patch.object(gemini_client.requests,'post',return_value=response) as post, patch.dict('os.environ', {
+            'LANGUAGE_PROVIDER':'custom','CUSTOM_LLM_API_BASE':'https://example.invalid',
+            'CUSTOM_LLM_API_KEY':'test','CUSTOM_LLM_MODEL':'test','CUSTOM_LLM_REASONING_COMPAT':'1'}):
+            with self.assertRaisesRegex(gemini_client.GeminiError,'语言模型接口余额不足') as err:
+                gemini_client.generate_gemini_text(system_prompt='test', user_prompt='test')
+            self.assertNotIn('confidential',str(err.exception))
+            post.assert_called_once()
+
     def test_custom_deepseek_alias_preserves_thinking_selection(self):
         for model, mode, expected in [
             ('deepseek/deepseek-v4.1-flash', 'follow', None),
@@ -141,6 +168,19 @@ class GeminiClientTest(unittest.TestCase):
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.7-flash:generateContent",
         )
         self.assertEqual(request_post.call_args.kwargs["headers"]["x-goog-api-key"], "official-google-key")
+
+    def test_gemini_native_max_tokens_is_truncation_even_without_content(self) -> None:
+        for fields in ({}, {"content": {"parts": [{"text": '{"items":['}]}}):
+            with self.subTest(fields=fields):
+                response = Mock(ok=True)
+                response.json.return_value = {"candidates": [{"finishReason": "MAX_TOKENS", **fields}]}
+                with (
+                    patch.object(gemini_client.requests, "post", return_value=response) as post,
+                    patch.dict("os.environ", {"LANGUAGE_PROVIDER": "gemini_official", "GOOGLE_API_KEY": "test"}, clear=True),
+                    self.assertRaisesRegex(gemini_client.GeminiOutputTruncated, "4096"),
+                ):
+                    gemini_client.generate_gemini_text(system_prompt="s", user_prompt="u", max_output_tokens=4096)
+                post.assert_called_once()
 
     def test_anthropic_official_uses_messages_protocol(self) -> None:
         response = Mock()

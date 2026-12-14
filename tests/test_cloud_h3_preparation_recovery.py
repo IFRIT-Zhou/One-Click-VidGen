@@ -20,16 +20,18 @@ class CloudPreparationRecoveryTests(unittest.TestCase):
                                    'quote_id': 'saved-quote', 'width': 640, 'height': 384, 'duration': 4},
                     **values)
 
-    def run_worker(self, shot=None, *, convert=None, freeze=None, client=None, event=None):
+    def run_worker(self, shot=None, *, convert=None, freeze=None, client=None, event=None, caps=None, parameters=None):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         path = Path(temp.name)
+        (path / 'assets').mkdir()
+        (path / 'assets' / 'audio.wav').write_bytes(b'synthetic narration')
         (path / 'completed.mp4').write_bytes(b'keep-completed-clip')
         completed = dict(id='s1', kind='video', video_status='completed', video_queued=False,
                          video='completed.mp4', video_task_id='completed-job', duration=7,
                          video_request={'client_job_id': 'completed-client'})
         record = dict(id='project', revision=1, status='video_generating', logs=[],
-                      active_video_backend='cloud_h3', creation_parameters={'language_route': 'personal'},
+                      active_video_backend='cloud_h3', creation_parameters={'language_route': 'personal', **(parameters or {})},
                       shots=[completed, shot or dict(id='s5', kind='video', video_prompt='tree',
                                                     generation_duration=4, video_status='pending')])
         completed_before = copy.deepcopy(completed)
@@ -54,7 +56,7 @@ class CloudPreparationRecoveryTests(unittest.TestCase):
             stack.enter_context(patch.object(cloud.studio, '_storyboard_image_path', return_value=path / 'core.jpg'))
             stack.enter_context(patch.object(vg, 'convert_for_h3', converter))
             stack.enter_context(patch.object(vg, '_freeze_local_request', freezer))
-            cloud._worker(path, 1, ['s5'], {'s5': ({'h3_prompt_agent': True, 'resolution': 'custom'}, {}, (640, 384))},
+            cloud._worker(path, 1, ['s5'], {'s5': ({'h3_prompt_agent': True, 'resolution': 'custom'}, caps or {}, (640, 384))},
                           event or threading.Event())
         self.assertEqual(record['shots'][0], completed_before)
         self.assertEqual((path / 'completed.mp4').read_bytes(), b'keep-completed-clip')
@@ -62,6 +64,45 @@ class CloudPreparationRecoveryTests(unittest.TestCase):
         self.assertEqual(record['status'], 'video_review')
         self.assertFalse(record['shots'][1]['video_queued'])
         return record, client, converter, freezer
+
+    def test_presenter_requests_speech_driven_pe_and_frozen_voice_only_on_verified_route(self):
+        shot=dict(id='s5',kind='video',video_prompt='讲解',generation_duration=4,video_status='pending',
+                  presenter_override={'enabled':True}, visual_design={'presenter_visible':True,'presenter_speaking':True})
+        for available in (False,True):
+            _,client,pe,freeze=self.run_worker(shot, caps={'audio_supported':available}, freeze=OSError('stop before upload'))
+            if available:
+                self.assertTrue(pe.call_args.kwargs['reference_audio'])
+                self.assertTrue(pe.call_args.kwargs['lipsync'])
+                self.assertTrue(freeze.call_args.kwargs['include_reference_audio'])
+            else:
+                pe.assert_not_called()
+                freeze.assert_not_called()
+            client.create_video_job.assert_not_called()
+
+    def test_cloud_pe_preserves_per_shot_voice_and_lipsync(self):
+        for enabled, sync in [(True, True), (True, False), (False, True)]:
+            with self.subTest(enabled=enabled, sync=sync):
+                shot = dict(id='s5', kind='video', video_prompt='人物微笑', generation_duration=4,
+                            video_status='pending', source_subtitles=[{'text': '第一句。'}, {'text': '第二句。'}],
+                            reference_audio_enabled=enabled, reference_audio_lipsync=sync)
+                _, client, pe, freeze = self.run_worker(
+                    shot, parameters={'comfyui_reference_audio': True},
+                    caps={'audio_supported': True}, freeze=OSError('stop before upload'))
+                prompt_shot = pe.call_args.args[0]
+                self.assertEqual(pe.call_args.kwargs['reference_audio'], enabled)
+                self.assertEqual(pe.call_args.kwargs['lipsync'], enabled and sync)
+                self.assertEqual('第一句。\n第二句。' in prompt_shot['video_prompt'], enabled and sync)
+                self.assertEqual(bool(prompt_shot.get('reference_audio_digest')), enabled)
+                self.assertEqual(freeze.call_args.kwargs['include_reference_audio'], enabled)
+                client.video_asset.assert_not_called()
+                client.create_video_job.assert_not_called()
+
+    def test_nested_workflow_can_explicitly_disable_root_audio(self):
+        row = {'workflow_id': 'h3-fast', 'available': True}
+        caps = {'audio_supported': True, 'workflows': [row]}
+        self.assertTrue(cloud.workflow(caps)['audio_supported'])
+        row['audio_supported'] = False
+        self.assertFalse(cloud.workflow(caps)['audio_supported'])
 
     def test_h3_http_500_is_pending_without_any_video_submission(self):
         error = RuntimeError('自定义兼容接口（高级） 调用失败: google/gemini-3.1-flash-lite-preview: HTTP 500')

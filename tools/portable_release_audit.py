@@ -8,10 +8,27 @@ import json
 import sys
 from pathlib import Path
 
-from release_integrity import fingerprint
+if __package__:
+    from .release_integrity import fingerprint
+else:
+    from release_integrity import fingerprint
 
 
 REQUIRED_FILES = (
+    "backend/app/local_tela.py",
+    "backend/app/tela_migration.py",
+    "backend/app/tela_delta.py",
+    "backend/app/tela_sources.json",
+    "backend/app/model_sources.json",
+    "frontend/src/components/TelaMigration.vue",
+    "backend/app/agent_tools.py",
+    "backend/app/agent_video_tool.py",
+    "backend/app/voice_presets/manifest.json",
+    "plugins/codex_bridge/ocv_mcp/server.py",
+    "tools/setup_ocv_mcp.ps1",
+    "tools/ffmpeg/bin/ffmpeg.exe",
+    "tools/ffmpeg/bin/ffprobe.exe",
+    "runtime/python/Lib/site-packages/certifi/cacert.pem",
     "OCV_Launcher.exe",
     "start_windows.bat",
     ".env.example",
@@ -33,6 +50,11 @@ LOCAL_TTS_MODEL_FILES = (
 )
 
 FORBIDDEN_PATHS = (
+    "runtime/agent-mailbox",
+    "runtime/ocv_mcp",
+    "runtime/temp",
+    "runtime/dev",
+    "optional_packages",
     ".env",
     ".git",
     ".agents",
@@ -51,6 +73,7 @@ FORBIDDEN_PATHS = (
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--with-tela", action="store_true")
     parser.add_argument("root", type=Path)
     parser.add_argument(
         "--without-local-tts",
@@ -69,6 +92,17 @@ def main() -> int:
     for relative in REQUIRED_FILES:
         if not (root / Path(relative)).is_file():
             errors.append(f"缺少必需文件：{relative}")
+    if args.with_tela:
+        if __package__:
+            from .create_portable_archive import tela_payload
+        else:
+            from create_portable_archive import tela_payload
+        try:
+            list(tela_payload(root))
+        except (ValueError, OSError) as exc:
+            errors.append(f"Tela 完整性检查失败：{exc}")
+    for path in root.glob('puppeteer_dev_chrome_profile-*'):
+        errors.append(f"不能发布浏览器用户数据：{path.name}")
 
     if args.without_local_tts:
         installed_model_files = [relative for relative in (*LOCAL_TTS_MODEL_FILES, *(p.replace("models/tts/indextts25", "tools/IndexTTS25/checkpoints") for p in LOCAL_TTS_MODEL_FILES)) if (root / Path(relative)).is_file()]

@@ -179,9 +179,7 @@ def load_indextts25_config() -> IndexTTS25Config:
             examples_dir = new.resolve()
         if name == "packages" and packages_dir == old.resolve() and not old.is_dir():
             packages_dir = new.resolve()
-    default_voice = os.getenv("INDEXTTS25_DEFAULT_VOICE", "voice_05.wav").strip()
-    if default_voice not in VOICE_IDS:
-        default_voice = "voice_05.wav"
+    default_voice = default_voice_id()
     language = os.getenv("INDEXTTS25_LANGUAGE", "ZH").strip().upper() or "ZH"
     if language not in {"ZH", "EN", "JA", "ES", "AR"}:
         language = "ZH"
@@ -206,6 +204,33 @@ def load_indextts25_config() -> IndexTTS25Config:
     )
 
 
+VOICE_PRESETS_DIR = Path(__file__).resolve().parent / "voice_presets"
+
+
+def voice_presets() -> dict:
+    """OCV recommended reference voices shipped with the app (backend/app/voice_presets/manifest.json)."""
+    import json
+    try:
+        data = json.loads((VOICE_PRESETS_DIR / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"default": "", "voices": []}
+    voices = [v for v in data.get("voices") or []
+              if isinstance(v, dict) and str(v.get("id", "")).startswith("ocv:")
+              and (VOICE_PRESETS_DIR / Path(str(v.get("file", ""))).name).is_file()]
+    return {"default": str(data.get("default") or ""), "voices": voices}
+
+
+def default_voice_id() -> str:
+    """Voice for new work when none is chosen: OCV's recommended default (the old voice_05 sample was
+    weak). An explicit INDEXTTS25_DEFAULT_VOICE other than the old factory value still wins."""
+    configured = os.getenv("INDEXTTS25_DEFAULT_VOICE", "").strip()
+    presets = voice_presets()
+    known = {voice["id"] for voice in presets["voices"]}
+    if configured and configured != "voice_05.wav" and (configured in VOICE_IDS or configured in known):
+        return configured
+    return presets["default"] if presets["default"] in known else "voice_05.wav"
+
+
 def resolve_voice_reference(
     config: IndexTTS25Config,
     voice_id: str | None,
@@ -213,6 +238,11 @@ def resolve_voice_reference(
     user_id: int | None = None,
 ) -> Path:
     candidate = (voice_id or config.default_voice).strip()
+    if candidate.startswith("ocv:"):
+        preset = next((v for v in voice_presets()["voices"] if v["id"] == candidate), None)
+        if preset is None:
+            raise ValueError(f"OCV 推荐音色不存在: {candidate}")
+        return (VOICE_PRESETS_DIR / Path(str(preset["file"])).name).resolve()
     if candidate.startswith("upload:"):
         if user_id is None:
             raise ValueError("使用上传参考音频时缺少用户信息")

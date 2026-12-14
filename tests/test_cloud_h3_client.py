@@ -153,6 +153,36 @@ class CloudVideoTests(unittest.TestCase):
         finally:
             c.studio.ACTIVE.discard(str(path));c.studio.CANCEL_EVENTS.pop(str(path),None)
 
+    def test_only_explicit_single_h3_order_can_replace_unresolved_api(self):
+        from backend.app import video_generation as vg
+        from fastapi import HTTPException
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)
+            frozen={'protocol':'async_task','resolution':'720p'}
+            shot=dict(id='s1',kind='video',duration=9.079,generation_duration=10,video_prompt='motion',
+                      video_status='unknown',video_request=frozen,video_backend='api',video_task_id='J',
+                      video_generation_options={'backend':'cloud_h3'})
+            record=dict(id='test',revision=1,status='video_review',settings={'ratio':'16:9'},logs=[],shots=[shot])
+            client=self.client();client.video_capabilities.return_value=CAPS_SAFE
+            with patch.object(c,'cloud_client_for',return_value=client),patch.object(c.studio,'directory',return_value=path),patch.object(c.studio,'read',return_value=record),patch.object(c.studio,'save'),patch.object(c.studio,'require_user',return_value={'id':1}),patch.object(vg,'_inputs'),patch.object(c.threading,'Thread') as thread:
+                for ids, regen in [([],False),(['s1'],False),(['s1'],True)]:
+                    with self.assertRaises(HTTPException):
+                        c.generate_cloud('test',vg.GenerateClips(revision=1,shot_ids=ids,regenerate_completed=regen),1)
+                thread.assert_not_called()
+                self.assertIs(shot['video_request'],frozen)
+                try:
+                    form=vg.SaveClipOptions(revision=1, options={'backend':'cloud_h3'})
+                    vg.replace_api_with_h3('test','s1',form,None)
+                    self.assertEqual(shot['video_history'][-1]['video_task_id'],'J')
+                    self.assertEqual(shot['video_history'][-1]['video_request'],frozen)
+                    self.assertNotIn('video_request', shot)
+                    thread.return_value.start.assert_called_once()
+                    with self.assertRaises(HTTPException):
+                        vg.replace_api_with_h3('test','s1',form,None)
+                    thread.return_value.start.assert_called_once()
+                finally:
+                    c.studio.ACTIVE.discard(str(path));c.studio.CANCEL_EVENTS.pop(str(path),None)
+
     def test_oversized_timeline_fails_preflight_before_queuing_or_uploading(self):
         from backend.app import video_generation as vg
         from fastapi import HTTPException
