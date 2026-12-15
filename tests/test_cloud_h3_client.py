@@ -14,6 +14,11 @@ CAPS_SAFE={**CAPS,'resolutions':CAPS['resolutions']+[
     'default_resolutions':{'landscape':{'width':1664,'height':936},'portrait':{'width':936,'height':1664}}}
 
 class CloudVideoTests(unittest.TestCase):
+    def setUp(self):
+        consent = patch('backend.app.h3_terms.status', return_value={'blocked': False, 'accepted': True})
+        self.consent = consent.start()
+        self.addCleanup(consent.stop)
+
     def test_new_server_rates_do_not_require_client_update(self):
         spec=dict(prompt='tree',reference_image_asset_id='asset',width=640,height=384,duration_seconds=12,seed=3)
         rates=dict(version='arbitrary-new-version',first_10_seconds_rate='0.08',additional_seconds_rate='0.12',threshold_seconds=10,currency='CNY',duration_basis='requested',rounding='ceil_cent')

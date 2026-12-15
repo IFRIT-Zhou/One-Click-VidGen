@@ -395,6 +395,8 @@ async def create(request: Request, file: UploadFile = File(...),
                 size = _video_dimensions({**profile, "resolution_preset": resolution}, ratio)
                 local_tela.layout(*size, duration)
                 record.update(prompt=validate_standalone_h3(prompt, duration), prompt_format='h3_ref2va')
+                from . import h3_terms
+                h3_terms.require(user)
                 local_tela.require_ready()
             if not _has_image_input(profile):
                 raise ValueError('这个 ComfyUI 预设没有图片输入，不能用来图生视频；请换一个 takes_image=true 的预设')

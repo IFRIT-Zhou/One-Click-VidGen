@@ -218,7 +218,7 @@ def handles(identity, data, user_id):
 
 
 def generate_cloud(identity, data, user_id, *, replace_api=False):
-    from . import video_generation as vg
+    from . import video_generation as vg, h3_terms
     client = cloud_client_for(user_id)
     try:
         capabilities = client.video_capabilities()
@@ -245,6 +245,7 @@ def generate_cloud(identity, data, user_id, *, replace_api=False):
                 raise HTTPException(409, '原视频状态已变化，请刷新本镜后重新确认')
             studio.shot_editable(record, data.revision, shots[0]['id'], next_options_only=True)
         resolved = {}
+        needs_generation = False
         try:
             for shot in shots:
                 options = vg._resolve_generation_options(record, shot, user_id, data.options or data.shot_options.get(shot['id']))
@@ -265,6 +266,7 @@ def generate_cloud(identity, data, user_id, *, replace_api=False):
                         raise ValueError('原任务尚未结束，不能更换尺寸，请先查询原任务')
                     resolved[shot['id']] = (options, {'workflow_revision':previous.get('workflow_revision'),'model':previous.get('model')}, frozen_dimensions)
                     continue
+                needs_generation = True
                 validate_duration(shot, workflow(capabilities))
                 selected, dimensions = dimensions_for(capabilities, options, record['settings'].get('ratio','16:9'), shot['generation_duration'])
                 if cloud_audio_policy(record, shot)[0]:
@@ -275,6 +277,8 @@ def generate_cloud(identity, data, user_id, *, replace_api=False):
                 resolved[shot['id']] = (options, selected, dimensions)
         except ValueError as exc:
             raise HTTPException(409,str(exc)) from exc
+        if needs_generation:
+            h3_terms.require(user_id)
         for shot in shots:
             if replace_api:
                 old_execution = shot.get('video_execution_started')
@@ -351,6 +355,9 @@ def _worker(path,user_id,identities,resolved,event):
                 if shot.get('video_task_id'): raise ValueError('已保存的云端任务不存在，请联系管理员核实；不会重新提交') from exc
             if remote is None:
                 if event.is_set(): break
+                from . import h3_terms
+                stage='MiniMax H3 使用条件确认'
+                h3_terms.require(user_id)
                 # Recovery can query old tasks; an absent task must obey today's limits
                 # before any new upload, quote or creation, even with a saved quote ID.
                 try:

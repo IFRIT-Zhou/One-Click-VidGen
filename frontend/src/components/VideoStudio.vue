@@ -1,6 +1,7 @@
 <script setup>
 import {computed,ref,watch,nextTick,onMounted,onUnmounted} from 'vue'
 import {requestJSON, api} from '../api'
+import { ensureH3Terms } from '../h3Terms'
 import {sceneReferenceReadiness} from '../sceneReferenceReadiness'
 import {visualPlaybackRange,previewRate} from '../motionTimeline'
 import { ICAN_SIZES, imageSize, imageChoice, imageQualityLabel, imageQualityHint } from '../icanImageSizes'
@@ -261,6 +262,21 @@ function confirmLongApiShots(shots){
  const lines=longShots.map(shot=>'第 '+String(project.value.shots.findIndex(item=>item.id===shot.id)+1).padStart(2,'0')+' 镜：请求 '+Number(shot.generation_duration||Math.max(4,Math.ceil(Number(shot.duration)||0)))+' 秒')
  return confirm('长镜头 API 兼容性提醒\n\n'+lines.join('\n')+'\n\n以上镜头超过建议的 15 秒。不同服务商／模型的时长上限不同，请确认当前视频 API 支持这些请求时长。\nOCV 将按原时长提交，不会自动裁短；不支持时可能失败，费用以服务商规则为准。\n\n确认支持并继续？取消后可拆分镜头或更换模型。')
 }
+async function checkH3Terms(shots, fresh=false){
+ const usesH3=shots.some(shot=>{
+  const opts=optionsFor(shot)
+  if(opts.backend==='cloud_h3')return fresh||!shot.video_task_id||shot.video_terminal
+  return opts.backend==='comfyui'&&['ocv-h3-tela-42','ocv-h3-tela-63','ocv-h3-managed-v1','ocv-h3-aiwood-v1'].includes(opts.profile_id)
+ })
+ if(!usesH3)return true
+ const current=project.value,rev=current.revision
+ if(!await ensureH3Terms())return false
+ if(project.value?.id!==current.id||project.value?.revision!==rev){
+  error.value='项目已变化，请重新确认生成设置。'
+  return false
+ }
+ return true
+}
 async function submitVideoBatch(shots,{automated=false,regenerate=false,replaceApi=false}={}){
  shots=shots.filter(usesVideoModel)
  if(!shots.length)return
@@ -275,6 +291,7 @@ async function submitVideoBatch(shots,{automated=false,regenerate=false,replaceA
  }
  if(shots.some(shot=>!shotConfigured(shot))){error.value='部分镜头尚未配置工作流或视频 API，请逐镜检查生成设置。';return}
  if(!confirmLongApiShots(shots))return
+ if(!await checkH3Terms(shots,regenerate||replaceApi))return
  const lines=shots.map(shot=>'第 '+String(project.value.shots.findIndex(item=>item.id===shot.id)+1).padStart(2,'0')+' 镜：'+generationSummary(shot))
  const paid=shots.filter(shot=>optionsFor(shot).backend==='api').length
  const h3Shots=shots.filter(shot=>optionsFor(shot).backend==='cloud_h3')
@@ -386,6 +403,7 @@ async function generateVideos(shots,retryFailed=false,automated=false,singleShot
  shots=shots.filter(usesVideoModel)
  if(!shots.length)return
  if(!singleShot||optionsFor(shots[0]).backend==='cloud_h3')return submitVideoBatch(shots,{automated})
+ if(!await checkH3Terms(shots))return
  const options=singleShot?optionsFor(shots[0]):null
  const useLocal=options?options.backend==='comfyui':localVideo.value
  const optionsPayload=options?{options}:{}
@@ -414,6 +432,7 @@ async function regenerateVideo(shot){
  if(!usesVideoModel(shot)){error.value='本镜不使用视频模型；若已选 Vibe，请先撤回采用或取消预留。';return}
  if(rerunQueued(shot)||shot.video_queued)return
  if(!confirmLongApiShots([shot]))return
+ if(!await checkH3Terms([shot],true))return
  const options=optionsFor(shot),profile=comfyProfiles.value.find(item=>item.id===options.profile_id)
  const hasReference=shot.reference_audio_enabled!==false&&(shot.presenter_override?.enabled||
    (project.value.creation_parameters?.presenter_mode&&shot.visual_design?.presenter_speaking===true)||

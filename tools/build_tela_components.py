@@ -8,6 +8,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from backend.app import local_tela as tela, tela_delta as delta, tela_migration as migrate
+from tools.create_portable_archive import h3_notices
 
 INT8 = 'vae/minimax_h3_video_vae_int8_convrot.safetensors'
 COMMON = {INT8, 'vae/minimax_h3_video_vae_fp16.safetensors', 'vae/minimax_h3_audio_vae_fp32.safetensors'}
@@ -51,6 +52,9 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.archive.parent) as tmp:
         staged = Path(tmp) / 'pack.zip'
         with zipfile.ZipFile(staged, 'x', allowZip64=True) as z:
+            if args.edition != 'runtime':
+                for file in h3_notices(ROOT):
+                    z.write(file, 'optional_packages/tela/' + file.name)
             for name, src in components(args.source, args.edition, Path(tmp), args.patch):
                 print(name, flush=True)
                 z.write(src, 'optional_packages/tela/' + name,

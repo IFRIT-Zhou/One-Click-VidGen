@@ -94,10 +94,11 @@ def main() -> int:
             errors.append(f"缺少必需文件：{relative}")
     if args.with_tela:
         if __package__:
-            from .create_portable_archive import tela_payload
+            from .create_portable_archive import tela_payload, h3_notices
         else:
-            from create_portable_archive import tela_payload
+            from create_portable_archive import tela_payload, h3_notices
         try:
+            list(h3_notices(root))
             list(tela_payload(root))
         except (ValueError, OSError) as exc:
             errors.append(f"Tela 完整性检查失败：{exc}")

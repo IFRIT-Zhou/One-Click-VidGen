@@ -1,4 +1,6 @@
 tests/ export-ignore
+docs/MiniMax-H3-LICENSE.txt -text
+docs/h3/Apache-2.0.txt -text
 frontend/tests/ export-ignore
 .agents/ export-ignore
 docs/cluster/ export-ignore

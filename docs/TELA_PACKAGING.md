@@ -10,6 +10,8 @@
 
 ## 独立组件 ZIP
 
+带模型的组件包须保留随包的 NOTICE、MiniMax-H3-LICENSE.txt、TERMS.txt、CHANGES.txt 及 Apache-2.0.txt，另保留原生运行时声明。不能将源码更新渠道当成公开模型源。向用户提供模型或服务前先核实地区、用途、相关权重和转换版本的许可，确认接收者接受条款，并验证分发端的区域限制与举报处理。集群交接见 docs/cluster/Tela42_20261215/H3_REGION.md。用户可在「AI 助手 → MiniMax H3 使用条件」查阅和确认；这一操作不代表付费授权。
+
 ```powershell
 runtime/python/python.exe tools/build_tela_components.py output/Tela-aiwood.zip --edition aiwood
 runtime/python/python.exe tools/build_tela_components.py output/Tela-fast.zip --edition fast

@@ -179,6 +179,9 @@ class H3RoutingRecoveryTests(unittest.TestCase):
             self.assert_idle()
 
     def test_cloud_conversion_failure_then_ordinary_start_submits_once(self):
+        consent = patch('backend.app.h3_terms.status', return_value={'blocked': False, 'accepted': True})
+        consent.start()
+        self.addCleanup(consent.stop)
         client = Mock()
         client.config.max_wait_seconds = 10
         client.video_capabilities.return_value = {

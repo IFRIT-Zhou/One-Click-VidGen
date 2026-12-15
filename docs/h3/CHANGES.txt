@@ -1,0 +1,17 @@
+MiniMax H3 · 第三方文件与修改说明 / Third-party components and changes
+
+OCV 不是原始模型的发布者。按版本随附以下部分或全部组件；以实际文件为准。
+Modified model formats, not original MiniMax checkpoints:
+- minimax_h3_ref2va_pruned_int8_convrot.safetensors: pruned and quantized INT8 variant.
+- ref2va-pruned-v1.delta: OCV binary difference to reconstruct the above variant from the compatible unpruned INT8 file. The original file is not edited.
+- minimax_h3_video_vae_int8_convrot.safetensors and qwen3vl_32b_minimax_h3_int8_convrot.safetensors: converted INT8 variants.
+- minimax_h3_video_vae_fp16.safetensors and minimax_h3_audio_vae_fp32.safetensors: packaged VAE weights.
+- minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy.safetensors: LightX2V distilled adapter, Comfy conversion by Kijai.
+- minimax_h3_latent_upscaler_3d_bf16.safetensors: LBH-123-AI latent upscaler, Apache-2.0 (Apache-2.0.txt).
+
+OCV packages these weights without editing them in place. The installer verifies the reconstructed checkpoint against a pinned SHA-256. Tela runtime notices: runtime/tela/LICENSE and runtime/tela/THIRD_PARTY_NOTICES.txt.
+https://huggingface.co/MiniMaxAI/MiniMax-H3
+https://huggingface.co/Comfy-Org/MiniMax-H3
+https://huggingface.co/lightx2v/Minimax-h3-Turbo
+https://huggingface.co/Kijai/MiniMax-H3_comfy
+https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler

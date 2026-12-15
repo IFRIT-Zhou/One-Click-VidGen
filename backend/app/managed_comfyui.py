@@ -326,6 +326,27 @@ def get_model_installation(request: Request, kind: str = "comfyui", profile_id: 
     return installation(kind, profile_id)
 
 
+class H3Confirmation(BaseModel):
+    binding: str
+    permitted_region: bool = Field(strict=True)
+    accepted: bool = Field(strict=True)
+
+
+@router.get("/h3-terms")
+def h3_terms_info(request: Request):
+    from . import h3_terms
+    return h3_terms.status(_local_user(request)['id'])
+
+
+@router.post("/h3-terms")
+def h3_terms_accept(payload: H3Confirmation, request: Request):
+    from . import h3_terms
+    user = _local_user(request)
+    if request.headers.get('sec-fetch-site') != 'same-origin' or request.headers.get('x-ocv-dialog') != 'h3':
+        raise HTTPException(403, '请在本机 OCV 页面确认 MiniMax H3 使用条件。')
+    return h3_terms.confirm(user['id'], **payload.model_dump())
+
+
 class TelaInstall(BaseModel):
     download: int
     full: bool = False
@@ -343,7 +364,8 @@ def tela_plan(request: Request, full: bool = False):
 
 @router.post("/tela-migration")
 def tela_install(payload: TelaInstall, request: Request):
-    _local_user(request)
+    from . import h3_terms
+    h3_terms.require(_local_user(request)['id'])
     from .tela_migration import Migration, start
     try:
         return start(Migration(PROJECT, model_roots(), full=payload.full), payload.download)

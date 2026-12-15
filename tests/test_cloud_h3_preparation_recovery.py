@@ -13,6 +13,22 @@ from backend.app.cloud_client import CloudApiError
 
 
 class CloudPreparationRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        consent = patch('backend.app.h3_terms.status', return_value={'blocked': False, 'accepted': True})
+        self.consent = consent.start()
+        self.addCleanup(consent.stop)
+
+    def test_missing_remote_order_requires_confirmation_before_new_upload(self):
+        self.consent.return_value['accepted'] = False
+        client = Mock()
+        client.video_job.side_effect = CloudApiError('missing', status_code=404)
+        record, _, _, _ = self.run_worker(self.frozen(), client=client)
+        client.video_job.assert_called_once()
+        client.video_asset.assert_not_called()
+        client.video_quote.assert_not_called()
+        client.create_video_job.assert_not_called()
+        self.assertIn('确认', record['error'])
+
     def frozen(self, **values):
         return dict(id='s5', kind='video', video_backend='cloud_h3', video_status='pending',
                     video_terminal=False, video_execution_started=False,

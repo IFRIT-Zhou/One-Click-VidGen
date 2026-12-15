@@ -114,6 +114,23 @@ def is_excluded(relative: Path, *, without_local_tts: bool = False, without_loca
     }
 
 
+def h3_notices(root):
+    """Keep the original upstream texts, even on autocrlf checkouts."""
+    import hashlib
+    pins = {
+        'MiniMax-H3-LICENSE.txt': '59b99642b95ea21630e311198ddbfffbfe05aadba0c2f5d884cbdf4efcc90f44',
+        'h3/Apache-2.0.txt': 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30',
+    }
+    for rel in (*pins, 'h3/NOTICE', 'h3/CHANGES.txt', 'h3/TERMS.txt'):
+        path = root / 'docs' / rel
+        raw = path.read_bytes()
+        if not raw.strip() or (rel in pins and hashlib.sha256(raw).hexdigest() != pins[rel]):
+            raise ValueError(f'许可文件不完整：{rel}')
+        if rel == 'h3/NOTICE' and raw.strip() not in (root / 'docs/MiniMax-H3-LICENSE.txt').read_bytes():
+            raise ValueError('MiniMax H3 NOTICE 与协议不一致')
+        yield path
+
+
 def tela_payload(root):
     """Explicitly opt into exactly the pinned runtime, notices and seven models."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -158,6 +175,7 @@ def main() -> int:
         )
     ]
     if args.with_tela:
+        list(h3_notices(source))
         files.extend(tela_payload(source))
     print(f"[zip] Preparing {len(files)} files", flush=True)
     with zipfile.ZipFile(

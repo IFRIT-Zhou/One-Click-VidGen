@@ -2,6 +2,7 @@
 // AI 预算与操作记录（全局，不绑定项目）。上限只能在这里由人设置；AI 经 MCP 提交生成前会被检查。
 import { computed, onMounted, ref } from 'vue'
 import { requestJSON } from '../api'
+import { ensureH3Terms } from '../h3Terms'
 
 const KEYS = [['image_requests', '出图（总）', '张'], ['vibe_image_requests', '其中 Vibe 动效出图', '张'], ['paid_video_shots', '付费动态视频', '镜'],
   ['paid_tts_requests', '付费配音', '次'], ['language_tasks', '规划/改写任务', '次'], ['full_jobs', '整期制作', '期']]
@@ -72,6 +73,7 @@ onMounted(refresh)
 
 <template>
   <section class="agent-budget" aria-label="AI 预算与操作记录">
+    <div><button type="button" class="ab-btn" @click="ensureH3Terms(true)">MiniMax H3 使用条件</button> · 本地 Tela 与集群 H3 共用；确认不代表授权 AI 消费。</div>
     <article class="ab-card">
       <header>
         <div><h2>AI 预算</h2><p>限制 AI 助手（通过 MCP）能提交多少收费生成，所有项目合计。你自己在界面里的操作不受影响。每项留空表示不限。</p></div>

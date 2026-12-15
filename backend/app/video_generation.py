@@ -1223,6 +1223,9 @@ def _generate_for_user(identity, data, user_id):
         try:
             resolved = {shot['id']: _resolve_generation_options(
                 record, shot, user_id, data.options or data.shot_options.get(shot['id'])) for shot in selected}
+            from . import h3_terms, local_tela
+            if any(o['backend'] == 'comfyui' and o['profile_id'] in local_tela.RECIPES for o in resolved.values()):
+                h3_terms.require(user_id)
             # Validate before queueing, invalidating an old clip, or uploading assets.
             # Existing in-flight identities remain queryable with their frozen inputs.
             for shot in selected:

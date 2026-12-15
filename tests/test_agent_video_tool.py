@@ -221,8 +221,13 @@ class ComfyBackendTests(Base):
             self.assertEqual(response.status_code, 422)
             self.assertIn('H3 六段式', response.text)
             launch.assert_not_called()
-            self.assertEqual(self.create(backend='comfyui', profile_id=local_tela.DEFAULT,
-                                         prompt=INLINE, duration='2').status_code, 200)
+            with patch('backend.app.h3_terms.status', return_value={'blocked': False, 'accepted': False}):
+                self.assertEqual(self.create(backend='comfyui', profile_id=local_tela.DEFAULT,
+                                             prompt=INLINE, duration='2').status_code, 428)
+                launch.assert_not_called()
+            with patch('backend.app.h3_terms.status', return_value={'blocked': False, 'accepted': True}):
+                self.assertEqual(self.create(backend='comfyui', profile_id=local_tela.DEFAULT,
+                                             prompt=INLINE, duration='2').status_code, 200)
             launch.assert_called_once()
 
     def setUp(self):

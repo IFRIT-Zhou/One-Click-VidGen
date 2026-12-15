@@ -1,15 +1,16 @@
 {
-  "release_id": "2026.12.05.1",
-  "release_order": 2026120501,
-  "display_version": "2026.12.05.1 图文转场预览与逐镜限时",
+  "release_id": "2026.12.15.1",
+  "release_order": 2026121501,
+  "display_version": "2026.12.15.1 AI 单项工具与本地 Tela（本地 H3 请先备好组件）",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.15.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "图文转场支持预览、画笔显现和铅笔排线，按目标画面时长完整播放。改善云端规划繁忙、取图失败与占位来源提示。请在任务结束后更新并重启。",
-  "content_fingerprint": "39db7fd0a4424c4762fb052be50de32cb608e87727d662eddd69a8f8c10caaae"
+  "notes": "使用旧版内置 H3 的用户请暂缓更新，先备好 Tela 组件包。更新后旧引擎停用，模型保留，需在本地 Tela 的模型安装指引中迁移。仅用云端、配音、视频 API 或外部工作流无需安装 Tela。新增 AI 单项配音与图生视频，支持集群对口型，优化分镜规划与提示词复用。请在任务结束后更新并重启。",
+  "content_fingerprint": "aaf3229447b84c4c455cbaef2328ff9a1e9dbffdaa8997b7aa915247792d988b"
 }

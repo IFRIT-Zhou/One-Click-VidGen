@@ -1,0 +1,9 @@
+MiniMax H3 使用条件 / Use of MiniMax H3
+
+本说明仅适用于本地 Tela 和集群 MiniMax H3，不改变 OCV 自研代码或其他模型的许可。
+仅限授权地区。欧盟、英国、韩国和美国不在社区授权范围内。不得在上述地区使用、复制、修改、分发或展示模型、衍生模型或其输出。即使在中国大陆生成，也请确认成片的投放范围。
+使用者同意遵守随附 MiniMax-H3-LICENSE.txt 全文（尤其第 V 节和附录 A）。请确认拥有输入素材的权利；不得侵权、冒充他人、制作违法或有害内容，亦不得用模型或其输出改进其他模型（MiniMax H3 及其衍生模型除外）。请勿规避使用限制。向他人开放前请先满足适用的分发、告知和保护义务。
+本地使用另受 Tela 许可约束，商业使用须核对资格。许可不涵盖您的情形时，请停用该功能并联系权利人。
+违规反馈：OCV QQ 群 1091539845（联系管理员，勿公开敏感素材或凭据）。
+
+The MiniMax H3 Community License Agreement, including Section V and Exhibit A, applies to local and hosted H3 use. The EU, UK, South Korea and USA are excluded. Do not use, copy, modify, distribute or display H3, its derivatives or their outputs in those territories. Check your publication territories as well. Local use also requires compliance with the Tela license. Report suspected violations to OCV administrators via QQ group 1091539845.

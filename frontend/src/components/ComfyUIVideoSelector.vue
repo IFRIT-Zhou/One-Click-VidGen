@@ -61,6 +61,7 @@ onMounted(load)
  <section class="comfy-video-selector">
   <div class="selector-copy"><div class="sidebar-label">动态镜头生成</div><strong>选择视频由哪里生成</strong><small>此选择会保存进当前项目；以后修改全局配置不会悄悄切换已创建项目。</small></div>
   <div class="backend-options" role="group" aria-label="动态镜头生成方式"><button type="button" :class="{active:route==='cloud_h3'}" @click="chooseRoute('cloud_h3')"><b>集群 H3</b><small>配音完成后，由集群按需生成动态镜头</small></button><button type="button" :class="{active:route==='managed'}" :disabled="loading" @click="chooseRoute('managed')"><b>本地 Tela</b><small>默认均衡 4+2，可选高品质 6+3，单镜最长 14 秒</small></button><button type="button" :class="{active:route==='external'}" :disabled="loading" @click="chooseRoute('external')"><b>外部 ComfyUI</b><small>使用自配服务地址，需自行启动</small></button><button type="button" :class="{active:route==='api'}" @click="chooseRoute('api')"><b>视频 API</b><small>使用“接口与服务”中的视频模型</small></button></div>
+  <p v-if="route==='managed'||route==='cloud_h3'"><strong>MiniMax H3</strong> · 使用前请确认符合<a href="https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">模型许可及地区限制</a>。<template v-if="route==='managed'">本地运行另适用 <a href="https://github.com/sfumato-ai/tela/blob/v0.5.20/LICENSE" target="_blank" rel="noopener noreferrer">Tela 许可</a>。</template></p>
   <p v-if="route==='cloud_h3'">单镜最长 14 秒，尺寸上限为 1664 × 936，竖屏交换宽高。实际尺寸在动态镜头步骤逐镜选择。</p>
   <label v-if="route==='cloud_h3'" class="h3-agent-option">
    <input v-model="form.comfyui_reference_audio" type="checkbox">

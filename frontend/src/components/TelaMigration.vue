@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { requestJSON } from '../api'
+import { ensureH3Terms } from '../h3Terms'
 
 const emit = defineEmits(['installed'])
 const endpoint = '/api/comfyui/managed/tela-migration'
@@ -26,6 +27,7 @@ async function scan() {
 async function install() {
   const p = plan.value
   if (!p || pending.value || p.running || p.missing.length) return
+  if (!await ensureH3Terms() || closed || p !== plan.value) return
   const download = p.download ? '从 ' + p.host + ' 下载最多 ' + size(p.download) : '只使用本机文件，不联网'
   if (!window.confirm(download + '。\n会校验文件、复用旧模型并安装缺失组件，不会删除旧模型。安装时请勿关闭 OCV，是否继续？')) return
   pending.value = true
@@ -55,6 +57,7 @@ onBeforeUnmount(() => { closed = true; clearTimeout(timer) })
         <label><input type="checkbox" v-model="full" :disabled="pending">跳过旧模型，使用完整组件（旧文件校验失败时选）</label>
         <p v-if="plan.conflicts.length">目标文件大小异常，请先移走再扫描：{{ plan.conflicts.join('、') }}</p>
         <template v-else-if="plan.missing.length">
+          <p v-if="!full && !plan.delta && plan.missing.some(name => name.endsWith('/minimax_h3_ref2va_pruned_int8_convrot.safetensors'))">未找到可复用的旧版 aiwood 主模型，差分包不能单独安装。只用配音或云端视频可直接跳过，不影响原有功能。</p>
           <p>还需补齐约 {{ size(plan.need) }}。将配套{{ plan.delta ? ' aiwood 差分包' : '组件包' }}解压到 OCV 根目录后重新扫描。组件应位于：</p>
           <code>{{ plan.source }}</code>
           <details><summary>查看缺少的文件（{{ plan.missing.length }}）</summary>
