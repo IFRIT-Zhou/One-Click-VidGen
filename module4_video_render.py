@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import io
 import json
 import mimetypes
 import os
@@ -18,6 +19,8 @@ import sys
 import threading
 import time
 import wave
+import weakref
+from contextlib import nullcontext
 from urllib.parse import urljoin
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -29,6 +32,7 @@ import requests
 
 from backend.app.config import load_project_env
 from backend.app import image_request_control as image_control
+from backend.app.cloud_image_receipts import CloudImagePaused, ImageReceipt, digest as image_digest
 from backend.app.gemini_client import GeminiError, gemini_configured, generate_gemini_text, parse_json_response
 from story_agents import (
     STORY_PLAN_PATH,
@@ -50,6 +54,7 @@ _QUEUE_RETRY_LOCK = threading.Lock()
 _REFERENCE_UPLOAD_LOCK = threading.Lock()
 _CLOUD_TOKEN_REFRESH_LOCK = threading.Lock()
 _CLOUD_RETRY_STATE_LOCK = threading.Lock()
+_CLOUD_ORDER_LOCKS = weakref.WeakValueDictionary()
 _VISUAL_CHECKPOINT_LOCK = threading.Lock()
 _REFERENCE_IMAGE_URLS: dict[tuple[str, ...], str] = {}
 # v17: stable directing now records explicit human presence, rejects visibly
@@ -73,18 +78,28 @@ def _atomic_write_json(path: Path, value: Any) -> None:
 
 def _cloud_retry_state_key(macro: dict[str, Any]) -> str:
     """Return a stable per-job/per-poster key, independent of retry prompts."""
-    job_id = os.getenv("VOICE_OVER_VIDEO_JOB_ID", "").strip() or "desktop"
+    if macro.get("_cloud_intent_key"):
+        return macro["_cloud_intent_key"]
+    job_id = macro.get("_cloud_order_scope") or os.getenv("VOICE_OVER_VIDEO_JOB_ID", "").strip() or "desktop"
     scene_id = str(macro.get("macro_scene_id") or "scene").strip()
     return hashlib.sha1(f"{job_id}\n{scene_id}".encode("utf-8")).hexdigest()
 
 
-def _load_cloud_retry_state_unlocked() -> dict[str, dict[str, Any]]:
+def _cloud_retry_file(macro: dict[str, Any]) -> Path:
+    if macro.get("_cloud_order_dir"):
+        return macro["_cloud_order_dir"] / "retry.json"
+    return CLOUD_RETRY_STATE_PATH
+
+
+def _load_cloud_retry_state_unlocked(macro: dict[str, Any]) -> dict[str, dict[str, Any]]:
     try:
-        value = json.loads(CLOUD_RETRY_STATE_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        value = json.loads(_cloud_retry_file(macro).read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        raise CloudImagePaused("无法读取图片重试记录，已停止提交，请核对原任务。") from exc
     if not isinstance(value, dict):
-        return {}
+        raise CloudImagePaused("图片重试记录损坏，已停止提交，请核对原任务。")
     return {str(key): item for key, item in value.items() if isinstance(item, dict)}
 
 
@@ -92,7 +107,7 @@ def _hydrate_cloud_retry_context(macro: dict[str, Any]) -> dict[str, Any]:
     """Restore a confirmed retry generation after a process restart."""
     hydrated = dict(macro)
     with _CLOUD_RETRY_STATE_LOCK:
-        entry = _load_cloud_retry_state_unlocked().get(_cloud_retry_state_key(hydrated), {})
+        entry = _load_cloud_retry_state_unlocked(hydrated).get(_cloud_retry_state_key(hydrated), {})
     try:
         generation = max(0, int(entry.get("generation", 0)))
     except (TypeError, ValueError):
@@ -118,7 +133,7 @@ def _advance_cloud_retry_generation(
     """Persist a new request identity only after a confirmed terminal result."""
     key = _cloud_retry_state_key(macro)
     with _CLOUD_RETRY_STATE_LOCK:
-        state = _load_cloud_retry_state_unlocked()
+        state = _load_cloud_retry_state_unlocked(macro)
         previous = state.get(key, {})
         try:
             previous_generation = max(0, int(previous.get("generation", 0)))
@@ -128,7 +143,9 @@ def _advance_cloud_retry_generation(
             memory_generation = max(0, int(macro.get("_cloud_retry_generation", 0)))
         except (TypeError, ValueError):
             memory_generation = 0
-        generation = max(previous_generation, memory_generation) + 1
+        if previous_generation > memory_generation:
+            raise CloudImagePaused("另一请求已接手该图片的重试，请等待原任务；未重复提交。")
+        generation = memory_generation + 1
         entry: dict[str, Any] = {
             "generation": generation,
             "status": str(status or "FAILED"),
@@ -147,20 +164,25 @@ def _advance_cloud_retry_generation(
             entry["root_prompt_hash"] = previous.get("root_prompt_hash")
             entry["retry_prompt"] = previous.get("retry_prompt")
         state[key] = entry
-        _atomic_write_json(CLOUD_RETRY_STATE_PATH, state)
+        _atomic_write_json(_cloud_retry_file(macro), state)
     macro["_cloud_retry_generation"] = generation
     if retry_prompt is not None:
         macro["image_prompt"] = retry_prompt
-    _sync_visual_checkpoint()
+    if not macro.get("_cloud_order_dir"):
+        _sync_visual_checkpoint()
     return generation
 
 
 def _clear_cloud_retry_state(macro: dict[str, Any]) -> None:
     """A completed asset no longer needs a pending retry generation."""
+    # The caller may still crash before saving the downloaded asset. Keep the
+    # latest generation alongside its receipt, including any moderation rewrite.
+    if macro.get("_cloud_order_dir"):
+        return
     key = _cloud_retry_state_key(macro)
     changed = False
     with _CLOUD_RETRY_STATE_LOCK:
-        state = _load_cloud_retry_state_unlocked()
+        state = _load_cloud_retry_state_unlocked(macro)
         if key in state:
             del state[key]
             _atomic_write_json(CLOUD_RETRY_STATE_PATH, state)
@@ -940,7 +962,10 @@ def _load_runninghub_env_from_file() -> None:
     if not env_path.is_file():
         load_project_env()
         return
+    _apply_image_env(os.environ, env_path)
 
+
+def _apply_image_env(env, env_path: Path) -> None:
     values: dict[str, str] = {}
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
@@ -955,10 +980,10 @@ def _load_runninghub_env_from_file() -> None:
             value = value[1:-1]
         values[key] = value
 
-    for key in list(os.environ):
+    for key in list(env):
         if (key.startswith("RUNNINGHUB_") or key in {"IMAGE_API_BASE_URL", "IMAGE_MODEL_ID", "IMAGE_RESOLUTION"}) and key not in values:
-            os.environ.pop(key, None)
-    os.environ.update(values)
+            env.pop(key, None)
+    env.update(values)
 
 
 def _provider_configs() -> list[dict[str, str]]:
@@ -990,31 +1015,36 @@ def _provider_configs() -> list[dict[str, str]]:
     # the global .env here would silently replace that per-task model choice.
     if os.getenv("OCV_IMAGE_PROFILE_ACTIVE", "").strip() != "1":
         _load_runninghub_env_from_file()
+    return _personal_provider_configs(os.environ, portrait)
+
+
+def _personal_provider_configs(env, portrait: bool) -> list[dict[str, str]]:
+    """Resolve the legacy personal route; preflight passes a private env snapshot."""
     image_model = (
-        os.getenv("IMAGE_MODEL_ID", "").strip()
-        or os.getenv("RUNNINGHUB_IMAGE_MODEL", "").strip()
+        env.get("IMAGE_MODEL_ID", "").strip()
+        or env.get("RUNNINGHUB_IMAGE_MODEL", "").strip()
         or "rhart-image-g-2"
     )
     base_config = {
-        "protocol": os.getenv("OCV_IMAGE_PROTOCOL", "async_task"),
-        "endpoint": os.getenv("RUNNINGHUB_ENDPOINT", "").strip()
+        "protocol": env.get("OCV_IMAGE_PROTOCOL", "async_task"),
+        "endpoint": env.get("RUNNINGHUB_ENDPOINT", "").strip()
         or f"/{image_model.strip('/')}/text-to-image",
         "model": image_model,
         "resolution": (
-            os.getenv("IMAGE_RESOLUTION", "").strip()
-            or os.getenv("RUNNINGHUB_RESOLUTION", "1k").strip()
+            env.get("IMAGE_RESOLUTION", "").strip()
+            or env.get("RUNNINGHUB_RESOLUTION", "1k").strip()
         ),
-        "ratio": '9:16' if portrait else os.getenv("RUNNINGHUB_TARGET_RATIO", "2:1").strip(),
-        "query_url": os.getenv("OCV_IMAGE_QUERY_URL", "").strip(),
-        "reference_endpoint": os.getenv("RUNNINGHUB_IMAGE_TO_IMAGE_ENDPOINT", "").strip(),
+        "ratio": '9:16' if portrait else env.get("RUNNINGHUB_TARGET_RATIO", "2:1").strip(),
+        "query_url": env.get("OCV_IMAGE_QUERY_URL", "").strip(),
+        "reference_endpoint": env.get("RUNNINGHUB_IMAGE_TO_IMAGE_ENDPOINT", "").strip(),
     }
     if base_config['protocol'] == 'openai_sync':
-        base_config.update(json.loads(os.getenv('OCV_IMAGE_SYNC_OPTIONS', '{}')))
-    raw_keys = [os.getenv("RUNNINGHUB_API_KEY", "")]
-    raw_keys.extend(re.split(r"[,;\s]+", os.getenv("RUNNINGHUB_API_KEYS", "")))
+        base_config.update(json.loads(env.get('OCV_IMAGE_SYNC_OPTIONS', '{}')))
+    raw_keys = [env.get("RUNNINGHUB_API_KEY", "")]
+    raw_keys.extend(re.split(r"[,;\s]+", env.get("RUNNINGHUB_API_KEYS", "")))
     raw_keys.extend(
         value
-        for name, value in sorted(os.environ.items())
+        for name, value in sorted(env.items())
         if re.fullmatch(r"RUNNINGHUB_API_KEY_?\d+", name)
     )
     api_keys: list[str] = []
@@ -2785,8 +2815,12 @@ def _request_with_cloud_refresh_impl(
     if config and config.get("cloud_pool") == "1" and config.get("cloud_user_id"):
         from backend.app.cloud_client import CloudApiError, cloud_client_for_image
         try:
-            return cloud_client_for_image(config)._send(method, url, raise_errors=False, timeout=timeout, **kwargs)
+            return cloud_client_for_image(config)._send(
+                method, url, raise_errors=False, timeout=timeout,
+                expected_account_id=config.get("_image_account_id"), **kwargs)
         except CloudApiError as exc:
+            if exc.code == "CLOUD_ACCOUNT_CHANGED":
+                raise CloudImagePaused(str(exc)) from exc
             if exc.status_code == 401:
                 raise CloudImageLoginRequired() from exc
             if exc.status_code in {408, 429, 500, 502, 503, 504}:
@@ -3053,10 +3087,33 @@ def _find_first_key(value: Any, key_names: set[str]) -> Any:
     return None
 
 
+def _cloud_order_context(macro: dict[str, Any]) -> dict[str, Any]:
+    """Keep receipts outside the shared, disposable visual workspace."""
+    context = dict(macro)
+    context.pop("_cloud_order_dir", None)
+    context.pop("_cloud_order_scope", None)
+    if macro.get("_output_path"):
+        # The validated destination is unique per manual redraw / bridge request.
+        # Batch video shots instead have a stable slot across temporary filenames.
+        output = _poster_output_path(macro)
+        scope = macro.get("_cloud_slot") or str(output.relative_to(PROJECT_ROOT / "workspace"))
+        context.update(_cloud_order_dir=output.parent / ".image_orders", _cloud_order_scope=scope)
+    else:
+        checkpoint = _visual_checkpoint_dir()
+        if checkpoint:
+            context["_cloud_order_dir"] = checkpoint / "image_orders"
+            job = os.getenv("VOICE_OVER_VIDEO_JOB_ID", "").strip()
+            if checkpoint.name != "story_plan" or not job:
+                context["_cloud_order_scope"] = f"{job or checkpoint.parent.name}:{checkpoint.name}"
+    return context
+
+
 def _cloud_client_job_id(macro: dict[str, Any], payload: dict[str, Any]) -> str:
     """Keep generation zero byte-for-byte compatible; suffix confirmed retries."""
     job_id = os.getenv("VOICE_OVER_VIDEO_JOB_ID", "").strip() or "desktop"
     scene_id = str(macro.get("macro_scene_id") or "scene").strip()
+    if macro.get("_cloud_order_scope"):
+        payload = {**payload, "_slot": macro["_cloud_order_scope"]}
     request_fingerprint = hashlib.sha1(
         json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
@@ -3070,6 +3127,29 @@ def _cloud_client_job_id(macro: dict[str, Any], payload: dict[str, Any]) -> str:
         return base
     suffix = f"-retry-{generation}"
     return f"{base[:max(1, 128 - len(suffix))]}{suffix}"
+
+
+def _cloud_image_receipt(macro, config, client_id, count) -> ImageReceipt | None:
+    directory = macro.get("_cloud_order_dir")
+    if not directory:
+        return None
+    base = config["cloud_base_url"].rstrip("/")
+    if config.get("cloud_user_id"):
+        from backend.app.cloud_client import cloud_client_for_image
+        client = cloud_client_for_image(config)
+        session = client.sessions.get(client.user_id)
+        account = str((session.user if session else {}).get("id") or "")
+        if not account:
+            raise CloudImageLoginRequired()
+        # The config belongs to this lease. Check again at send time, including
+        # a 401 replay: local user IDs do not identify a cloud account.
+        if config.setdefault("_image_account_id", account) != account:
+            raise CloudImagePaused("已切换云端账号，请切回原账号后续跑。")
+    else:
+        # Legacy token-only workers cannot prove a different token is the same user.
+        account = "legacy:" + config["api_key"]
+    return ImageReceipt(directory / (image_digest(client_id) + ".json"), client_id,
+                        image_digest([base, account]), base + "/image-pool/media/", count)
 
 
 def _find_image_url(value: Any, *, base_url: str | None = None) -> str | None:
@@ -3119,12 +3199,16 @@ def _runninghub_generate_url(config: dict[str, str], endpoint: str | None = None
 
 
 def _runninghub_url(path: str) -> str:
+    return _runninghub_base(os.environ) + path.lstrip("/")
+
+
+def _runninghub_base(env) -> str:
     base_url = (
-        os.getenv("IMAGE_API_BASE_URL", "").strip()
-        or os.getenv("RUNNINGHUB_BASE_URL", "").strip()
+        env.get("IMAGE_API_BASE_URL", "").strip()
+        or env.get("RUNNINGHUB_BASE_URL", "").strip()
         or DEFAULT_RUNNINGHUB_BASE_URL
     )
-    return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
+    return base_url.rstrip("/") + "/"
 
 
 def _runninghub_headers(config: dict[str, str]) -> dict[str, str]:
@@ -3192,10 +3276,33 @@ def _download_image(
         )
         response.raise_for_status()
     except requests.RequestException as exc:
-        print(f"{poster_id} 下载网络异常，稍后重试: {type(exc).__name__}", flush=True)
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if config and config.get("cloud_pool") == "1" and status and 400 <= status < 500 and status not in {408, 429}:
+            raise CloudImagePaused(
+                f"{poster_id} 云端已出图，但下载失败（HTTP {status}）。原任务号已保留，"
+                "请稍后用原账号断点续跑取图，不要重新生成；若仍失败请联系维护者。"
+            ) from exc
+        detail = f"HTTP {status}" if status else type(exc).__name__
+        print(f"{poster_id} 下载网络异常，稍后重试: {detail}", flush=True)
         return None
     image_control.check()
-    output.write_bytes(response.content)
+    if config and config.get("cloud_pool") == "1":
+        from PIL import Image
+        temporary = output.with_name(f".{output.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with Image.open(io.BytesIO(response.content)) as image:
+                image.load()
+            temporary.write_bytes(response.content)
+            image_control.check()
+            os.replace(temporary, output)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise CloudImagePaused(
+                f"{poster_id} 云端已出图，但图片不完整或本地保存失败。请检查磁盘后续跑取图，不要重新生成。"
+            ) from exc
+        finally:
+            temporary.unlink(missing_ok=True)
+    else:
+        output.write_bytes(response.content)
     if output.stat().st_size == 0:
         raise RuntimeError(f"{poster_id} 下载到空图像")
     print(f"海报已生成: {output.name}", flush=True)
@@ -3215,7 +3322,6 @@ def _submit_poster_request(
         # providers commonly inspect a model field. Supplying both is harmless
         # for the current adapter and lets users try another compatible model ID.
         payload["model"] = config["model"]
-    endpoint: str | None = None
     selected_reference_paths = [
         str(path).strip() for path in macro.get("reference_image_paths", []) if str(path).strip()
     ]
@@ -3228,25 +3334,77 @@ def _submit_poster_request(
             bound = bind_material_references([macro], catalog)[0]
             selected_reference_paths = bound['reference_image_paths']
             payload['prompt'] = bound['image_prompt']
-    reference_urls = [
-        url for url in (_reference_image_url(config, path) for path in selected_reference_paths) if url
-    ]
-    if selected_reference_paths and len(reference_urls) != len(selected_reference_paths):
-        raise ValueError("场景参考上传不完整，已停止提交，避免丢失参考或图号错位")
     uses_protagonist_reference = "主角" in {str(value).strip() for value in macro.get("character_ids", [])}
-    if not reference_urls and uses_protagonist_reference and not macro.get('reference_binding_version'):
-        protagonist_url = _reference_image_url(config)
-        if protagonist_url:
-            reference_urls = [protagonist_url]
-    if reference_urls:
-        payload["imageUrls"] = reference_urls
-        endpoint = str(config.get("reference_endpoint") or "").strip() or \
-            os.getenv("RUNNINGHUB_IMAGE_TO_IMAGE_ENDPOINT", "").strip() or \
-            str(config["endpoint"]).replace("/text-to-image", "/image-to-image")
+    if not selected_reference_paths and uses_protagonist_reference and not macro.get('reference_binding_version'):
+        protagonist = os.getenv("USER_PROTAGONIST_REFERENCE_IMAGE_PATH", "").strip()
+        if protagonist:
+            selected_reference_paths = [protagonist]
     from backend.app.cloud_image_channel import generation_payload
     payload = generation_payload(payload, config)
-    if config.get("cloud_pool") == "1":
-        payload["clientJobId"] = _cloud_client_job_id(macro, payload)
+    cloud = config.get("cloud_pool") == "1"
+    receipt = None
+    digests = []
+    guard = nullcontext()
+    if cloud:
+        # Hash the effective channel parameters and ordered local bytes, never
+        # upload IDs, paths or token-dependent URLs. Don't upload before lookup.
+        try:
+            digests = [hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in selected_reference_paths]
+        except OSError as exc:
+            raise CloudImagePaused("无法读取本镜参考图，请恢复原文件后续跑；未提交生成。") from exc
+        if macro.setdefault("_cloud_reference_digests", digests) != digests:
+            raise CloudImagePaused("重试时参考图已变化，请核对原任务和参考图；未重新提交。")
+        intent = {**payload, "imageSha256": digests} if digests else dict(payload)
+        if macro.get("_cloud_order_dir") and not macro.get("_cloud_intent_key"):
+            # Only retries of this exact original input share the retry counter.
+            # A moderation rewrite changes the sent prompt, not the root intent.
+            macro["_cloud_intent_key"] = image_digest([_cloud_retry_state_key(macro), intent])
+            original_prompt = macro["image_prompt"]
+            macro.update(_hydrate_cloud_retry_context(macro))
+            if macro["image_prompt"] != original_prompt:
+                payload["prompt"] = intent["prompt"] = macro["image_prompt"]
+        client_id = _cloud_client_job_id(macro, intent)
+        payload["clientJobId"] = client_id
+        receipt = _cloud_image_receipt(macro, config, client_id, len(digests))
+        if receipt:
+            with _CLOUD_RETRY_STATE_LOCK:
+                lock = _CLOUD_ORDER_LOCKS.setdefault(receipt.path, threading.Lock())
+            guard = image_control.locked(lock)
+    with guard:
+        return _submit_image_order(macro, config, session, payload, selected_reference_paths, digests, receipt)
+
+
+def _submit_image_order(macro, config, session, payload, selected_reference_paths, digests, receipt):
+    cloud = config.get("cloud_pool") == "1"
+    previous = receipt.read() if receipt else None
+    if previous is not None and not previous[0]:
+        print(f"{macro['macro_scene_id']} 上次提交回执未收到，仅使用原请求号、原素材向号池核对；"
+              "若原单未送达，本次可能首次建单计费。", flush=True)
+    if previous is None:
+        reference_urls = []
+        for index, path in enumerate(selected_reference_paths):
+            url = (_reference_image_url(config, path, expected_digest=digests[index])
+                   if cloud else _reference_image_url(config, path))
+            if not url:
+                raise ValueError("场景参考上传不完整，已停止提交，避免丢失参考或图号错位")
+            reference_urls.append(url)
+        if receipt:
+            previous = receipt.save(reference_urls)
+    if previous is not None:
+        task_id, reference_urls = previous
+        if task_id:
+            macro["_resumed_cloud_order"] = True
+            return task_id
+        # No ACK: replay only the original clientJobId AND original media IDs.
+        # The pool checks both and rejects a different payload for the same key.
+    endpoint = None
+    if reference_urls:
+        payload["imageUrls"] = reference_urls
+        if not cloud:
+            endpoint = str(config.get("reference_endpoint") or "").strip() or \
+                os.getenv("RUNNINGHUB_IMAGE_TO_IMAGE_ENDPOINT", "").strip() or \
+                str(config["endpoint"]).replace("/text-to-image", "/image-to-image")
+    image_control.check()
     response = _request_with_cloud_refresh(
         session,
         "POST",
@@ -3256,6 +3414,8 @@ def _submit_poster_request(
         json=payload,
         timeout=60,
     )
+    if cloud and response.status_code == 409:
+        raise CloudImagePaused("号池未能确认原单（HTTP 409）。已停止，未换新单号；请联系维护者核对原任务。")
     if response.status_code in {404, 405, 422}:
         raise RuntimeError(f'图像提交接口 HTTP {response.status_code}：请检查协议、路径、模型和账号权限；不是网络抖动，已停止重试')
     try:
@@ -3273,12 +3433,16 @@ def _submit_poster_request(
     task_id = str(
         submitted.get("taskId")
         or submitted_data.get("taskId", "")
-        or _find_first_key(submitted, {"taskId", "taskID", "id"})
+        or (None if cloud else _find_first_key(submitted, {"taskId", "taskID", "id"}))
         or ""
     )
+    if cloud and (not task_id or str(submitted.get("code", 0)) != "0"):
+        raise CloudImagePaused("号池未返回有效任务号，无法确认是否接单。请用原账号和原设置续跑，勿重绘。")
     if not task_id:
         _handle_runninghub_submit_error(submitted, response.status_code)
         raise RuntimeError("第三方生成图接口未返回任务 ID")
+    if receipt:
+        receipt.save(reference_urls, task_id)
     return task_id
 
 
@@ -3324,7 +3488,9 @@ def _submit_poster(macro: dict[str, Any], config: dict[str, str]) -> PosterTask:
         ) from exc
 
     account_label = str(config.get("account_label") or "当前账号")
-    print(f"海报任务已提交: {progress_label} [{account_label}] ({task_id})", flush=True)
+    action = "续跑只查询原海报任务，未重新提交" if macro.pop("_resumed_cloud_order", False) else "海报任务已提交"
+    saved = " [原单已保存]" if config.get("cloud_pool") == "1" and macro.get("_cloud_order_dir") else ""
+    print(f"{action}: {progress_label} [{account_label}] ({task_id}){saved}", flush=True)
     return PosterTask(macro=macro, output=output, task_id=task_id)
 
 
@@ -3374,6 +3540,14 @@ def _wait_for_poster(task: PosterTask, config: dict[str, str]) -> Path:
                 f"错误码 {error_code if error_code is not None else '未提供'}，"
                 f"服务端消息 {message or '未提供'}"
             )
+            if (config.get("cloud_pool") == "1" and status_code is not None
+                    and 400 <= status_code < 500 and status_code not in {408, 429}):
+                # In particular, 404 is not proof of a failed generation:
+                # the current account might simply be unable to see this order.
+                raise CloudImagePaused(
+                    f"{poster_id} 查询原图任务 {task.task_id} 失败（HTTP {status_code}），"
+                    "无法确认是否已扣积分，未重新提交。请用原账号断点续跑，或联系维护者核对原单。"
+                ) from exc
             if _looks_like_power_insufficient(error_code, message):
                 raise RunningHubPowerInsufficient(
                     f"{poster_id} 查询云端任务时发现余额或算力不足：{detail}"
@@ -3434,13 +3608,23 @@ def _wait_for_poster(task: PosterTask, config: dict[str, str]) -> Path:
             )
             image_control.wait(delay)
             continue
-        status = str(_find_first_key(result, {"status", "state", "taskStatus"}) or "").upper()
+        if config.get("cloud_pool") == "1":
+            data = result.get("data") if isinstance(result.get("data"), dict) else result
+            status = str(data.get("status") or result.get("status") or "").upper()
+            reported_id = data.get("taskId") or result.get("taskId")
+            if (str(result.get("code", 0)) != "0" or (reported_id and reported_id != task.task_id)
+                    or (status == "FAILED" and not reported_id)):
+                raise CloudImagePaused(f"{poster_id} 号池返回的结果无法与原单 {task.task_id} 核对，未重新提交。")
+        else:
+            status = str(_find_first_key(result, {"status", "state", "taskStatus"}) or "").upper()
         file_url = _find_image_url(
             result,
             base_url=config.get("cloud_base_url") if config.get("cloud_pool") == "1" else None,
         )
         if status in {"SUCCESS", "SUCCEEDED", "COMPLETED", "COMPLETE", "FINISHED"} or file_url:
             if not file_url:
+                if config.get("cloud_pool") == "1":
+                    raise CloudImagePaused(f"{poster_id} 云端已完成，但未返回图片地址。请稍后续跑取原图，勿重新生成。")
                 raise RuntimeError(f"{poster_id} 未返回图像下载地址")
             downloaded = _download_image(session, poster_id, str(file_url), task.output, config)
             if downloaded:
@@ -3459,6 +3643,15 @@ def _wait_for_poster(task: PosterTask, config: dict[str, str]) -> Path:
             "FAILED", "FAILURE", "ERROR", "CANCELLED", "CANCELED", "REJECTED",
             "BLOCKED", "ABORTED", "TERMINATED", "TIMEOUT", "TIMED_OUT", "EXPIRED",
         }:
+            provider_code = str(_find_first_key(result, {"errorCode", "error_code"}) or "").upper()
+            if config.get("cloud_pool") == "1" and (
+                provider_code in {"ICAN_OUTCOME_UNKNOWN", "ICAN_PROCESSING_FAILED", "IMAGE_POLL_TIMEOUT"}
+                or provider_code.startswith("ICAN_RESULT_")
+                or status != "FAILED"
+            ):
+                raise CloudImagePaused(
+                    f"{poster_id} 云端未能确认原图任务 {task.task_id} 的结果，未重新提交。请联系维护者核对原单。"
+                )
             message = _runninghub_error_message(result)
             error_code = _runninghub_result_error_code(result)
             if error_code is None:
@@ -3529,13 +3722,20 @@ def _render_poster_attempts(
     max_moderation_retries = _positive_env_int("RUNNINGHUB_MODERATION_MAX_RETRIES", 3)
     result_retries = 0
     moderation_retries = 0
-    working_macro = _hydrate_cloud_retry_context(dict(macro))
     queued = False
     try:
         config = account_pool.acquire()
     except RunningHubAllAccountsBusy:
         config = account_pool.acquire_waiting_account()
         queued = True
+    working_macro = dict(macro)
+    working_macro.pop("_cloud_intent_key", None)
+    working_macro.pop("_cloud_reference_digests", None)
+    if config.get("cloud_pool") == "1":
+        if config.get("cloud_base_url"):
+            working_macro = _cloud_order_context(working_macro)
+        if not working_macro.get("_cloud_order_dir"):
+            working_macro = _hydrate_cloud_retry_context(working_macro)
     for attempt in range(1, max_attempts + 1):
         try:
             image_control.check()
@@ -3546,7 +3746,15 @@ def _render_poster_attempts(
                     task = _submit_poster(working_macro, config)
             else:
                 task = _submit_poster(working_macro, config)
-            result = _wait_for_poster(task, config)
+            try:
+                result = _wait_for_poster(task, config)
+            except image_control.ImageWaitTimeout as exc:
+                if config.get("cloud_pool") == "1" and task.task_id and working_macro.get("_cloud_order_dir"):
+                    raise CloudImagePaused(
+                        f"{poster_id} 本地等待超时，云端可能仍在处理。已保留原单 {task.task_id}，"
+                        "请用原账号和原设置断点续跑；切换渠道或重绘可能再次计费。"
+                    ) from exc
+                raise
             image_control.check()
             account_pool.mark_available(config)
             if config.get("cloud_pool") == "1":
@@ -3611,6 +3819,11 @@ def _render_poster_attempts(
             )
             image_control.wait(delay)
         except RunningHubModerationError as exc:
+            if config.get("cloud_pool") == "1" and not exc.confirmed_terminal:
+                account_pool.release(config)
+                raise CloudImagePaused(
+                    f"{poster_id} 提交返回审核提示，但无法确认原单状态。已停止自动改写和重提，请先核对原单。"
+                ) from exc
             if moderation_retries >= max_moderation_retries:
                 account_pool.release(config)
                 raise RuntimeError(
@@ -3742,7 +3955,7 @@ def render_posters_concurrently(
                     pending.cancel()
                 fatal_error = exc
                 failures[index] = str(exc)
-            except (image_control.ImageWaitTimeout, image_control.ImageWaitStopped) as exc:
+            except (CloudImagePaused, image_control.ImageWaitTimeout, image_control.ImageWaitStopped) as exc:
                 cancelled.set()
                 for pending in futures:
                     pending.cancel()
@@ -3781,7 +3994,7 @@ def render_posters_concurrently(
         allow_neighbor_fallback = os.getenv(
             "RUNNINGHUB_ALLOW_NEIGHBOR_FALLBACK", "1"
         ).strip().lower() not in {"0", "false", "no", "off"}
-        if completed and allow_neighbor_fallback:
+        if completed and allow_neighbor_fallback and not uses_cloud_pool:
             successful_indices = tuple(completed)
             for failed_index, error in sorted(failures.items()):
                 nearest_index = min(successful_indices, key=lambda value: abs(value - failed_index))
@@ -4032,6 +4245,8 @@ def run_online_poster_engine() -> None:
             ) if os.getenv("OCV_SCENE_REFERENCES_ENABLED", "1") == "1" else {"scenes": []}
             reference_paths = {}
             if scene_plan["scenes"]:
+                # Freeze the plan before the very first paid scene reference.
+                _sync_visual_checkpoint()
                 print(f"场景参考：发现 {len(scene_plan['scenes'])} 个重复真实场景，将先生成无人参考图（产生额外图片费用，续跑复用）。", flush=True)
                 scene_pool = RunningHubAccountPool(provider_configs, per_key_concurrency=1)
                 for entry in scene_plan["scenes"]:
@@ -4105,12 +4320,14 @@ def run_online_poster_engine() -> None:
     print(f"模块 4 页面已写入: {html_path}", flush=True)
 
 
-def _reference_image_url(config: dict[str, str], raw_path: str | None = None) -> str | None:
+def _reference_image_url(config: dict[str, str], raw_path: str | None = None, *,
+                         expected_digest: str | None = None) -> str | None:
     raw_path = (raw_path or os.getenv("USER_PROTAGONIST_REFERENCE_IMAGE_PATH", "")).strip()
     path = Path(raw_path)
     if not raw_path or not path.is_file():
         return None
-    cache_key = (config["api_key"], config.get("method", "running"), config.get("upload_url", ""), str(path.resolve()))
+    cache_key = (config["api_key"], config.get("method", "running"), config.get("upload_url", ""),
+                 config.get("_image_account_id", ""), expected_digest or str(path.resolve()))
     with image_control.locked(_REFERENCE_UPLOAD_LOCK):
         cached = _REFERENCE_IMAGE_URLS.get(cache_key)
         if cached:
@@ -4125,6 +4342,8 @@ def _reference_image_url(config: dict[str, str], raw_path: str | None = None) ->
             # an already-consumed file handle would upload an empty file on
             # that second attempt and surface as a misleading upload failure.
             file_bytes = path.read_bytes()
+            if expected_digest and hashlib.sha256(file_bytes).hexdigest() != expected_digest:
+                raise CloudImagePaused("准备上传时参考图已变化，请核对后再继续；未提交生成。")
             with _new_session() as session:
                 response = _request_with_cloud_refresh(
                     session,
@@ -4136,7 +4355,7 @@ def _reference_image_url(config: dict[str, str], raw_path: str | None = None) ->
                     timeout=120,
                 )
             payload = response.json()
-        except (CloudImageLoginRequired, image_control.ImageWaitStopped, image_control.ImageWaitTimeout):
+        except (CloudImageLoginRequired, CloudImagePaused, image_control.ImageWaitStopped, image_control.ImageWaitTimeout):
             raise
         except (OSError, requests.RequestException, ValueError, RuntimeError) as exc:
             # Direct providers may support a data URI fallback. The cloud pool

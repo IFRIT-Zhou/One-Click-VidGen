@@ -1748,6 +1748,8 @@ def run_command(
                 store.log(job, line)
             if label == "断句、配音、原始字幕" and "【致命错误】" in line:
                 fatal_error = line.strip()
+            if line.startswith("backend.app.cloud_image_receipts.CloudImagePaused: "):
+                fatal_error = line.partition(": ")[2].strip()
             if "[CLOUD_LOGIN_REQUIRED]" in line:
                 fatal_error = "[CLOUD_LOGIN_REQUIRED] 登录已过期，请重新登录。当前批次已暂停，已完成图片和剩余任务已保留。"
             if "[REFERENCE_SELECTION_ERROR]" in line and not line.lstrip().startswith(('raise ', 'f\"', "f'")):

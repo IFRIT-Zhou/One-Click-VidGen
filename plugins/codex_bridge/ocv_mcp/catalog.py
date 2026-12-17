@@ -24,18 +24,19 @@ def group(prefix, base, rows):
 
 group('', '/api', '''
 runtime|GET|/runtime-state|read|读取 OCV 当前运行状态。
-agent_toolbox|GET|/agent/toolbox|read|本机可用的制作工具：FFmpeg/ffprobe 路径、OCV 自带 Python 及已装库（numpy、OpenCV、Pillow 等）、Node 与 Remotion、中文字体、显卡，以及 OCV 锚定动效渲染器的命令行用法。自己做动效前先看它。
+agent_assets|GET|/agent/tools/video/assets/list|read|续作不需要项目，按当前用户查单项配音、图片工作室和独立视频。query.ids 以逗号分隔任务编号（最多 50，按传入顺序），或按 kind=tts/image/video/all、offset、limit（默认 20，最多 50）翻页。include_text=true 可取输入短摘要。完成后 result 有本地文件、尺寸或时长、受控 uri 和 http_download。视频另查队位与 recommended_trim（秒）。长回执按 summary.next_page 调 ocv_result。missing_ids 不等于未提交，不自动重投。
+agent_toolbox|GET|/agent/toolbox|read|本机可用的制作工具：FFmpeg/ffprobe 路径、OCV 自带 Python 及已装库（numpy、OpenCV、Pillow 等）、Node 与 Remotion、中文字体、显卡，以及 OCV 锚定动效渲染器的命令行用法。外部剪辑或叠加精确动画时用，非执行接口。
 video_projects|GET|/agent/video-projects|read|轻量分页列出动态视频项目（新的在前）：id、名称、状态、revision、比例、镜头数、动态镜头数、时长、是否已导出；query.search 按名称或 ID 搜索，query.offset/limit（≤100）翻页。找项目优先用它，不要用 ocv_video_list（会返回全部项目的完整数据）。
-agent_budget|GET|/agent/budget|read|读取用户设定的 AI 预算：每天上限与累计上限（出图张数（总）、其中 Vibe 动效出图张数、付费动态视频镜头数、规划/改写任务数、整期制作期数），已用与剩余；null 表示不限。对 AI 通过 MCP 做的所有生成生效，不分项目。预算只能由用户在 OCV「插件与设置 → AI 预算」修改，超出时提交会被拒绝。
-agent_tts_voices|GET|/agent/tools/voices|read|单项配音可用的引擎与音色：本机 IndexTTS-2.5/Drama 3（不计费；Drama 3 必填参考音频原话）、Qwen（个人 API，按字数计费）、集群（号池积分，每开始的 200 字 0.2 积分，单次最多 20 句；音色另用 ocv_cloud_voices）。
-agent_tts_create|POST|/agent/tools/tts|generate|单项配音：不建项目，给一段文字和音色，后台合成整段 WAV，并返回实际时长和逐句起止时间，方便放进你自己的时间线（自己做视频、用户的出镜口播之间插一段解说等）。qwen、cluster 计入 AI 预算的付费配音，本机引擎不计费。分段在受理前算好，超出限制（如集群超过 20 句）直接拒绝、不收费。用 ocv_agent_tts_status 取结果。
-agent_tts_status|GET|/agent/tools/tts/{task_id}|read|单项配音的进度与结果：status（queued/running/completed/failed/cancelled/stopped/unknown/interrupted）、result{duration, file（OCV 所在电脑的路径）, bytes, sentences[{index,text,start,end}]}、error、resume_available、resume_kind。集群任务创建时绑定账号和服务地址，stopped 不代表云端已取消或未计费。
+agent_budget|GET|/agent/budget|read|读取用户设定的 AI 预算：每天上限与累计上限（出图张数（总）、其中 Vibe 动效出图张数、付费动态视频镜头数、规划/改写任务数、整期制作期数），已用与剩余；null 表示不限。对 AI 通过 MCP 做的所有生成生效，不分项目。预算只能由用户在 OCV「AI 助手 → AI 预算」修改，超出时提交会被拒绝。
+agent_tts_voices|GET|/agent/tools/voices|read|独立配音、补旁白前查音色与引擎要求。IndexTTS-2.5/Drama 3 看 component_ready 核对本机组件（缺字段或 null 表示未知；本机不计费；Drama 3 参考音原话可填，缺省本机听写）。Qwen 个人 API 按字数计费，集群按号池积分计费（每开始的 200 字计一档，单价以服务端报价及结算为准，单次最多 20 块；音色另用 ocv_cloud_voices）。
+agent_tts_create|POST|/agent/tools/tts|generate|单项配音：不建项目，给一段文字和音色，后台合成整段 WAV，并返回实际时长和逐句起止时间，方便放进你自己的时间线。qwen、cluster 计入 AI 预算的付费配音，本机引擎不计费。分段在受理前算好，超出限制（如集群超过 20 个合成块）直接拒绝、不收费。本地可按非空行传 paragraph_ids，split_clauses=true 可额外在逗号等处切块（影响连贯性）。用 ocv_agent_tts_status 取结果。
+agent_tts_status|GET|/agent/tools/tts/{task_id}|read|本机配音看 phase、queue_position、gpu_task_id、resource、done_chunks/total_chunks、last_chunk_at。逐句带原文 char_start/char_end（0 起，右端不含）、chunks 时间、可选 paragraph_id。单项配音进度与结果：status（queued/running/completed/failed/cancelled/stopped/unknown/interrupted）、result{duration, file（OCV 所在电脑的路径）, bytes, sentences[{index,text,start,end}]}、error、resume_available、resume_kind。集群任务创建时绑定账号和服务地址，stopped 不代表云端已取消或未计费。
 agent_tts_audio|GET|/agent/tools/tts/{task_id}/audio|read|下载单项配音的整段 WAV 到 MCP 缓存；不在同一台电脑时用回执里的 http_download（同一 Bearer 令牌）取回完整文件。|download
 agent_tts_cancel|POST|/agent/tools/tts/{task_id}/cancel|edit|停止自己的单项配音：本机合成连同模型进程一起停止；集群会请求取消远端任务；Qwen 在当前一段完成后停止。
-agent_tts_resume|POST|/agent/tools/tts/{task_id}/resume|generate|继续单项配音，先查状态。集群需使用原账号和原服务地址：query 只查询原单；lookup 普通继续只查找原单，查不到不代表未扣费。仅 first_submit（未发出或明确拒单）或 lookup 查找后 cluster_lookup 非空时，可征得用户同意后传 body.start_generation=true，用原请求号投递，可能首次计费。continue 表示本机重做或 Qwen 跳过已完成段落；Qwen 结果不明时仅经用户同意才可传 body.resend_unknown=true 重做，可能重复计费。
-agent_video_options|GET|/agent/tools/video/options|read|单项图生视频可用的出片方式：个人视频 API（是否已配置、协议、默认分辨率、图片是参考图还是首帧）与本地 Tela / 外部 ComfyUI 视频预设（profile_id、在哪台机器运行、takes_image 是否有图片输入）。集群 H3 暂不在单项工具里。
-agent_video_create|POST|/agent/tools/video|generate|单项图生视频：不建项目，local_path 给一张首帧图（PNG/JPG；OCV 所在电脑上的路径，或之前下载得到的 ocv://assets/<asset_id>，例如图片工作室的出图），form 填 backend、prompt、duration，可选 ratio（默认按图自动）、resolution、profile_id（comfyui 必填）。后台生成，用 ocv_agent_video_status 取结果。backend 只能是 api 或 comfyui。本地 Tela 仍用 comfyui 通道，选 ocv-h3-tela-42（默认）或 ocv-h3-tela-63，最多 14 秒。Tela 的 prompt 必须由调用方先写为 H3 六段式（subject_definitions 含 <Picture 1>、summary、retention_analysis、detailed_description 含时间轴和动作、overall_soundscape、non_diegetic_music），不接受普通动作描述，不代调付费语言接口。api 计入 AI 预算的付费动态视频 1 镜；comfyui OCV 不收费（外部 ComfyUI 服务若收费由它另计）。|upload
-agent_video_status|GET|/agent/tools/video/{task_id}|read|单项图生视频的进度与结果：status（queued/running/completed/failed/stopped/cancelled/unknown/interrupted）、result{file 本机路径, width, height, duration, bytes}、error、resume_available。
+agent_tts_resume|POST|/agent/tools/tts/{task_id}/resume|generate|继续单项配音，先查状态。新版本已完成的本地配音可用 body.retake_sentences=[{"index":2}] 单句补录（从1起，可带替换 text），另存为新任务并回传时差，不与付费重试混用。集群需使用原账号和原服务地址：query 只查询原单；lookup 普通继续只查找原单，查不到不代表未扣费。仅 first_submit（未发出或明确拒单）或 lookup 查找后 cluster_lookup 非空时，可征得用户同意后传 body.start_generation=true，用原请求号投递，可能首次计费。continue 表示本机重做或 Qwen 跳过已完成段落；Qwen 结果不明时仅经用户同意才可传 body.resend_unknown=true 重做，可能重复计费。
+agent_video_options|GET|/agent/tools/video/options|read|让画中人物表演或用原声讲话，先查预设。仅本地 Tela 需检查 h3_access（需本人确认时由用户在 AI 助手 → MiniMax H3 使用条件办理；installed 不等于 available）。单项图生视频可用的出片方式：个人视频 API（是否已配置、协议、默认分辨率、图片是参考图还是首帧）与本地 Tela / 外部 ComfyUI 视频预设（profile_id、在哪台机器运行、takes_image 是否有图片输入）。本地 Tela（runtime=tela）支持独立对口型（supports_lipsync）。tela_queue 是单项队列快照，available_slots 不是显卡并发数。集群 H3 暂不在单项工具里。
+agent_video_create|POST|/agent/tools/video|generate|单项图生视频 / 本地 Tela 独立对口型：不建项目，local_path 给一张参考图，不保证锁定首帧（PNG/JPG；OCV 所在电脑上的路径，或之前下载得到的 ocv://assets/<asset_id>，例如图片工作室的出图），form 填 backend、prompt、duration，可选 ratio（默认按图自动）、resolution、profile_id（comfyui 必填）。对口型时在 local_path 同级传 audio_path（配音路径或本人的素材 URI，1–14 秒），省略 form.duration；仅本地 Tela 可用，成片保留原配音。后台生成，用 ocv_agent_video_status 取结果。backend 只能是 api 或 comfyui。本地 Tela 仍用 comfyui 通道，选 ocv-h3-tela-42（默认）或 ocv-h3-tela-63，最多 14 秒。Tela 的 prompt 必须由调用方先写为 H3 六段式（subject_definitions 含 <Picture 1>、summary、retention_analysis、detailed_description 含时间轴和动作、overall_soundscape、non_diegetic_music），示例见 ocv_guide 的 assets，不接受普通动作描述，不代调付费语言接口。api 计入 AI 预算的付费动态视频 1 镜；comfyui OCV 不收费（外部 ComfyUI 服务若收费由它另计）。|upload
+agent_video_status|GET|/agent/tools/video/{task_id}|read|单项图生视频的进度与结果：status（queued/running/completed/failed/stopped/cancelled/unknown/interrupted）、error、resume_available。Tela 看 phase、queue_position（等待从 1 起，执行中为 0）、queue_ahead、elapsed_seconds；heartbeat_at 是存活时间，last_progress_at 是最近实际进展，均为 Unix 秒。不要凭等待时间强停、重投。result 有 file、uri、width、height、duration（成片实长）、requested_duration、fps、frame_count、recommended_trim（建议取用 start 到 end 秒）、bytes、has_audio；对口型另有 lipsync、voice_duration、audio_source=original。
 agent_video_file|GET|/agent/tools/video/{task_id}/file|read|下载单项图生视频的 MP4 到 MCP 缓存；不在同一台电脑时用回执里的 http_download（同一 Bearer 令牌）取回完整文件。|download
 agent_video_cancel|POST|/agent/tools/video/{task_id}/cancel|edit|停止单项图生视频。本机任务只移除或中断它自己，不影响其他任务；个人 API 已受理的远端任务不会撤销，仍可能计费。
 agent_video_resume|POST|/agent/tools/video/{task_id}/resume|generate|继续一条中断/停止/状态不明的单项图生视频。resume_kind=query：只查询并取回服务商已受理的原任务，不重新提交。resume_kind=first_submit：这条首次提交前就停了，继续就是第一次付费生成，取得用户同意后 body.start_generation=true（创建时已计入预算，不再重复计）。
@@ -79,7 +80,7 @@ list|GET||read|列出当前用户图文和配音任务。
 get|GET|/{job_id}|read|读取任务阶段、参数、错误与成果。
 cancel|POST|/{job_id}/cancel|edit|请求停止任务；回执不代表上游已停止。
 delete|DELETE|/{job_id}|delete|删除指定任务，需明确确认。
-resume|POST|/{job_id}/resume|generate|恢复指定任务，可能继续付费生成。
+resume|POST|/{job_id}/resume|generate|恢复指定任务，可能继续付费生成。默认不传 confirm_legacy_image_cost。遇到旧版号池原单警告（428），须先核实原单，用户明确同意可能重复扣积分后才能传 query.confirm_legacy_image_cost=true。
 advance|POST|/{job_id}/step-workflow/advance|generate|确认并推进图文/动态阶段；先审核当前成果，可能生成素材。
 subtitles|GET|/{job_id}/step-workflow/subtitles|read|读取最终字幕和时间轴。
 subtitles_save|POST|/{job_id}/step-workflow/subtitles|edit|保存阶段字幕，沿用原生同步逻辑。
@@ -271,9 +272,11 @@ image_status|GET|/projects/{identity}/image-status|read|读取图片批次与单
 ''')
 
 group('image_studio_', '/api/image-studio', '''
+options|GET|/options|read|不建项目，独立出图、参考重绘或取透明 PNG。查 available、supports_references、supports_transparency 和 example；自定义渠道保留返回的 profile_id，透明图需支持透明并设 transparent_background=true。按 billing 区分个人 API 和号池积分，配置可用不代表已核价，不拿号池报价估算个人 API。
+preflight|POST|/preflight|read|用创建图片的同一份 body 只读检查渠道、配置和参考素材，不提交、不收费。正式生成仍需预检、确认和预算检查。
 list|GET||read|读取图片工作室任务。
-create|POST||generate|创建图片工作室生成任务，可能收费。
-layer_matte|POST|/layer-matte|generate|按指定主体用 OCV ICAN Image 2.5 辅助分割；会上传指定图层的裁图，可能收费，需同意外发。用模型提供的蒙版保留源图颜色，不改正式镜头。
+create|POST||generate|先查 ocv_image_studio_options 拿示例，prepare 校验路由和参考图，确认渠道与预算后再提交。创建图片工作室生成任务，可能收费。
+layer_matte|POST|/layer-matte|generate|仅已有项目图层包可用，不能直接传任意图片。按指定主体用 OCV ICAN Image 2.5 辅助分割；会上传指定图层的裁图，可能收费，需同意外发。用模型提供的蒙版保留源图颜色，不改正式镜头。
 layer_plate_refine|POST|/layer-plate-refine|generate|用 OCV ICAN Image 2.5 修补本地图层包的底板；会上传整张去除选区后的底板，可能收费，需单独同意外发。不替换正式镜头。
 resume|POST|/{identity}/resume|generate|恢复图片工作室任务，可能收费。
 cancel|POST|/{identity}/cancel-queue|edit|取消图片工作室排队任务。

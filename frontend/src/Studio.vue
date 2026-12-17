@@ -158,7 +158,7 @@
             <span class="switch-track"><span></span></span>
           </label>
         </div>
-        <p class="cloud-pool-price-note">无需自行配置语言和图像 API；稳定版渠道仅收取 5% 服务费（该比例仅适用于稳定版）。稳定版与 ICAN 每张图片约 0.05 积分；每 1000 字文案的 LLM 消耗通常约 0.1 元，实际费用会随模型、输出长度及重试次数略有浮动。</p>
+        <p class="cloud-pool-price-note">无需自行配置语言和图像 API。稳定版按上游成本结算时，OCV 只收 5% 托管费；固定报价不再加收。ICAN 和集群服务分别计费，实际消耗以服务端报价和账单为准。</p>
         <div v-if="form.use_cloud_image_pool"><label class="stack"><span>图片生成渠道</span><IcanChannelHint :active="form.method === 'ican'"><select v-model="form.method"><option value="running">稳定版</option><option value="ican">ICAN · GPT Image 2.5</option></select></IcanChannelHint></label><CloudImageQuality :form="form" /></div>
         <div v-if="form.use_cloud_image_pool" class="cloud-pool-status" :class="cloudSession.authenticated ? 'ready' : 'warning'">
           <span v-if="cloudSession.authenticated">文本 + 图像号池已启用 · 可用积分 {{ cloudAvailableCredits }}</span>
@@ -186,6 +186,20 @@
       <div v-show="serviceTab==='tts'" class="sidebar-card service-config-card">
         <div class="sidebar-label">TTS 状态 · 配音引擎</div>
         <div id="service-tts" role="tabpanel" aria-labelledby="service-tab-tts" class="svc-panel">
+          <div v-if="linkedService==='tts' && session.user" class="svc-current qwen-setup">
+            <strong>Qwen-TTS · DashScope API Key</strong>
+            <p v-if="apiKeyStatus.qwen_tts?.configured">已配置，无需重复填写。</p>
+            <template v-else-if="apiKeyStatus.qwen_tts?.configured === false">
+              <p class="muted small">密钥只填在这里，不要发到聊天。保存不会切换当前配音引擎，也不会开始配音。</p>
+              <input v-model="linkedQwenKey" type="password" name="ocv-qwen-tts-api-secret"
+                aria-label="DashScope API Key" placeholder="DashScope API Key（sk-...）" autocomplete="new-password"
+                autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore readonly
+                :disabled="savingQwenTtsKey" @focus="unlockProtectedInput" />
+              <div class="svc-row-actions"><button class="primary-btn" type="button" :disabled="savingQwenTtsKey || !linkedQwenKey.trim()" @click="saveQwenTtsKey(linkedQwenKey)">{{ savingQwenTtsKey ? '正在保存…' : '保存 API Key' }}</button></div>
+            </template>
+            <p v-else>{{ apiKeyMessage || '正在读取配置状态…' }}</p>
+            <small v-if="qwenTtsKeyMessage" role="status">{{ qwenTtsKeyMessage }}</small>
+          </div>
           <div class="svc-current" aria-live="polite">
             <div class="svc-current-top"><span class="svc-eyebrow">当前配音引擎</span><span class="svc-scope">只读状态</span></div>
             <div class="svc-row-title"><span class="svc-current-main">{{ ttsStatusText }}</span><span class="svc-badge" :class="ttsReady ? 'ok' : startingTts ? 'muted' : 'warn'">{{ ttsReady ? '● 可用' : startingTts ? '检测中…' : '▲ 未连接' }}</span></div>
@@ -212,8 +226,7 @@
       </button>
     </div></section>
    <section v-else-if="studioPage==='agent'" class="content agent-content">
-    <article class="panel agent-hero"><div class="eyebrow">AI ASSISTANTS</div><h2>AI 助手</h2><p class="muted">让 Cindy、Claude、Codex 等 AI 助手通过 MCP 使用 OCV 制作视频。在这里管理连接、限制 AI 可以花多少，并查看 AI 做过什么。</p></article>
-    <OcvMcpEndpointPanel class="agent-connection" />
+    <OcvMcpEndpointPanel onboarding />
     <AgentBudgetSettings />
    </section>
    <section v-else-if="studioPage==='plugins'" class="content plugins-content"><section  class="plugins-page stack">
@@ -1648,7 +1661,7 @@ import DynamicTextModeSelector from './components/DynamicTextModeSelector.vue'
 import ResizableShotWorkspace from './components/ResizableShotWorkspace.vue'
 import WorkspacePanels from './components/WorkspacePanels.vue'
 import { dynamicTextModeLabel } from './dynamicTextMode'
-export default { components: { AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, IcanChannelHint, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { serviceTab:ref('overview'),apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
+export default { components: { AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, IcanChannelHint, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
 
 // 任务时间：列表里显示相对时间，悬停显示完整时间。后端时间戳为秒。
 function formatJobTime(seconds, full = false) {
@@ -1694,6 +1707,30 @@ function useWideDrawer(studio) {
 
 // 接口与服务页：分类标签（tablist）、各分类状态标记、语言账号显式保存与离开前提醒。
 function useServicesPage(workspace, studio) {
+  const serviceTab = ref('overview'), linkedService = ref(''), linkedQwenKey = ref('')
+  function followSettingsLink() {
+    const match = /^#ocv-settings=(language|images|video|tts)$/.exec(window.location.hash)
+    if (!match) return
+    // A launch link is one-shot. Never discard an editor or create a draft to configure a key.
+    window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
+    if (!['home', 'agent', 'services'].includes(studio.studioPage.value) || studio.studioDrawer.value) return
+    if (studio.studioPage.value !== 'services') studio.studioDrawer.value = '接口与服务'
+    serviceTab.value = match[1]
+    linkedService.value = match[1]
+  }
+  onMounted(() => {
+    followSettingsLink()
+    window.addEventListener('hashchange', followSettingsLink)
+  })
+  onUnmounted(() => window.removeEventListener('hashchange', followSettingsLink))
+  watch(studio.studioPage, page => {
+    if (page === 'services' || !linkedService.value) return
+    if (serviceTab.value === linkedService.value) serviceTab.value = 'overview'
+    linkedService.value = ''
+  }, { flush: 'sync' })
+  // Keep the link's transient key apart from any unsaved key on the creation page.
+  watch([linkedService, () => workspace.session.value.user?.id, () => workspace.apiKeyStatus.value.qwen_tts?.configured],
+        () => { linkedQwenKey.value = '' }, { flush: 'sync' })
   const serviceTabs = [{id:'overview',label:'服务概览'},{id:'language',label:'语言模型',panel:'service-language'},{id:'images',label:'图像接口',panel:'service-images'},{id:'video',label:'视频接口',panel:'service-video'},{id:'vibe',label:'Vibe 动效',panel:'service-vibe'},{id:'tts',label:'TTS 状态',panel:'service-tts'}]
   const serviceState = reactive({ language: null, images: null, video: null, vibe: null, tts: null })
   const TTS_READY = ['IndexTTS-2.5 在线', '集群在线', 'Qwen 已配置']
@@ -1748,7 +1785,7 @@ function useServicesPage(workspace, studio) {
     studioImagePreset.value = selection
     studio.studioPage.value = 'images'
   }
-  return { serviceTabs, serviceState, serviceMark, onServiceTabKey, setApiKeyStatus, saveLanguageAccount, saveImageConcurrency, ttsReady, closeServicesChecked, openStudioPreset, studioImagePreset }
+  return { serviceTab, linkedService, linkedQwenKey, serviceTabs, serviceState, serviceMark, onServiceTabKey, setApiKeyStatus, saveLanguageAccount, saveImageConcurrency, ttsReady, closeServicesChecked, openStudioPreset, studioImagePreset }
 }
 </script>
 <style scoped>
@@ -1757,7 +1794,7 @@ function useServicesPage(workspace, studio) {
 .service-header-actions{display:flex;gap:10px;flex-wrap:wrap}.services-page .services-nav{border-bottom:1px solid var(--border,#35423f);gap:6px;padding-bottom:14px}.services-nav button{padding:10px 18px}.services-nav button.active{background:var(--accent,#81d9bd);color:#132720;border-color:var(--accent,#81d9bd)}.live-studio .services-page .api-key-card{display:flex;flex-direction:column;gap:18px}.services-page .api-key-card>*{width:100%;min-width:0}.services-page .api-key-card>.sidebar-label,.services-page .service-config-card>.sidebar-label{font-size:16px;color:var(--text,#eef3f1)}.services-page .service-config-card{display:grid;gap:12px}.services-page .service-config-card>.muted{margin-bottom:6px}.services-nav button:focus-visible{outline:2px solid var(--accent,#81d9bd);outline-offset:2px}.service-tab-mark{margin-left:7px;font-size:10px;vertical-align:1px}.service-tab-mark.ready{color:var(--accent,#81d9bd)}.service-tab-mark.missing{color:var(--warning,#d6bc87)}.service-tab-mark.error{color:var(--danger,#ed9292)}.service-tab-mark.dirty{font-size:11px;padding:1px 6px;border-radius:99px;border:1px solid currentColor;color:var(--warning,#d6bc87);vertical-align:1px}.services-nav button.active .service-tab-mark{color:inherit}.service-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.services-page :deep(.video-model-settings),.services-page :deep(.image-profile-selector){margin:0}
 .services-page{max-width:2400px;margin:0 auto;width:100%}
 /* AI 助手 */
-.live-studio .content.agent-content{display:grid;gap:18px;max-width:1400px}.agent-hero h2{margin:4px 0 6px}.agent-hero p{margin:0}.agent-content .agent-connection{background:var(--panel,#1e2625);padding:20px;border-radius:14px}
+.live-studio .content.agent-content{display:grid;grid-template-columns:minmax(0,1fr);gap:18px;max-width:1400px}
 /* 插件与设置：宽屏两栏，外观单独一栏 */
 @media(min-width:1600px){.live-studio .content.plugins-content{max-width:2400px}.plugins-page{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"hero hero" "pref look" "plug look";gap:20px 24px;align-items:start}.plugins-page>*{margin:0!important;min-width:0}.plugins-page>.plugins-hero{grid-area:hero}.plugins-page>.creation-preference-panel{grid-area:pref}.plugins-page>.appearance-panel{grid-area:look}.plugins-page>.plugin-manager-panel{grid-area:plug}}
 

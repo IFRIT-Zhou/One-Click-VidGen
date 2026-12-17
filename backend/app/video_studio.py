@@ -521,6 +521,7 @@ def _prepare_scene_assets(path, record, pool, cancelled):
                 'image_prompt': asset['image_prompt'], 'character_ids': [],
                 'reference_image_ids': asset.get('reference_ids', []),
                 'reference_image_paths': _shot_reference_paths(path, record, asset), 'reference_binding_version': 1,
+                '_cloud_slot': f'video:{path.name}:scene:{asset["id"]}',
                 '_output_path': str(target.resolve()), '_cancel_event': cancelled}, pool)
             if cancelled.is_set():
                 raise image_control.ImageWaitStopped()
@@ -759,6 +760,8 @@ def _start_storyboard_images(path, record, configs, *, scenes_only=False):
                     return 'cancelled'
                 with LOCK:
                     shot.update(image_status='running', image_error='', image_requested_route=route)
+                    if uses_cloud_pool:
+                        pending_order = shot.setdefault('pending_image_order', uuid.uuid4().hex)
                     record['logs'].append(f'核心分镜图 {index}/{len(record["shots"])}：正在生成 {shot["id"]}')
                     save(path, record)
                 # A fixed shot ID survives re-planning. The renderer treats an
@@ -778,6 +781,8 @@ def _start_storyboard_images(path, record, configs, *, scenes_only=False):
                         'reference_image_paths': frozen_references, 'reference_binding_version': 1,
                         '_output_path': str(target.resolve()), '_cancel_event': cancelled,
                     }
+                    if uses_cloud_pool:
+                        macro['_cloud_slot'] = f'video:{path.name}:shot:{pending_order}'
                     with LOCK:
                         # Automatic input numbers belong only to this image request,
                         # not to the later video request (whose core image is 图1).
@@ -807,17 +812,20 @@ def _start_storyboard_images(path, record, configs, *, scenes_only=False):
                         _image_version(path, shot)
                         shot['image_reference_snapshot'] = reference_snapshots.make_snapshot(
                             shot['image_version'], reference_entries)
+                        shot.pop('pending_image_order', None)
                         record['logs'].append(f'核心分镜图 {index}/{len(record["shots"])}：生成完成')
                         save(path, record)
                 except Exception as exc:
                     with LOCK:
+                        if uses_cloud_pool:
+                            shot['pending_image_order'] = pending_order
                         if isinstance(exc, visual.CloudImageLoginRequired):
                             cancelled.set()
                             record['cloud_login_required'] = True
                             record['error'] = str(exc)
-                        if isinstance(exc, image_control.ImageWaitTimeout):
+                        if isinstance(exc, (visual.CloudImagePaused, image_control.ImageWaitTimeout)):
                             cancelled.set()
-                            record['error'] = str(exc)
+                            record.setdefault('error', str(exc))
                         stopped = isinstance(exc, image_control.ImageWaitStopped)
                         if stopped and not record.get('error'):
                             record['error'] = str(exc)
@@ -1019,8 +1027,8 @@ def read(path):
         record['error'] = '上次规划已中断。'
         save(path, record)
     elif record['status'] in {'image_generating', 'image_stopping'} and str(path) not in ACTIVE:
-        message = ('上次本地图片等待已中断；已完成图片保留，可切换号池或 API 后重试未完成项。'
-                   '云端任务可能仍在运行或计费，请先核对结果，避免重复付费。')
+        message = ('上次图片等待已中断，已完成图片保留。号池任务请先用原账号和原设置重试未完成项，'
+                   '有记录的会优先查原单。切换渠道或重新生成可能再次计费。')
         for item in record.get('shots', []) + record.get('scene_assets', []):
             if item.get('image_status') == 'running':
                 item.update(image_status='pending', image_error=message)

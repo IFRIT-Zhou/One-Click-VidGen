@@ -38,6 +38,13 @@ class ToolFileTests(unittest.TestCase):
         return path
 
     def test_only_the_current_users_work_folder_is_trusted(self):
+        status = self.adapter.status()
+        self.assertEqual(Path(status['agent_work_root']), self.adapter.work_root.resolve() / '1')
+        self.assertFalse(self.adapter.work_root.exists())  # connection must not create folders
+        self.assertNotIn('setup_hint', status)
+        self.assertNotIn('5% 托管费', str(status))
+        self.assertTrue(status['service_readiness']['configured']['images'])
+        _, first_owner = self.adapter.connect()
         own = self.file('agent_work/1/tools/video/vid_x/frame.png')
         other = self.file('agent_work/2/tools/video/vid_y/frame.png')
         loose = self.file('agent_work/frame.png')
@@ -45,6 +52,10 @@ class ToolFileTests(unittest.TestCase):
         self.assertFalse(self.adapter.upload_preflight(str(other))['allowed'])
         self.assertFalse(self.adapter.upload_preflight(str(loose))['allowed'])
         self.backend.user = 2  # another account signs in on the same OCV
+        self.assertEqual(Path(self.adapter.status()['agent_work_root']), self.adapter.work_root.resolve() / '2')
+        # An in-flight worker for the previous login must not borrow this folder.
+        with self.assertRaisesRegex(ValueError, '授权'):
+            self.adapter.upload_file({'local_path': str(other)}, first_owner)
         self.assertTrue(self.adapter.upload_preflight(str(other))['allowed'])
         self.assertFalse(self.adapter.upload_preflight(str(own))['allowed'])
 
@@ -60,6 +71,99 @@ class ToolFileTests(unittest.TestCase):
         self.assertTrue(self.adapter.upload_preflight(asset['uri'])['allowed'])
         self.backend.user = 2  # someone else's session cannot reuse it
         self.assertFalse(self.adapter.upload_preflight(asset['uri'])['allowed'])
+
+    def test_standalone_asset_uri_batch_long_status_and_cross_account(self):
+        outputs = {
+            'tts_' + '1' * 16: 'agent_work/1/tools/tts/{}/audio.wav',
+            'vid_' + '2' * 16: 'agent_work/1/tools/video/{}/clip.mp4',
+            '3' * 32: 'image_studio/1/{}/result.png',
+        }
+        paths = {key: self.file(name.format(key)) for key, name in outputs.items()}
+        original = self.backend.call
+
+        def call(method, path, **kwargs):
+            if path == '/api/agent/tools/video/assets/list':
+                keys = kwargs['params']['ids'].split(',')
+                return {'items': [{'task_id': key, 'status': 'completed', 'result': {'file': str(paths[key])}}
+                                  for key in keys if key in paths]}
+            if path.startswith('/api/agent/tools/tts/'):
+                return {'task_id': path.split('/')[-1], 'status': 'completed', 'phase': 'completed',
+                        'result': {'sentences': [{'text': '稿' * 500} for _ in range(55)],
+                                   'file': str(next(iter(paths.values()))), 'duration': 6.784}}
+            return original(method, path, **kwargs)
+        self.backend.call = call
+        items = self.adapter.read('ocv_agent_assets', {'query': {'ids': ','.join(paths)}})['data']['items']
+        for item in items:
+            self.assertEqual(self.adapter.upload_file({'local_path': item['result']['uri']}), paths[item['task_id']].resolve())
+        first = items[0]
+        long = self.adapter.read('ocv_agent_tts_status', {'path': {'task_id': first['task_id']}})
+        self.assertEqual(long['summary']['result']['uri'], first['result']['uri'])
+        self.assertEqual(long['summary']['result']['duration'], 6.784)
+        self.assertEqual(long['summary']['phase'], 'completed')
+        ref = first['result']['http_download']
+        with TestClient(create_http_app(create_server(self.adapter), TOKEN, self.adapter)) as client:
+            headers = {'Authorization': 'Bearer ' + TOKEN}
+            self.assertEqual(client.get(ref, headers=headers).content, paths[first['task_id']].read_bytes())
+            self.backend.user = 2
+            self.assertEqual(client.get(ref, headers=headers).status_code, 404)
+            self.backend.user = 1
+            paths[first['task_id']] = self.file('unrelated.wav')
+            self.assertEqual(client.get(ref, headers=headers).status_code, 404)
+
+    def test_long_status_and_asset_pages_keep_queue_and_trim_information(self):
+        timing = dict(duration=6.583, requested_duration=6, fps=24, frame_count=158,
+                      recommended_trim={'start': 0, 'end': 6})
+        queue = dict(status='queued', phase='waiting_gpu', queue_position=1, queue_ahead=0,
+                     elapsed_seconds=31, heartbeat_at=101, last_progress_at=92)
+        ids = ['vid_' + format(i, '016x') for i in range(50)]
+        original = self.backend.call
+        def call(method, path, **kwargs):
+            if path == '/api/agent/tools/video/assets/list':
+                rows = [{'task_id': ids[0], **queue}]
+                rows.extend({'task_id': task_id, 'status': 'completed', 'input': {'text': 'x' * 600},
+                             'result': dict(timing, file='clip.mp4')} for task_id in ids[1:])
+                return {'items': rows, 'total': len(rows), 'missing_ids': []}
+            if path.endswith(ids[0]):
+                return dict(queue, task_id=ids[0], logs=['x' * 19000])
+            return original(method, path, **kwargs)
+        self.backend.call = call
+        status = self.adapter.read('ocv_agent_video_status', {'path': {'task_id': ids[0]}})['summary']
+        batch = self.adapter.read('ocv_agent_assets', {'query': {'ids': ','.join(ids), 'limit': 50}})['summary']
+        for key, value in queue.items():
+            self.assertEqual(status[key], value)
+            self.assertEqual(batch['items'][0][key], value)
+        output = batch['items'][1]['result']
+        for key, value in timing.items():
+            self.assertEqual(output[key], value)
+        self.assertIn(ids[1], output['uri'])
+        self.assertNotIn('input', batch['items'][1])
+        self.assertEqual(batch['next_page']['offset'], len(batch['items']))
+        page = self.adapter.result(**batch['next_page'])
+        self.assertEqual(page['items'][0]['task_id'], ids[len(batch['items'])])
+
+    def test_local_retake_requires_original_timing_and_valid_indices(self):
+        adapter = Adapter('http://127.0.0.1:8010', self.folder / 'state', transport_factory=lambda: self.backend,
+                          allow_generation=True)
+        task = {'engine': 'drama3', 'status': 'completed', 'result': {'sentences': [{'index': 1}]}}
+        original = self.backend.call
+
+        def call(method, path, **kwargs):
+            return task if path.startswith('/api/agent/tools/tts/') else original(method, path, **kwargs)
+        self.backend.call = call
+        args = {'path': {'task_id': 'tts_' + '1' * 16}, 'body': {'retake_sentences': [{'index': 1}]}}
+        with self.assertRaisesRegex(ValueError, '旧任务'):
+            adapter.prepare('ocv_agent_tts_resume', args, 'new_retake')
+        task['result']['audio_sha256'] = 'a' * 64
+        plan = adapter.prepare('ocv_agent_tts_resume', args, 'new_retake')
+        self.assertEqual(plan['ai_budget']['estimate'], {})
+        self.assertIn('本机补录', plan['cost'])
+        for body in ({'retake_sentences': [{'index': 2}]}, {**args['body'], 'start_generation': True}):
+            with self.assertRaises(ValueError):
+                adapter.prepare('ocv_agent_tts_resume', {**args, 'body': body}, 'bad_retake')
+        task['engine'] = 'cluster'
+        with self.assertRaisesRegex(ValueError, '本地配音'):
+            adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertFalse(self.backend.calls)
         self.assertFalse(self.adapter.upload_preflight('ocv://assets/' + 'f' * 32)['allowed'])
 
 

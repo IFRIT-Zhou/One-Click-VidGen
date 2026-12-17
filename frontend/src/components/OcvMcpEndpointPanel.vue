@@ -1,124 +1,278 @@
 <script setup>
-// 插件与设置 · AI 制作桥 · 「给 Cindy 等 AI 客户端的 MCP 入口」。只开关现有入口进程，不改 MCP 权限逻辑。
 import { computed, onMounted, ref } from 'vue'
 import { requestJSON } from '../api'
+import AgentPromptCard from './AgentPromptCard.vue'
 
-const state = ref(null), draft = ref({ auto_start: false, port: 8021, allow_generation: false, upload_roots: [] })
-const rootsText = computed({ get: () => (draft.value.upload_roots || []).join('\n'), set: v => { draft.value.upload_roots = v.split('\n').map(s => s.trim()).filter(Boolean) } })
-const busy = ref(''), message = ref(''), error = ref('')
+defineProps({ onboarding: Boolean })
+const endpoint = '/api/ocv-mcp-endpoint'
+const state = ref(null), draft = ref({}), rootsText = ref('')
+const busy = ref(''), message = ref(''), error = ref(''), manualCopy = ref('')
+const promptFeedback = ref(null), permissionsSaved = ref(false)
+const web = ref(false), registered = ref(null), restartNeeded = ref(false)
 const running = computed(() => !!state.value?.running)
 const otherEntries = computed(() => (state.value?.entries || []).filter(e => e.port !== state.value?.settings?.port))
 const current = computed(() => (state.value?.entries || []).find(e => e.port === state.value?.settings?.port))
-const dirty = computed(() => state.value && JSON.stringify(draft.value) !== JSON.stringify(state.value.settings))
 const local = computed(() => state.value?.local_client)
 const locked = computed(() => !state.value?.local_mode || !state.value?.installed)
-const json = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) })
+const settings = computed(() => ({ ...draft.value, upload_roots: rootsText.value.split('\n').map(s => s.trim()).filter(Boolean) }))
+const dirty = computed(() => state.value && JSON.stringify(settings.value) !== JSON.stringify(state.value.settings))
+const blocked = computed(() => locked.value || !!busy.value || dirty.value)
+const changedPermissions = computed(() => state.value && (draft.value.allow_generation !== state.value.settings.allow_generation ||
+  JSON.stringify(settings.value.upload_roots) !== JSON.stringify(state.value.settings.upload_roots)))
+const changedWeb = computed(() => state.value && (draft.value.auto_start !== state.value.settings.auto_start || draft.value.port !== state.value.settings.port))
+const saveLabel = computed(() => changedWeb.value ? (changedPermissions.value ? '保存权限和网址设置' : '保存网址设置') : '保存权限')
+const needsRestart = computed(() => running.value && (restartNeeded.value ||
+  (current.value && current.value.allow_generation !== state.value.settings.allow_generation)))
+const setupCommand = computed(() => 'powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\\setup_ocv_mcp.ps1' + (web.value ? ' -NoRegister' : ''))
+const statusText = { registered: '已登记', already_registered: '已登记过', not_installed: '未检测到', skipped: '已跳过', failed: '登记失败' }
+const json = () => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
 
-function accept(result) { state.value = result; draft.value = { ...result.settings, upload_roots: [...(result.settings.upload_roots || [])] } }
+function jump(id) {
+  const target = document.getElementById(id)
+  target?.focus({ preventScroll: true })
+  target?.scrollIntoView({ block: 'start' })
+}
+function resetFeedback() {
+  message.value = ''; error.value = ''; manualCopy.value = ''
+  promptFeedback.value = null
+  permissionsSaved.value = false
+}
+function chooseRoute(byUrl) {
+  web.value = byUrl
+  resetFeedback()
+}
+function accept(result) {
+  state.value = result
+  draft.value = { ...result.settings }
+  rootsText.value = (result.settings.upload_roots || []).join('\n')
+  if (!result.running) restartNeeded.value = false
+}
 async function act(kind, fn) {
-  busy.value = kind; message.value = ''; error.value = ''
+  if (busy.value) return
+  busy.value = kind
+  resetFeedback()
   try { await fn() } catch (e) { error.value = e.message } finally { busy.value = '' }
 }
-const refresh = () => act('read', async () => accept(await requestJSON('/api/ocv-mcp-endpoint')))
+const refresh = () => act('read', async () => accept(await requestJSON(endpoint)))
 const save = () => act('save', async () => {
-  const portChanged = running.value && draft.value.port !== state.value.settings.port
-  accept(await requestJSON('/api/ocv-mcp-endpoint', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft.value) }))
-  message.value = '已保存。本机 AI 工具在新对话里生效' + (portChanged || running.value ? '；网址入口要点「重启入口」后生效。' : '。')
+  const permissions = changedPermissions.value
+  if (!Number.isInteger(draft.value.port) || draft.value.port < 1024 || draft.value.port > 65535) {
+    error.value = '请在「网址连接」中填写 1024 到 65535 之间的整数端口。'
+    return
+  }
+  accept(await requestJSON(endpoint, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings.value) }))
+  if (permissions && running.value) restartNeeded.value = true
+  permissionsSaved.value = permissions
+  message.value = permissions ? '已保存。请重启 AI 工具或重新连接，再检查实际权限。' : '网址设置已保存。'
 })
-const start = () => act('start', async () => { accept(await requestJSON('/api/ocv-mcp-endpoint/start', json())); message.value = '入口已开启。Cindy 里重新连接或新开对话即可使用。' })
-const stop = () => act('stop', async () => { accept(await requestJSON('/api/ocv-mcp-endpoint/stop', json())); message.value = '入口已关闭；正在进行的 AI 操作会断开，已提交的生成任务不受影响。' })
-const restart = () => act('start', async () => { await requestJSON('/api/ocv-mcp-endpoint/stop', json()); accept(await requestJSON('/api/ocv-mcp-endpoint/start', json())); message.value = '入口已按新设置重启。' })
-const copy = () => act('copy', async () => {
-  const info = await requestJSON('/api/ocv-mcp-endpoint/connection-info', json())
-  const text = `地址（Streamable HTTP）：${info.url}\n请求头：${info.header}: ${info.value}`
-  try { await navigator.clipboard.writeText(text); message.value = '已复制地址和令牌，粘贴到 Cindy 的 MCP 设置里。令牌等同于本机 OCV 的操作权限，不要发给别人。' }
-  catch { error.value = '浏览器不允许写入剪贴板，请改用桌面浏览器或手动打开 runtime/ocv_mcp/http-token.txt。' }
+const start = (restart = false) => act('start', async () => {
+  // 若重启的第二步失败，仍显示已停止的真实状态，并允许再次开启。
+  if (restart) accept(await requestJSON(endpoint + '/stop', json()))
+  accept(await requestJSON(endpoint + '/start', json()))
+  if (running.value) message.value = restart ? '网址入口已重启，请在客户端重新连接。' : '入口已开启，请在客户端填写连接信息。'
+  else error.value = '尚未确认网址入口已运行，请刷新状态。'
 })
-const registered = ref(null)
-const statusText = { registered: '已登记', already_registered: '已登记过', not_installed: '未安装', skipped: '跳过', failed: '失败' }
+const stop = () => act('stop', async () => {
+  accept(await requestJSON(endpoint + '/stop', json()))
+  if (!running.value) message.value = '网址入口已关闭。已提交的生成任务不受影响。'
+  else error.value = '网址入口仍在运行，请刷新状态。'
+})
 const registerClients = () => act('register', async () => {
-  registered.value = await requestJSON('/api/ocv-mcp-endpoint/register-clients', json())
-  message.value = registered.value.next_step
+  registered.value = null
+  registered.value = await requestJSON(endpoint + '/register-clients', json())
 })
-const copyLocal = (key, label) => act('copy', async () => {
-  try { await navigator.clipboard.writeText(local.value[key]); message.value = `已复制${label}。` }
-  catch { error.value = '浏览器不允许写入剪贴板，请改用桌面浏览器。' }
+const copyConfig = (text, tip) => act('copy', async () => {
+  try { await navigator.clipboard.writeText(text); message.value = tip }
+  catch { error.value = '复制失败，请手动选中下方内容复制。'; manualCopy.value = text }
+})
+// 同一个剪贴板只保留一处反馈，避免复制令牌后另一张卡还提示把内容发给 AI。
+const copyPrompt = text => act('prompt', async () => {
+  try { await navigator.clipboard.writeText(text); promptFeedback.value = { text } }
+  catch { promptFeedback.value = { text, failed: true } }
+})
+// 只在明确点击后读取凭据。不要把令牌放进响应式数据、页面或剪贴板失败提示。
+const copyWeb = (part) => act('credentials', async () => {
+  const info = await requestJSON(endpoint + '/connection-info', json())
+  const combined = part === 'all'
+  try {
+    await navigator.clipboard.writeText(combined ? `地址（Streamable HTTP）：${info.url}\n请求头：${info.header}: ${info.value}` : info.value)
+    message.value = combined ? '已复制地址和请求头。仅用于客户端设置，不要粘贴到对话。' : '已复制含 Bearer 前缀的值。只粘贴到 Authorization 的值栏，不要发到对话里。'
+  } catch { error.value = '复制失败，请允许浏览器写入剪贴板再试。' }
 })
 onMounted(refresh)
 </script>
 
 <template>
-  <section class="mcp-entry" aria-label="AI 客户端 MCP 入口">
-    <header>
-      <div><strong>AI 客户端连接（MCP）</strong><p>让 AI 助手直接读取和操作 OCV。OCV 没开时，AI 会自己把它启动起来。</p></div>
-      <span class="mcp-badge" :class="{ on: running }">{{ !state ? '读取中…' : running ? '● 运行中 · 端口 ' + state.settings.port : '○ 未开启' }}</span>
+  <section class="mcp-entry" aria-label="连接 AI 助手">
+    <header v-if="onboarding" class="ai-heading">
+      <div>
+        <h1>AI 助手</h1>
+        <p>在你常用的 AI 对话里提需求，让 OCV 补一段素材，或从文案开始做整片。</p>
+      </div>
+      <nav aria-label="AI 助手快捷入口">
+          <button type="button" @click="jump('agent-permissions')">AI 权限<template v-if="!locked">{{ state.settings.allow_generation ? ' · 允许生成' : ' · 未开放生成' }}</template></button>
+        <button type="button" @click="jump('agent-budget')">AI 预算</button>
+        <button type="button" @click="jump('agent-activity')">操作记录</button>
+      </nav>
     </header>
-    <template v-if="state">
-      <p v-if="!state.local_mode" class="mcp-warn">当前是账号登录模式，入口会以本机用户身份操作 OCV，所以不提供此功能。</p>
-      <p v-else-if="!state.installed" class="mcp-warn">还没有安装 MCP 运行环境：请在 OCV 根目录运行 <code>tools/setup_ocv_mcp.ps1</code>，完成后点「刷新」。</p>
-      <div v-if="local" class="mcp-block">
-        <strong>本机 AI 工具（Claude Code、Codex、Cursor 等）· 推荐</strong>
-        <p class="mcp-note">安装时已自动登记到本机检测到的 AI 工具；之后新装的 AI 工具点「登记到本机 AI 工具」即可。AI 用到 OCV 时自己运行连接程序，不在后台常驻。</p>
-        <div class="mcp-actions">
-          <button type="button" class="primary" :disabled="locked || !!busy" @click="registerClients">{{ busy === 'register' ? '登记中…' : '登记到本机 AI 工具' }}</button>
-          <button type="button" :disabled="locked || !!busy" @click="copyLocal('claude_code', ' Claude Code 命令（在终端里运行一次）')">复制 Claude Code 命令</button>
-          <button type="button" :disabled="locked || !!busy" @click="copyLocal('codex', ' Codex 配置（粘贴到 ~/.codex/config.toml 末尾）')">复制 Codex 配置</button>
-          <button type="button" :disabled="locked || !!busy" @click="copyLocal('json', '通用配置（mcpServers JSON，适用于 Cursor 等）')">复制通用配置</button>
+
+    <div class="mcp-connect" :class="{ guided: onboarding }">
+      <article class="connection-card">
+        <div class="mcp-row">
+          <h2><span v-if="onboarding" class="step">01</span>连接我的 AI</h2>
+          <button type="button" class="quiet" :disabled="!!busy || !!dirty" @click="refresh">{{ busy === 'read' ? '读取中…' : '刷新状态' }}</button>
         </div>
-        <ul v-if="registered" class="mcp-note mcp-reg">
-          <li v-for="row in registered.clients" :key="row.client">{{ row.client }}：{{ statusText[row.status] || row.status }}<template v-if="row.reason">（{{ row.reason }}）</template></li>
-        </ul>
-      </div>
-      <div class="mcp-block">
-        <strong>AI 权限（两种连接方式共用）</strong>
-        <div class="mcp-fields">
-          <label class="mcp-check"><input v-model="draft.allow_generation" type="checkbox" :disabled="locked || !!busy"> 允许 AI 提交生成（可能扣费，受「AI 预算」限制）</label>
+        <div class="route-picker" role="group" aria-label="选择 AI 连接方式">
+          <button type="button" :aria-pressed="!web" :disabled="!!busy" @click="chooseRoute(false)">
+            <strong>本机直连</strong><small>Codex、Claude、Cursor</small>
+          </button>
+          <button type="button" :aria-pressed="web" :disabled="!!busy" @click="chooseRoute(true)">
+            <strong>网址连接</strong><small>Cindy 等{{ running ? ' · 入口已开启' : '' }}</small>
+          </button>
         </div>
-        <label class="mcp-roots">允许 AI 上传素材的文件夹 <small>每行一个完整路径，例如 D:\下载；AI 只能上传这些文件夹里的图片、音频、视频、字幕。</small>
-          <textarea v-model="rootsText" rows="3" :disabled="locked || !!busy" placeholder="不填则 AI 不能上传本地文件"></textarea></label>
-        <p class="mcp-note">不开「允许生成」时，AI 只能读取和编辑，不能出图、出视频。删除始终不开放。</p>
-      </div>
-      <div class="mcp-block">
-        <strong>网址入口（Cindy 等只支持填网址的 AI）</strong>
-        <p class="mcp-note">入口随 OCV 开关：勾选「随 OCV 自动开启」后，打开 OCV 时入口跟着开，关闭 OCV 后约 10 秒入口自动关闭。端口要和 Cindy 里填的地址一致。</p>
-        <p class="mcp-note">忘记开 OCV 时：在 Cindy 里让 AI 在 OCV 根目录运行 <code>runtime\ocv_mcp\Scripts\python.exe plugins\codex_bridge\mcp_server.py --start-app</code>（后台无窗口启动，已开着则什么都不做），入口会随 OCV 开启。</p>
-        <div class="mcp-fields">
-          <label class="mcp-check"><input v-model="draft.auto_start" type="checkbox" :disabled="locked || !!busy"> 随 OCV 自动开启</label>
-          <label>端口 <input v-model.number="draft.port" type="number" min="1024" max="65535" :disabled="locked || !!busy"></label>
-        </div>
-      </div>
-      <div class="mcp-actions">
-        <button v-if="dirty" type="button" class="primary" :disabled="locked || !!busy" @click="save">{{ busy === 'save' ? '保存中…' : '保存设置' }}</button>
-        <button v-if="!running" type="button" :disabled="locked || !!busy || dirty" @click="start">{{ busy === 'start' ? '开启中…' : '开启入口' }}</button>
-        <template v-else>
-          <button type="button" :disabled="locked || !!busy || dirty" @click="restart">{{ busy === 'start' ? '重启中…' : '重启入口' }}</button>
-          <button type="button" :disabled="locked || !!busy" @click="stop">{{ busy === 'stop' ? '关闭中…' : '关闭入口' }}</button>
+        <template v-if="state">
+          <p v-if="!state.local_mode" class="warn">当前为账号登录模式。连接程序会以本机用户身份操作 OCV，只能在本机免登录模式下设置。</p>
+          <template v-else-if="!state.installed">
+            <p class="warn">这台电脑还缺少 AI 连接组件。请在 OCV 安装文件夹内打开终端，运行下面的安装命令，完成后点「刷新状态」。</p>
+            <p v-if="!web">命令也会把 OCV 登记到检测到的本机 AI 工具中。</p>
+            <div><button type="button" :disabled="!!busy" @click="copyConfig(setupCommand, '已复制，请在 OCV 安装文件夹的终端中运行。')">复制安装命令</button></div>
+            <code>{{ setupCommand }}</code>
+          </template>
+          <template v-else-if="!web">
+            <p>适用于同一台电脑上的 Codex、Claude Code、Claude 桌面版和 Cursor。<strong>不用开启网址入口。</strong>已接入过？可直接检查连接。</p>
+            <div>
+              <button class="primary register-clients" type="button" :disabled="blocked" @click="registerClients">{{ busy === 'register' ? '正在登记…' : '登记到本机 AI 工具' }}</button>
+              <p class="caption">会给检测到的所有上述工具添加 OCV，不覆盖同名配置。{{ state.settings.allow_generation ? '当前已允许 AI 提交生成，可能产生费用。' : '未开放生成时，AI 仍可读取和编辑项目。' }}</p>
+            </div>
+            <div v-if="registered" class="reg-results" role="status">
+              <strong>本次登记结果 · 还需在 AI 里验证</strong>
+              <ul>
+                <li v-for="row in registered.clients" :key="row.client" :class="{ warn: row.differs || row.unverified || ['failed','skipped'].includes(row.status) }">
+                  {{ row.client }}：{{ row.differs ? '原配置不同，未覆盖' : row.unverified ? '已有配置，尚未核实' : statusText[row.status] || row.status }}
+                  <span v-if="row.reason">（{{ row.reason }}）</span>
+                </li>
+              </ul>
+              <p>已登记的工具请新开对话检查。如未检测到，请先安装并打开一次 AI 工具，或在下方手动设置。</p>
+            </div>
+            <details v-if="local">
+              <summary>只想连接一个工具？手动配置</summary>
+              <p>只选一项，先检查是否已有 ocv，避免重复添加。Claude Code 在终端执行；Codex 合并到 ~/.codex/config.toml；其他工具合并到 MCP 配置，不要覆盖原文件。</p>
+              <div class="mcp-actions">
+                <button type="button" :disabled="!!busy || !local.claude_code" @click="copyConfig(local.claude_code, '已复制 Claude Code 命令。')">复制 Claude Code 命令</button>
+                <button type="button" :disabled="!!busy || !local.codex" @click="copyConfig(local.codex, '已复制 Codex 配置。')">复制 Codex 配置</button>
+                <button type="button" :disabled="!!busy || !local.json" @click="copyConfig(local.json, '已复制通用配置。')">复制通用配置</button>
+              </div>
+            </details>
+          </template>
+          <template v-else>
+            <div class="mcp-row">
+              <strong :class="{ ok: running }">网址入口{{ running ? '已开启 · 端口 ' + state.settings.port : '未开启' }}</strong>
+              <div class="mcp-actions">
+                <button v-if="!running" class="primary" type="button" :disabled="blocked" @click="start()">{{ busy === 'start' ? '开启中…' : '开启入口' }}</button>
+                <template v-else>
+                  <button type="button" :disabled="blocked" @click="start(true)">{{ busy === 'start' ? '重启中…' : '重启入口' }}</button>
+                  <button type="button" :disabled="blocked" @click="stop">{{ busy === 'stop' ? '关闭中…' : '关闭入口' }}</button>
+                </template>
+              </div>
+            </div>
+            <p>保持 OCV 打开。在同一台电脑的 Cindy 里添加 MCP 服务，选择 <strong>Streamable HTTP</strong>，分两次复制并填写：</p>
+            <div class="web-fields">
+              <div class="mcp-row"><span>地址</span><button type="button" :disabled="blocked" @click="copyConfig('http://127.0.0.1:' + state.settings.port + '/mcp', '已复制，请粘贴到客户端的网址栏。')">复制地址</button></div>
+              <div class="mcp-row"><span>请求头名称：<code>Authorization</code></span><button type="button" :disabled="blocked" @click="copyWeb('header')">复制请求头的值</button></div>
+            </div>
+            <p class="warn">请求头含操作 OCV 的令牌，只能贴到可信客户端的设置里。不要发到聊天或分享给别人。</p>
+            <details>
+              <summary>自动开启、端口与完整连接信息</summary>
+              <div class="mcp-actions">
+                <label><input type="checkbox" v-model="draft.auto_start" :disabled="!!busy"> 随 OCV 自动开启</label>
+                <label>端口 <input type="number" min="1024" max="65535" v-model.number="draft.port" :disabled="!!busy || running"></label>
+              </div>
+              <p>修改端口前先关闭入口，保存后重新开启并更新客户端地址。关闭 OCV 后入口也会关闭。</p>
+              <button type="button" :disabled="blocked" @click="copyWeb('all')">复制连接地址和令牌</button>
+            </details>
+          </template>
+          <p v-if="otherEntries.length" class="warn">其他端口也有网址入口在运行：{{ otherEntries.map(e => e.port).join('、') }}。这里的开关不管理它们。</p>
+          <p v-if="state.error" class="warn">{{ state.error }}</p>
+          <p v-if="needsRestart" class="warn">运行中的网址入口仍在用旧权限。请在「网址连接」里点「重启入口」。</p>
+          <div v-if="dirty" class="mcp-actions">
+            <button v-if="changedWeb" type="button" class="primary" :disabled="locked || !!busy" @click="save">{{ saveLabel }}</button>
+            <button v-else type="button" @click="jump('agent-permissions')">前往保存 AI 权限</button>
+            <button type="button" :disabled="!!busy" @click="accept(state); resetFeedback()">放弃修改</button>
+            <span>设置尚未保存，请先保存或放弃修改。</span>
+          </div>
         </template>
-        <button type="button" :disabled="locked || !!busy" @click="copy">复制连接地址和令牌</button>
-        <button type="button" class="mcp-link" :disabled="!!busy" @click="refresh">刷新</button>
+        <p v-if="error" class="warn" role="alert">{{ error }}</p>
+        <pre v-if="manualCopy">{{ manualCopy }}</pre>
+        <p v-if="message" class="ok" role="status">{{ message }}</p>
+      </article>
+
+      <AgentPromptCard v-if="onboarding" check :web="web" :busy="!!busy" :feedback="promptFeedback" @copy="copyPrompt" />
+    </div>
+    <AgentPromptCard v-if="onboarding" :busy="!!busy" :feedback="promptFeedback" @copy="copyPrompt" @clear="promptFeedback = null" />
+
+    <article id="agent-permissions" class="permissions" tabindex="-1">
+      <div class="mcp-row">
+        <h2>AI 权限</h2>
+        <span>本机直连和网址连接共用 · 不影响手动制作</span>
       </div>
-      <p v-if="running && current && current.allow_generation !== state.settings.allow_generation" class="mcp-warn">正在运行的入口{{ current.allow_generation ? '允许' : '不允许' }}生成，和设置不一致；点「重启入口」生效。</p>
-      <p v-if="otherEntries.length" class="mcp-note">本机还有其他端口的入口在运行：{{ otherEntries.map(e => e.port).join('、') }}（可能是之前手动开的，不受这里管理）。</p>
-      <p v-if="state.error" class="mcp-warn">{{ state.error }}</p>
-    </template>
-    <p v-if="message" class="mcp-ok" role="status">{{ message }}</p>
-    <p v-if="error" class="mcp-warn" role="alert">{{ error }}</p>
+      <template v-if="state">
+        <label class="check-generation"><input type="checkbox" v-model="draft.allow_generation" :disabled="locked || !!busy" @change="resetFeedback">
+          <strong>允许 AI 提交生成（可能产生费用）</strong>
+        </label>
+        <p>只检查连接，不用勾选。关闭时仍可读取和编辑，不能提交生成。开启前建议先设好{{ onboarding ? '下方的' : '「AI 助手」页的' }}预算；这里不开放删除。</p>
+        <label class="roots">允许 AI 从哪些文件夹上传素材？
+          <small>可选。每行填一个已存在的文件夹完整路径，最多 8 个。只授权专用素材文件夹，不要填整个磁盘。不填仍可复用 OCV 里已有的素材。</small>
+          <textarea v-model="rootsText" rows="2" :disabled="locked || !!busy" placeholder="例如 D:\视频素材\本期" @input="resetFeedback"></textarea>
+        </label>
+        <div class="mcp-actions">
+          <button type="button" class="primary" :disabled="locked || !!busy || !changedPermissions" @click="save">{{ busy === 'save' ? '保存中…' : changedPermissions ? saveLabel : '保存权限' }}</button>
+          <span>保存后重启 AI 工具；使用网址连接时还需重启入口。</span>
+        </div>
+        <p v-if="permissionsSaved" class="ok" role="status">{{ message }}</p>
+        <p v-if="error && dirty" class="warn" role="alert">{{ error }}</p>
+        <p v-if="needsRestart" class="warn">请重启网址入口，让新权限生效。</p>
+      </template>
+      <p v-else>{{ error ? '未能读取权限，请回到上方刷新状态。' : '读取权限中…' }}</p>
+    </article>
   </section>
 </template>
 
 <style scoped>
-.mcp-entry{display:grid;gap:10px;padding:14px 16px;border:1px solid var(--border,#35423f);border-radius:12px}
-.mcp-entry header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
-.mcp-entry header p,.mcp-note{margin:4px 0 0;font-size:13px;color:var(--muted,#aab8b3);line-height:1.6}
-.mcp-badge{font-size:12px;padding:3px 10px;border-radius:999px;border:1px solid var(--border,#35423f);color:var(--muted,#aab8b3);white-space:nowrap}
-.mcp-badge.on{color:var(--accent,#81d9bd);border-color:var(--accent,#81d9bd)}
-.mcp-fields{display:flex;gap:10px 20px;flex-wrap:wrap;align-items:center;font-size:13px}
-.mcp-fields label{display:flex;align-items:center;gap:8px}.mcp-fields input[type=number]{width:96px}
-.mcp-check{cursor:pointer}
-.mcp-roots{display:grid;gap:6px;font-size:13px}.mcp-roots small{color:var(--muted,#aab8b3)}.mcp-roots textarea{width:100%;box-sizing:border-box;font:inherit;font-size:12px}
-.mcp-actions{display:flex;gap:8px;flex-wrap:wrap}
-.mcp-reg{margin:0;padding-left:18px}.mcp-block{display:grid;gap:8px;padding-top:10px;border-top:1px solid var(--border,#35423f)}.mcp-block>strong{font-size:13px}.mcp-block .mcp-note{margin:0}
-.mcp-entry .mcp-link{background:none;border:0;color:var(--muted,#aab8b3);text-decoration:underline}
-.mcp-warn{margin:0;font-size:13px;color:var(--warning,#e6ba62)}.mcp-ok{margin:0;font-size:13px;color:var(--accent,#81d9bd)}
-code{font-size:12px}
+.mcp-entry{--edge:var(--border,#35423f);display:grid;gap:18px;grid-template-columns:minmax(0,1fr);min-width:0;overflow-wrap:anywhere;font-size:13px;color:var(--text);container-type:inline-size}
+.ai-heading,.mcp-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+.ai-heading h1{font-size:24px;margin:0 0 5px;letter-spacing:-.02em}
+.mcp-entry nav,.mcp-actions,.mcp-entry label{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.mcp-entry article{padding:20px;border-radius:14px;background:var(--panel);border:1px solid var(--edge);min-width:0;display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:12px;scroll-margin-top:18px}
+.mcp-entry :deep(h2){display:flex;align-items:center;gap:10px;font-size:17px;line-height:1.5;margin:0}
+.mcp-entry :deep(.step){display:inline-grid;place-items:center;min-width:28px;height:27px;background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);border-radius:8px;font-size:13px;font-weight:700}
+.mcp-entry :deep(p){margin:0;color:var(--muted);font-size:13px;line-height:1.7}
+.mcp-entry :deep(strong){color:var(--text)}
+.mcp-entry :deep(button){background:var(--bg-2,var(--panel));border:1px solid var(--edge);border-radius:8px;font-size:13px;font-weight:500;color:var(--text);cursor:pointer;padding:8px 13px;height:auto;min-height:34px;line-height:1.4;white-space:normal}
+.mcp-entry :deep(button:hover:not(:disabled)){border-color:var(--accent)}
+.mcp-entry :deep(button:focus-visible),.mcp-entry :deep(summary:focus-visible){outline:2px solid var(--accent);outline-offset:3px}
+.mcp-entry :deep(button:disabled){opacity:.5;cursor:default}
+.mcp-entry button.primary{background:var(--accent);color:var(--ocv-on-accent,#122720);border-color:transparent;font-weight:650}
+.mcp-entry button.primary:hover:not(:disabled){filter:brightness(1.08)}
+.mcp-entry button.quiet{color:var(--muted);border:0;background:none;padding:0;min-height:0}
+.mcp-entry :deep(summary){font-size:13px;color:var(--accent);cursor:pointer}
+.mcp-entry :deep(details[open]>:not(summary)){margin-top:10px}
+.mcp-connect{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:18px}
+.route-picker{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.route-picker button{text-align:left;display:grid;gap:2px;padding:10px 12px}
+.route-picker button[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 9%,var(--panel));border-color:var(--accent)}
+.route-picker [aria-pressed=true] strong{color:var(--accent)}
+.mcp-entry small,.mcp-actions span,.permissions .mcp-row span,.mcp-entry .caption{color:var(--muted);font-size:12px;line-height:1.6}
+.mcp-entry .caption{margin-top:6px}
+.reg-results,.web-fields{display:grid;gap:8px;background:var(--bg);padding:12px;border-radius:10px}
+.reg-results ul{margin:0;padding-left:18px;line-height:1.7}
+.mcp-entry .ok{color:var(--accent)}
+.mcp-entry .warn{color:var(--warning)}
+.mcp-entry pre,.mcp-entry code{white-space:pre-wrap;word-break:break-all;user-select:text;font-size:12px}
+.mcp-entry input[type=number]{width:96px}
+.mcp-entry input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:var(--accent)}
+.mcp-entry label{color:var(--text);font-size:13px}
+.mcp-entry .roots{display:grid;gap:6px;border-top:1px solid var(--edge);padding-top:14px}
+.roots textarea{width:100%;box-sizing:border-box;font:inherit;resize:vertical;min-height:68px}
+@container (min-width:820px){.mcp-connect.guided{grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);align-items:stretch}}
+@container (max-width:460px){.mcp-entry article{padding:15px}.route-picker button{padding:8px}.mcp-entry .mcp-row{gap:6px}.web-fields .mcp-row{display:grid}}
 </style>

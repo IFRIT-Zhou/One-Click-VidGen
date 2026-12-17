@@ -14,7 +14,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 import requests
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from .auth import require_user
@@ -165,7 +165,29 @@ def _rh_preset_config(item: dict, preset: str) -> dict:
             '_rh_origin': origin}
 
 
-def config_for(user: int, data: ImageRequest):
+def _preview_default_configs():
+    """Mirror the implicit route without reloading .env into the running application."""
+    import module4_video_render as visual
+    env = dict(os.environ)
+    if env.get('USE_CLOUD_IMAGE_POOL', '').strip().lower() in {'1', 'true', 'yes', 'on'}:
+        raise ValueError('默认渠道指向号池。请明确选择 provider=pool 或个人配置 profile_id')
+    path = visual.PROJECT_ROOT / '.env'
+    if path.is_file() and env.get('OCV_IMAGE_PROFILE_ACTIVE', '').strip() != '1':
+        visual._apply_image_env(env, path)
+    try:
+        configs = visual._personal_provider_configs(env, portrait=False)
+    except (RuntimeError, ValueError) as exc:
+        raise ValueError('未配置可用的默认个人图像接口，请从 ocv_image_studio_options 选择 profile_id') from exc
+    base = visual._runninghub_base(env)
+    for config in configs:
+        if config.get('protocol') != 'openai_sync':
+            if not config['endpoint'].startswith(('http://', 'https://')):
+                config['endpoint'] = base + 'openapi/v2/' + config['endpoint'].lstrip('/')
+            config['query_url'] = config.get('query_url') or base + 'openapi/v2/query'
+    return configs
+
+
+def config_for(user: int, data: ImageRequest, *, preview=False):
     import module4_video_render as visual
     client = None
     rh_preset = data.rh_model in RH_STUDIO_MODELS
@@ -175,13 +197,22 @@ def config_for(user: int, data: ImageRequest):
         if data.provider != 'custom' or data.method != 'running':
             raise ValueError('该模型只使用个人 RunningHub API，不使用号池或 ICAN')
         if not data.profile_id:
-            raise ValueError('请选择已保存的 RunningHub 官方图像配置；不会自动借用默认渠道的密钥')
+            raise ValueError('请选择已保存的 RunningHub 官方图像配置 profile_id；不会自动借用默认渠道的密钥')
         if len(data.prompt.strip()) < 2:
             raise ValueError('RH 图片模型的提示词至少需要 2 个字符')
     if data.provider == 'pool':
         from .cloud_client import cloud_client_for
         client = cloud_client_for(user)
-        runtime = client.image_pool_runtime()
+        if preview:
+            # No token refresh, quota request or provider access during a read.
+            session = client.session_snapshot()
+            if not session.get('configured') or not session.get('authenticated'):
+                raise ValueError('使用号池需要先在 OCV 登录云端账户并配置云端地址')
+            account = session.get('user') or {}
+            runtime = dict(base_url=session['base_url'], access_token='', refresh_token='',
+                           cloud_user_id=account.get('id') or account.get('email') or '')
+        else:
+            runtime = client.image_pool_runtime()
         base = runtime['base_url'].rstrip('/')
         config = dict(endpoint=base+'/image-pool/generate', query_url=base+'/image-pool/query',
                       upload_url=base+'/image-pool/media/upload',
@@ -198,7 +229,7 @@ def config_for(user: int, data: ImageRequest):
             config = dict(configs[0])
             config['profile_name'] = snapshot.get('name') or ''
         else:
-            configs = visual._provider_configs()
+            configs = _preview_default_configs() if preview else visual._provider_configs()
             if not configs:
                 raise ValueError('请先在接口与服务中保存图像 API 配置')
             config = dict(configs[0])
@@ -223,6 +254,84 @@ def config_for(user: int, data: ImageRequest):
                 candidates.append(candidate)
         config['_studio_configs'] = candidates
     return config, client
+
+
+def _route_summary(user: int, data: ImageRequest) -> dict:
+    """Only an allowlisted public summary participates in MCP prepare/commit."""
+    from .vibe_image_route import fingerprint
+    if not data.prompt.strip():
+        raise ValueError('请填写提示词')
+    if data.provider == 'pool' and data.profile_id:
+        raise ValueError('号池不使用个人 profile_id；自定义图像配置请用 provider=custom')
+    if data.provider == 'custom' and data.method != 'running':
+        raise ValueError('method=ican 仅限 provider=pool；个人配置请省略 method')
+    if data.profile_id is not None and not data.profile_id.strip():
+        raise ValueError('profile_id 不能为空；请传入完整配置编号，或省略此字段使用默认图像接口')
+    config, _ = config_for(user, data, preview=True)
+    if data.references and config.get('reference_images') is False:
+        raise ValueError('所选图像配置未启用参考图能力')
+    pool = data.provider == 'pool'
+    ican = pool and data.method == 'ican'
+    flare = data.rh_model == 'flare_2_6'
+    key = fingerprint(config)
+    if pool:
+        key = hashlib.sha256(f"{key}:{config.get('cloud_user_id', '')}".encode()).hexdigest()
+    return dict(available=True, route_key=key, provider=data.provider, method=data.method,
+                profile_id=data.profile_id, rh_model=data.rh_model,
+                model=config.get('model') or ('gpt-image-2.5' if ican else ''),
+                supports_references=config.get('reference_images') is not False,
+                supports_transparency=data.rh_model in RH_STUDIO_MODELS,
+                resolution=None if ican or flare else config['resolution'],
+                size=data.size if ican else FLARE_SIZES[data.ratio] if flare else None,
+                billing='号池积分' if pool else '个人图像 API，按服务商计费')
+
+
+@router.get('/options')
+def image_options(request: Request, offset: int = Query(0, ge=0), limit: int = Query(16, ge=1, le=16)):
+    from .image_profiles import list_profiles
+    user = int(require_user(request)['id'])
+    routes = []
+
+    def add(label: str, **selection):
+        example = dict(prompt='蓝色图标', **selection)
+        data = ImageRequest(**example)
+        try:
+            route = _route_summary(user, data)
+        except (ValueError, RuntimeError, OSError, KeyError, IndexError) as exc:
+            if data.rh_model != 'profile':
+                return  # Don't suggest RH presets for incompatible/foreign profiles.
+            route = dict(provider=data.provider, method=data.method, profile_id=data.profile_id,
+                         rh_model=data.rh_model, available=False,
+                         reason=str(exc) if isinstance(exc, ValueError) else '请检查图像接口配置')
+        routes.append(dict(**route, label=label, required_fields=list(example), example=example))
+
+    add('默认个人图像接口')
+    for profile in list_profiles():
+        if not profile.get('id'):
+            continue
+        label = profile.get('name') or '个人图像接口'
+        add(label, profile_id=profile['id'])
+        if profile.get('configured') and profile.get('protocol') == 'async_task':
+            for preset in RH_STUDIO_MODELS:
+                add(f'{label} · {preset}', profile_id=profile['id'], rh_model=preset)
+    add('稳定版号池', provider='pool')
+    add('ICAN 号池', provider='pool', method='ican')
+    end = offset + limit
+    return {'routes': routes[offset:end], 'total': len(routes),
+            'next_offset': end if end < len(routes) else None,
+            'note': 'example 是最短请求正文。仅核对本机配置，未验证上游可用性、Key 权限或余额；未提交出图。'}
+
+
+@router.post('/preflight')
+def preflight(data: ImageRequest, request: Request):
+    user = int(require_user(request)['id'])
+    try:
+        route = _route_summary(user, data)
+        sources = _reference_sources(user, data, preview=True)
+        return {**route, 'reference_count': len(sources)}
+    except (ValueError, RuntimeError, OSError, KeyError, IndexError) as exc:
+        detail = str(exc) if isinstance(exc, ValueError) else '请检查图像接口配置'
+        raise HTTPException(422, f'{detail}。请用 ocv_image_studio_options 查看可用渠道与示例，未提交出图。') from exc
 
 
 def upload_pool_reference(session: requests.Session, source: Path, config: dict) -> str:
@@ -427,6 +536,29 @@ def _execute(user: int, path: Path, record: dict, config: dict, cloud_pool_clien
                 })
 
 
+def _reference_sources(user: int, data: ImageRequest, *, preview=False) -> list[Path]:
+    sources = []
+    for index, reference in enumerate(data.references, 1):
+        try:
+            if reference.startswith('history:'):
+                parts = reference.split(':')
+                name = parts[2] if len(parts) == 3 else 'result.png'
+                if len(parts) > 3 or (name != 'result.png' and not (
+                        name.startswith('ref_') and '/' not in name and '\\' not in name)):
+                    raise ValueError('参考图无效')
+                source = folder(user, parts[1]) / name
+            else:
+                source = upload_path(user, reference, create=not preview)
+            if source.suffix.lower() not in {'.jpg','.jpeg','.png','.webp'} or not source.is_file():
+                raise ValueError('参考图片不存在或格式不支持')
+        except (OSError, ValueError, HTTPException) as exc:
+            raise ValueError(f'第 {index} 张参考图不存在或格式不支持，请使用本人上传的图片 ID 或 history:图片任务编号') from exc
+        if data.rh_model in RH_STUDIO_MODELS and source.stat().st_size >= 50 * 1024 * 1024:
+            raise ValueError('RH 图片模型 每张参考图须小于 50 MB；未提交出图任务')
+        sources.append(source)
+    return sources
+
+
 @router.post('')
 def create(data: ImageRequest, request: Request):
     user = int(require_user(request)['id'])
@@ -437,21 +569,7 @@ def create(data: ImageRequest, request: Request):
         config, cloud_pool_client = config_for(user, data)
         if data.rh_model in RH_STUDIO_MODELS and data.references and config.get('reference_images') is False:
             raise ValueError('所选个人 API 配置未启用参考图能力')
-        sources = []
-        for reference in data.references:
-            if reference.startswith('history:'):
-                parts = reference.split(':')
-                name = parts[2] if len(parts) == 3 else 'result.png'
-                source = folder(user, parts[1]) / name
-                if name != 'result.png' and not (name.startswith('ref_') and '/' not in name and '\\' not in name):
-                    raise ValueError('参考图无效')
-            else:
-                source = upload_path(user, reference)
-            if source.suffix.lower() not in {'.jpg','.jpeg','.png','.webp'} or not source.is_file():
-                raise ValueError('参考图片不存在或格式不支持')
-            if data.rh_model in RH_STUDIO_MODELS and source.stat().st_size >= 50 * 1024 * 1024:
-                raise ValueError('RH 图片模型 每张参考图须小于 50 MB；未提交出图任务')
-            sources.append(source)
+        sources = _reference_sources(user, data)
         identity = uuid.uuid4().hex
         path = folder(user, identity)
         path.mkdir(parents=True)

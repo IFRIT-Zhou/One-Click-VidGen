@@ -28,6 +28,14 @@ class Client:
 
 
 class CostTests(unittest.TestCase):
+    def test_legacy_image_risk_requires_a_separate_warning(self):
+        op = OPS['ocv_job_resume']
+        for args in ({}, {'query': {'confirm_legacy_image_cost': False}}):
+            self.assertNotIn('重复扣积分', operation_cost(op, args))
+        text = operation_cost(op, {'query': {'confirm_legacy_image_cost': True}})
+        self.assertIn('重复扣积分', text)
+        self.assertIn('明确同意', text)
+
     def test_catalog_has_shot_status(self):
         op = OPS['ocv_video_shot_status']
         self.assertEqual((op.method, op.path, op.access), ('GET', '/api/video-studio/{identity}/shot-status', 'read'))
@@ -44,7 +52,8 @@ class CostTests(unittest.TestCase):
     def test_language_and_video_routes(self):
         self.assertIn('号池语言模型', project_cost(OPS['ocv_video_plan'], {}, STATUS))
         text = project_cost(OPS['ocv_video_generate'], {'body': {}}, STATUS)
-        self.assertIn('1 镜用本机 ComfyUI', text)
+        self.assertIn('1 镜按预设使用本地 Tela 或外部 ComfyUI', text)
+        self.assertIn('外接工作流可能外发', text)
         self.assertIn('1 镜用集群 H3', text)
         self.assertNotIn('视频 API', text)  # completed shot c is not resubmitted
         chosen = project_cost(OPS['ocv_video_generate'], {'body': {'shot_ids': ['c']}}, STATUS)
@@ -166,6 +175,38 @@ class BudgetTests(unittest.TestCase):
 
 
 class AgentVideoToolCostTests(unittest.TestCase):
+    def test_studio_cost_uses_preflight_provider_and_does_not_invent_prices(self):
+        op = OPS['ocv_image_studio_create']
+        adapter = Adapter.__new__(Adapter)
+        for method, label in [('running', '稳定版'), ('ican', 'ICAN')]:
+            route = {'image_route': {'provider': 'pool', 'method': method}}
+            cost = adapter.cost(Client(), op, {}, guard=route)
+            self.assertIn(label, cost)
+            self.assertIn('号池积分', cost)
+            self.assertNotIn('元', cost)
+            self.assertNotIn('5%', cost)
+        personal = operation_cost(op, {'body': {'provider': 'custom'}})
+        self.assertIn('服务商计费', personal)
+        self.assertIn('不知道单价', personal)
+
+    def test_tela_recipes_and_external_presets_do_not_share_a_price_note(self):
+        op = OPS['ocv_agent_video_create']
+        for label, profiles in [('4+2', ['ocv-h3-tela-42', 'ocv-h3-managed-v1']),
+                                ('6+3', ['ocv-h3-tela-63', 'ocv-h3-aiwood-v1'])]:
+            for profile in profiles:
+                form = {'backend': 'comfyui', 'profile_id': profile}
+                cost = operation_cost(op, {'form': form})
+                self.assertIn(label, cost)
+                self.assertIn('不外发', cost)
+                self.assertNotIn('ComfyUI', cost)
+                self.assertNotIn('对口型', cost)
+                self.assertIn('原配音', operation_cost(op, {'form': form, 'audio_path': 'a.wav'}))
+                self.assertIn('付费请求', operation_cost(op, {'form': dict(form, backend='api')}))
+        external = operation_cost(op, {'form': {'backend': 'comfyui', 'profile_id': 'external'}})
+        self.assertIn('外部 ComfyUI', external)
+        self.assertIn('另计', external)
+        self.assertNotIn('不外发', external)
+
     def test_personal_api_counts_one_paid_shot_and_local_is_free(self):
         op = OPS['ocv_agent_video_create']
         self.assertEqual(op.transfer, 'upload')

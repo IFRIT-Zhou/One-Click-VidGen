@@ -25,7 +25,7 @@ from mcp import types
 
 from . import VERSION
 from .adapter import Adapter, clean
-from .contracts import object_schema, OperationError
+from .contracts import object_schema, OperationError, SETTINGS_SERVICES
 from .guidance import BOOTSTRAP, TOPICS, read_guide
 
 # Keep the legacy resource/constant while initialization stays deliberately small.
@@ -42,18 +42,22 @@ def tool(name, description, properties=None, required=None, *, read=True, destru
 STRING = {'type': 'string', 'minLength': 1, 'maxLength': 200}
 ARGUMENTS = {'type': 'object', 'description': '严格遵循 ocv_describe 的 input_schema。'}
 TOOLS = [
-    tool('ocv_guide', '新对话先读 start：面向 AI 的 OCV 能力与操作说明。正文只在 content 文本中返回一次，structuredContent 仅含章节索引等元数据；不连接后端、不改项目。',
+    tool('ocv_guide', 'OCV 视频制作与独立素材：配音、出图、透明 PNG、图生视频、原声对口型，无需建项目。先读 start；缺接口、想用号池或集群读 capabilities，不要索取密钥；选镜和交片自检读 creation，单项调用读 assets。离线只读，正文在 content 文本。',
          {'topic': {'type': 'string', 'enum': [*TOPICS, 'all'], 'default': 'start'}}),
-    tool('ocv_connection', '检查连接、身份、可用权限与版本兼容性；刷新操作目录。初次接手请先读 ocv_guide。OCV 没有运行时返回 ocv_running=false，可调用 ocv_start_app。'),
+    tool('ocv_connection', '只读检查连接、权限、入口与 service_readiness。不要在连接时弹窗或推介服务。已保存配置不证明接口有效，entry_points 不代表模型已就绪。先读 ocv_guide；ocv_running=false 时可用 ocv_start_app。'),
+    tool('ocv_open_settings', '仅当本次确需个人 API、对应配置明确缺失且未登录云端时，调用此工具在 OCV 电脑的默认浏览器打开相应设置页，让用户自行填写。'
+         '已配置、已登录、状态不明时跳过。只读检查、本地生成、无关接口都不要调用；不替用户填密钥、登录、切换或提交。',
+         {'service': {'type': 'string', 'enum': list(SETTINGS_SERVICES),
+                      'description': 'language 语言，images 图像，video 视频，tts 个人 Qwen 配音'}}, ['service'], read=False),
     tool('ocv_start_app', 'OCV 没有运行时把它启动起来（后台运行、无窗口，与用户的启动脚本相同），等待后台就绪后返回；'
          'OCV 已在运行时什么也不做。不会停止、重启或替换正在运行的 OCV，也不会触发任何生成或收费。', read=False),
     tool('ocv_upload_preflight', '独立 MCP 工具，直接调用，不是 operation。只检查本地文件的上传授权、类型和大小，不上传也不创建计划。',
          {'local_path': {'type': 'string', 'minLength': 1, 'maxLength': 4096}}, ['local_path']),
-    tool('ocv_operations', '按制作环节列出可用操作，不一次加载所有契约。',
+    tool('ocv_operations', '按 group 查操作：agent_tts_ 独立配音，image_studio_ 出图、抠图，agent_video_ 图生视频、人物对口型，agent_assets 找回素材；job_、visual_、video_ 用于项目。',
          {'group': {'type': 'string', 'maxLength': 80}, 'offset': {'type': 'integer', 'minimum': 0},
           'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}),
     tool('ocv_describe', '取得 ocv_operations 列出操作的实时参数 JSON Schema、含义及权限。独立工具（如 ocv_upload_preflight）请直接调用，不传作 operation。', {'operation': STRING}, ['operation']),
-    tool('ocv_read', '执行白名单只读/预检操作。素材下载会写入本机 MCP 缓存，不改项目。',
+    tool('ocv_read', '查询音色、图片渠道、视频预设和既有素材，或执行只读预检。operation 和 arguments 按 ocv_describe 填写。素材下载写入 MCP 缓存，不改项目。',
          {'operation': STRING, 'arguments': ARGUMENTS}, ['operation', 'arguments']),
     tool('ocv_prepare', '预览并保存待执行计划，不提交制作操作；同一意图重试必须沿用 request_id。',
          {'operation': STRING, 'arguments': ARGUMENTS,
@@ -104,6 +108,12 @@ def create_server(adapter, *, minimal_tools=False):
                     {'path': str(path), 'mime_type': mime, 'note': '请使用本地播放器预览'}, ensure_ascii=False))])
             if name == 'ocv_start_app':
                 result = await asyncio.to_thread(app_start, adapter.base_url)
+                return types.CallToolResult(content=[types.TextContent(type='text', text=json.dumps(result, ensure_ascii=False))],
+                                            structuredContent=result)
+            if name == 'ocv_open_settings':
+                if minimal_tools:
+                    raise ValueError('仅检查连接的入口不能打开设置')
+                result = await asyncio.to_thread(adapter.open_settings, **arguments)
                 return types.CallToolResult(content=[types.TextContent(type='text', text=json.dumps(result, ensure_ascii=False))],
                                             structuredContent=result)
             method = {'ocv_connection': adapter.status, 'ocv_operations': adapter.operations,

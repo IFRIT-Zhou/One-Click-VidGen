@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.15.1",
-  "release_order": 2026121501,
-  "display_version": "2026.12.15.1 AI 单项工具与本地 Tela（本地 H3 请先备好组件）",
+  "release_id": "2026.12.17.1",
+  "release_order": 2026121701,
+  "display_version": "2026.12.17.1 AI 助手、独立对口型与号池续跑保护",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.15.1/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.17.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "使用旧版内置 H3 的用户请暂缓更新，先备好 Tela 组件包。更新后旧引擎停用，模型保留，需在本地 Tela 的模型安装指引中迁移。仅用云端、配音、视频 API 或外部工作流无需安装 Tela。新增 AI 单项配音与图生视频，支持集群对口型，优化分镜规划与提示词复用。请在任务结束后更新并重启。",
-  "content_fingerprint": "aaf3229447b84c4c455cbaef2328ff9a1e9dbffdaa8997b7aa915247792d988b"
+  "notes": "号池图片续跑优先查原单，降低带参考图时重复扣费的风险。AI 助手新增按需打开设置、素材交接、单句补录、本地 Tela 独立对口型及排队进度。请在任务结束后更新并重启，AI 工具请重新连接。仍使用旧版内置 H3 的用户请先备好 Tela 组件包再升级，旧引擎将停用，模型可迁移；仅用云端、配音或视频 API 无需安装 Tela。",
+  "content_fingerprint": "2f82cfb03397f8b893399da208a0982c7f6baafd6cbd57a4dc951ac5967fc54e"
 }

@@ -313,6 +313,7 @@ class CloudClient:
         *,
         authenticated: bool = True,
         retry_auth: bool = True,
+        expected_account_id: str | None = None,
         raise_errors: bool = True,
         stream: bool = False,
         headers: dict[str, str] | None = None,
@@ -325,6 +326,9 @@ class CloudClient:
         request_headers = dict(headers or {})
         if authenticated:
             session = self._ensure_access_token()
+            if expected_account_id and str(session.user.get("id") or "") != expected_account_id:
+                raise CloudApiError("云端账号已切换，请切回原账号后续跑；未向新账号提交。",
+                                    status_code=409, code="CLOUD_ACCOUNT_CHANGED")
             request_headers["Authorization"] = f"Bearer {session.access_token}"
         method_name = method.upper()
         retryable = method_name in {"GET", "HEAD", "OPTIONS"} or "Idempotency-Key" in request_headers
@@ -380,6 +384,7 @@ class CloudClient:
                 path,
                 authenticated=True,
                 retry_auth=False,
+                expected_account_id=expected_account_id,
                 raise_errors=raise_errors,
                 stream=stream,
                 headers=headers,

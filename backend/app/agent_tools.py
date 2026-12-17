@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -53,7 +54,8 @@ CLUSTER_TERMINAL = {'failed', 'cancelled', 'expired'}
 _TASK_ID = re.compile(r'^tts_[a-f0-9]{16}$')
 _ACTIVE: dict[tuple[int, str], dict] = {}
 _LOCK = threading.RLock()  # also held while a resume re-reads state and claims the task (no network inside)
-_LOCAL_GPU = threading.Semaphore(1)  # this tool runs one local GPU dubbing at a time; others wait in order
+_LOCAL_GPU = threading.Condition()
+_GPU_QUEUE: list[tuple[int, str]] = []  # head owns this tool's single local slot
 
 
 # Same names and descriptions as the OCV voice picker (frontend useWorkspace.js qwenVoiceGroups).
@@ -80,6 +82,10 @@ QWEN_VOICES = {
 class TtsRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     text: str = Field(min_length=1, max_length=MAX_TEXT, description='要配音的文字；按句号、问号、感叹号、分号和换行切句')
+    paragraph_ids: list[str] = Field(default_factory=list, max_length=MAX_SENTENCES,
+        description='本机配音可给每个非空行指定一个唯一段落 ID；短句不会跨指定段落合并')
+    split_clauses: bool = Field(default=False,
+        description='仅本机：按逗号、冒号等额外分块合成，获得实测短语时间；可能影响连贯性，默认关闭')
     engine: Literal['indextts25', 'drama3', 'qwen', 'cluster'] = Field(
         description='indextts25/drama3 用本机显卡（不花钱）；qwen 用阿里云（个人 API，计费）；cluster 用 OCV 集群（号池积分，单次最多 20 句）')
     tts_voice_id: str = Field(default='', max_length=180,
@@ -99,15 +105,28 @@ class TtsRequest(BaseModel):
     sentence_pause: float = Field(default=0.25, ge=0, le=2, description='句与句之间插入的静音秒数')
 
 
+class RetakeSentence(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    index: int = Field(ge=1, le=MAX_SENTENCES, strict=True)
+    text: str | None = Field(default=None, min_length=1, max_length=MAX_TEXT,
+                             description='替换这句的文字（含标点），省略时重录原句')
+
+
 class ResumeRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     resend_unknown: bool = Field(default=False, description='仅 qwen：重新合成“提交后结果不明”的段落；可能对这几段重复计费')
+    retake_sentences: list[RetakeSentence] = Field(default_factory=list, max_length=MAX_SENTENCES,
+        description='仅已完成的本机配音：按 result.sentences 的 index（从 1 开始）补录，返回新的 task_id，保留原成品')
     start_generation: bool = Field(default=False, description=(
         '仅 cluster 且 resume_kind=first_submit 或 lookup 查找后 cluster_lookup 非空：用原请求号投递，可能是第一次付费提交'
         '（若原单其实存在只会找回、不会重复扣）；取得用户同意后传 true（创建时已计入预算，不再重复计）'))
 
     @model_validator(mode='after')
     def one_action(self):
+        if 'retake_sentences' in self.model_fields_set and not self.retake_sentences:
+            raise ValueError('补录时至少选择一句')
+        if self.retake_sentences and (self.resend_unknown or self.start_generation):
+            raise ValueError('本地补录不能同时请求付费重试')
         if self.resend_unknown and self.start_generation:
             raise ValueError('resend_unknown（仅 Qwen）和 start_generation（仅集群）不能同时使用')
         return self
@@ -143,18 +162,33 @@ def default_voice() -> str:
     return default_voice_id()
 
 
+def _script_rows(text: str, paragraph_ids: list[str]) -> list[dict]:
+    """Keep a source character offset for each spoken character, even across merged short lines."""
+    lines = [m for m in re.finditer(r'[^\n]+', text) if m.group().strip()]
+    if paragraph_ids and (len(paragraph_ids) != len(lines) or len(set(paragraph_ids)) != len(lines)
+                          or any(not p.strip() or p.strip() != p or len(p) > 100 for p in paragraph_ids)):
+        raise ValueError('paragraph_ids 须和非空行一一对应，ID 不重复、无首尾空白，长度 1–100 字')
+    rows = []
+    for line_index, line in enumerate(lines):
+        pid = paragraph_ids[line_index] if paragraph_ids else None
+        offsets = [i for i in range(line.start(), line.end()) if text[i] != '\r']
+        for match in re.finditer(r'[^。！？!?；;]+[。！？!?；;]*', line.group().replace('\r', '')):
+            raw = match.group()
+            part = raw.strip()
+            if not re.search(r'[\w一-鿿]', part):
+                continue
+            start = match.start() + len(raw) - len(raw.lstrip())
+            if not rows or rows[-1]['paragraph_id'] != pid or len(re.sub(r'\W', '', part)) >= 3:
+                rows.append({'text': '', 'offsets': [], 'paragraph_id': pid})
+            rows[-1]['text'] += part
+            rows[-1]['offsets'].extend(offsets[start:start + len(part)])
+        if pid and (not rows or rows[-1]['paragraph_id'] != pid):
+            raise ValueError(f'段落 {pid} 没有可朗读的文字')
+    return rows
+
+
 def split_sentences(text: str) -> list[str]:
-    """Sentence-level pieces; very short fragments are merged into the previous sentence."""
-    parts = [p.strip() for p in re.findall(r'[^。！？!?；;\n]+[。！？!?；;]*', text.replace('\r', ''))]
-    sentences: list[str] = []
-    for part in parts:
-        if not part or not re.search(r'[\w一-鿿]', part):
-            continue
-        if sentences and len(re.sub(r'\W', '', part)) < 3:
-            sentences[-1] += part
-        else:
-            sentences.append(part)
-    return sentences
+    return [row['text'] for row in _script_rows(text, [])]
 
 
 def split_within(text: str, limit: int, measure=len) -> list[str]:
@@ -186,7 +220,7 @@ def split_within(text: str, limit: int, measure=len) -> list[str]:
     return pieces
 
 
-def plan_chunks(sentences: list[str], engine: str) -> tuple[list[str], dict[int, list[int]]]:
+def plan_chunks(sentences: list[str], engine: str, *, split_clauses=False) -> tuple[list[str], dict[int, list[int]]]:
     """Engine-safe synthesis chunks plus sentence -> chunk positions (1-based sentence index).
     Raises ValueError with an actionable message before anything is submitted."""
     if engine in LOCAL_ENGINES:
@@ -195,6 +229,17 @@ def plan_chunks(sentences: list[str], engine: str) -> tuple[list[str], dict[int,
             chunks, positions, _ = _build_regeneration_plan({i: s for i, s in enumerate(sentences, 1)}, engine)
         except (OSError, ImportError, RuntimeError) as exc:
             raise ValueError(f'本机 {engine} 无法分段（可能未安装模型）：{exc}') from exc
+        if split_clauses:
+            refined, mapping = [], {}
+            for i, indices in positions.items():
+                start = len(refined)
+                for idx in indices:
+                    parts = re.split(r'(?<=[，,：:、])(?=\s*[^\s，,：:、])', chunks[idx])
+                    refined.extend(parts if all(re.search(r'\w', p) for p in parts) else [chunks[idx]])
+                mapping[i] = list(range(start, len(refined)))
+            if len(refined) > max(160, len(chunks)):
+                raise ValueError('短语合成块太多，请分批或关闭 split_clauses')
+            return refined, mapping
         return chunks, positions
     if engine == 'qwen':
         limit, measure = QWEN_MAX_BYTES, (lambda value: len(value.encode('utf-8')))
@@ -273,12 +318,12 @@ def _wav_seconds(path: Path) -> float:
         return audio.getnframes() / float(audio.getframerate())
 
 
-def assemble(parts: list[Path], destination: Path, pause: float) -> list[dict]:
+def assemble(parts: list[Path], destination: Path, pause: float, *, frame_offsets=False) -> list[dict]:
     """Join sentence WAVs with silence between them; returns start/end of each sentence."""
     with wave.open(str(parts[0]), 'rb') as first:
         params = first.getparams()
     gap = b'\x00' * int(round(pause * params.framerate)) * params.nchannels * params.sampwidth
-    timings, cursor = [], 0.0
+    timings = []
     with wave.open(str(destination), 'wb') as output:
         output.setparams(params)
         for index, part in enumerate(parts):
@@ -287,16 +332,84 @@ def assemble(parts: list[Path], destination: Path, pause: float) -> list[dict]:
                         params.nchannels, params.sampwidth, params.framerate):
                     raise RuntimeError(f'第 {index + 1} 句音频格式不一致')
                 frames = audio.readframes(audio.getnframes())
-                seconds = audio.getnframes() / float(params.framerate)
-            if seconds <= 0:
+            if not frames:
                 raise RuntimeError(f'第 {index + 1} 句音频为空')
+            start = output.tell()
             output.writeframes(frames)
-            timings.append({'start': round(cursor, 3), 'end': round(cursor + seconds, 3)})
-            cursor += seconds
+            end = output.tell()
+            timing = {'start': round(start / params.framerate, 3), 'end': round(end / params.framerate, 3)}
+            if frame_offsets:
+                timing.update(start_frame=start, end_frame=end)
+            timings.append(timing)
             if index + 1 < len(parts) and gap:
                 output.writeframes(gap)
-                cursor += pause
     return timings
+
+
+def _audio_digest(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as src:
+        for data in iter(lambda: src.read(1024 * 1024), b''):
+            h.update(data)
+    return h.hexdigest()
+
+
+def _copy_sentence(source: Path, dest: Path, row: dict):
+    """Reuse the exact PCM, excluding the previous inter-sentence padding."""
+    with wave.open(str(source), 'rb') as src, wave.open(str(dest), 'wb') as out:
+        start, end = row['start_frame'], row['end_frame']
+        if not 0 <= start < end <= src.getnframes():
+            raise ValueError('原任务句级音频边界无效，请检查原文件')
+        out.setparams(src.getparams())
+        src.setpos(start)
+        pcm = src.readframes(end - start)
+        if len(pcm) != (end - start) * src.getnchannels() * src.getsampwidth():
+            raise ValueError('原任务音频不完整')
+        out.writeframes(pcm)
+
+
+def _local_timeline(result, data, files, plan, positions, original):
+    """Exact chunk spans come from WAVs, not transcription or interpolation."""
+    rows = _script_rows(data.text, data.paragraph_ids)
+    with wave.open(result['file'], 'rb') as output:
+        rate = output.getframerate()
+    result.update(sample_rate=rate, audio_sha256=_audio_digest(Path(result['file'])))
+    paragraphs = {}
+    for row, sentence in zip(rows, result['sentences']):
+        index, offsets, pid = sentence['index'], row['offsets'], row['paragraph_id']
+        sentence.update(char_start=offsets[0], char_end=offsets[-1] + 1, chunks=[])
+        if pid:
+            sentence['paragraph_id'] = pid
+            para = paragraphs.setdefault(pid, {'paragraph_id': pid, 'start': sentence['start'],
+                                                'char_start': sentence['char_start']})
+            para.update(end=sentence['end'], char_end=sentence['char_end'])
+        if original:
+            old = original['sentences'][index - 1]
+            start_delta = (sentence['start_frame'] - old['start_frame']) / rate
+            end_delta = (sentence['end_frame'] - old['end_frame']) / rate
+            sentence.update(retaken=index in positions, start_delta=round(start_delta, 6),
+                            end_delta=round(end_delta, 6), duration_delta=round(end_delta - start_delta, 6))
+        if index in positions:
+            spans = []
+            for p in positions[index]:
+                with wave.open(str(files[p]), 'rb') as audio:
+                    spans.append((plan['chunks'][p], audio.getnframes()))
+        else:
+            spans = [(c['text'], c['end_frame'] - c['start_frame']) for c in old['chunks']]
+        char, frame = 0, sentence['start_frame']
+        for text, count in spans:
+            end_char, end_frame = char + len(text), frame + count
+            if not text or count <= 0 or text != row['text'][char:end_char]:
+                raise ValueError('配音分块与原稿不一致')
+            sentence['chunks'].append(dict(text=text, char_start=offsets[char], char_end=offsets[end_char-1] + 1,
+                start_frame=frame, end_frame=end_frame, start=round(frame / rate, 3), end=round(end_frame / rate, 3)))
+            char, frame = end_char, end_frame
+        if char != len(offsets) or frame != sentence['end_frame']:
+            raise ValueError('配音分块未覆盖原稿或音频')
+    if paragraphs:
+        result['paragraphs'] = list(paragraphs.values())
+    if original:
+        result.update(retake_of=plan['retake_of'], duration_delta=result['sentences'][-1]['end_delta'])
 
 
 class Cancelled(RuntimeError):
@@ -348,15 +461,30 @@ def kill_tree(process: subprocess.Popen):
             process.kill()
 
 
+_COMPLETION = re.compile(r'^\[(?:DRAMA3|TTS_PROGRESS)\] (?:本地配音|配音进度) (\d+)/(\d+)(?: 完成|：)')
+
+
 def _run_local(command: list[str], task: dict):
-    process = subprocess.Popen(command, cwd=str(PROJECT_ROOT), env=os.environ.copy(), stdin=subprocess.DEVNULL,
+    process = subprocess.Popen(command, cwd=str(PROJECT_ROOT), env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                encoding='utf-8', errors='replace',
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     task['process'] = process
     tail = []
+    done = 0
     for line in process.stdout:
         tail = (tail + [line.rstrip()])[-20:]
+        match = _COMPLETION.match(line)
+        if match:
+            current, total = map(int, match.groups())
+            if total == task['total_chunks'] and done < current <= total:
+                done = current
+                try:
+                    write_state(task['folder'], done_chunks=done, last_chunk_at=time.time(),
+                                progress=f'本机合成已完成 {done}/{total} 段')
+                except OSError:
+                    # A missed progress update must not release the GPU slot while the child is alive.
+                    pass
         if task.get('cancelled'):
             kill_tree(process)
     process.wait()
@@ -373,19 +501,21 @@ def _manifest_files(work: Path, count: int) -> list[Path]:
     return [work / 'segments' / str(row['filename']) for row in generated]
 
 
-def _wait_local_gpu(folder: Path, task: dict):
-    write_state(folder, progress='等待本机显卡（单项配音一次只跑一条）')
-    while not _LOCAL_GPU.acquire(timeout=0.5):
-        _check(task)
-
-
 def _synthesize_local(folder: Path, user: int, task_id: str, data: TtsRequest, chunks: list[str], task: dict):
     work = folder / 'work'
-    _wait_local_gpu(folder, task)
+    key = (user, task_id)
+    task.update(folder=folder, total_chunks=len(chunks))
+    write_state(folder, phase='waiting_gpu', resource=None, progress='等待本机显卡（单项配音一次只跑一条）')
+    with _LOCAL_GPU:
+        _GPU_QUEUE.append(key)
     try:
+        with _LOCAL_GPU:
+            while _GPU_QUEUE[0] != key:
+                _check(task)
+                _LOCAL_GPU.wait(timeout=.5)
         _check(task)
         if data.engine == 'drama3' and not data.drama3_reference_text.strip():
-            write_state(folder, progress='正在用本机语音识别听写参考音频里的原话（不花钱）')
+            write_state(folder, phase='transcribing', resource='local_gpu', progress='正在用本机语音识别听写参考音频里的原话（不花钱）')
             from .indextts25_local import load_indextts25_config, resolve_voice_reference
             from .voice_reference_text import reference_text_for
             voice = resolve_voice_reference(load_indextts25_config(), data.tts_voice_id or default_voice(), user_id=user)
@@ -393,11 +523,13 @@ def _synthesize_local(folder: Path, user: int, task_id: str, data: TtsRequest, c
             write_state(folder, drama3_reference_text_used=text, drama3_reference_text_source='本机语音识别')
             data = data.model_copy(update={'drama3_reference_text': text})
             _check(task)
-        write_state(folder, progress=f'正在本机合成 {len(chunks)} 段')
+        write_state(folder, phase='synthesizing', resource='local_gpu', progress=f'正在本机合成 {len(chunks)} 段')
         shutil.rmtree(work / 'segments', ignore_errors=True)
         _run_local(_local_command(data, user, task_id, work, work / 'chunks.json'), task)
     finally:
-        _LOCAL_GPU.release()
+        with _LOCAL_GPU:
+            _GPU_QUEUE.remove(key)
+            _LOCAL_GPU.notify_all()
     return _manifest_files(work, len(chunks))
 
 
@@ -693,29 +825,48 @@ def _worker(folder: Path, user: int, task_id: str, task: dict, resend_unknown: b
     work = folder / 'work'
     final: dict
     try:
-        write_state(folder, status='running', error='', progress='准备合成')
+        local = data.engine in LOCAL_ENGINES
+        original = None
+        write_state(folder, status='running', error='', progress='准备合成',
+                    **(_queued_progress(len(chunks)) if local else {}))
         if data.engine == 'cluster':
             files = _synthesize_cluster(folder, user, task_id, data, chunks, task, allow_create)
         elif data.engine == 'qwen':
             files = _synthesize_qwen(folder, data, chunks, task, resend_unknown)
         else:
+            if plan.get('retake_of'):
+                source = _folder(user, plan['retake_of'])
+                original = read_state(source)['result']
+                if original['audio_sha256'] != plan['original_sha256']:
+                    raise ValueError('补录来源音频有变，请核对原任务')
+                for index, old in enumerate(original['sentences'], 1):
+                    if index not in positions:
+                        _check(task)
+                        _copy_sentence(source / 'audio.wav', work / f'sentence_{index:03d}.wav', old)
+                if _audio_digest(source / 'audio.wav') != plan['original_sha256']:
+                    raise ValueError('补录来源音频有变，请核对原任务')
             files = _synthesize_local(folder, user, task_id, data, chunks, task)
+            last = read_state(folder).get('last_chunk_at')
+            write_state(folder, phase='assembling', resource='cpu', progress='正在拼接配音并计算字幕时间',
+                        done_chunks=len(chunks), last_chunk_at=last or time.time())
         _check(task)
         parts = []
         for index in range(1, len(sentences) + 1):
-            sources = [files[p] for p in positions[index]]
+            sources = [files[p] for p in positions.get(index, [])]
             part = work / f'sentence_{index:03d}.wav'
             if len(sources) == 1:
                 shutil.copy2(sources[0], part)
-            else:
+            elif sources:
                 _concat_wavs(sources, part)
             parts.append(part)
         _check(task)
-        timings = assemble(parts, folder / 'audio.wav', data.sentence_pause)
+        timings = assemble(parts, folder / 'audio.wav', data.sentence_pause, frame_offsets=local)
         result = {'duration': round(_wav_seconds(folder / 'audio.wav'), 3), 'file': str(folder / 'audio.wav'),
                   'bytes': (folder / 'audio.wav').stat().st_size,
                   'sentences': [{'index': i, 'text': text, **timing}
                                 for i, (text, timing) in enumerate(zip(sentences, timings), 1)]}
+        if local:
+            _local_timeline(result, data, files, plan, positions, original)
         (folder / 'timings.json').write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding='utf-8')
         _check(task)
         final = dict(status='completed', progress='', result=result, resume_available=False)
@@ -762,6 +913,8 @@ def _worker(folder: Path, user: int, task_id: str, task: dict, resend_unknown: b
         else:
             final = dict(status='failed', error=str(exc)[:800], progress='',
                          resume_available=data.engine in {'cluster', 'qwen'})
+    if data.engine in LOCAL_ENGINES:
+        final.update(phase=final['status'], resource=None)
     if final.get('resume_available'):
         final['resume_kind'] = resume_kind({**read_state(folder), 'engine': data.engine})
     else:
@@ -828,29 +981,47 @@ def _precheck(data: TtsRequest, user: int) -> dict | None:
         resolve_voice_reference(load_indextts25_config(), data.tts_voice_id or default_voice(), user_id=user)
 
 
+def _queued_progress(total):
+    return dict(phase='queued', resource=None, done_chunks=0, total_chunks=total, last_chunk_at=None)
+
+
 @router.post('/tts')
 def start_tts(data: TtsRequest, request: Request):
-    user = _user(request)
-    sentences = split_sentences(data.text)
+    return _new_tts(data, _user(request))
+
+
+def _new_tts(data: TtsRequest, user: int, *, retake=None, selected=None):
+    local = data.engine in LOCAL_ENGINES
+    if not local and (data.paragraph_ids or data.split_clauses or retake):
+        raise HTTPException(422, '段落 ID、短语分块和单句补录仅用于本机配音')
+    if local and not data.tts_voice_id:
+        data = data.model_copy(update={'tts_voice_id': default_voice()})
+    try:
+        sentences = [r['text'] for r in _script_rows(data.text, data.paragraph_ids)]
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     if not sentences:
         raise HTTPException(422, '文字里没有可朗读的内容')
     if len(sentences) > MAX_SENTENCES:
         raise HTTPException(422, f'一次最多 {MAX_SENTENCES} 句，请分批配音')
     try:
         account = _precheck(data, user)
-        chunks, positions = plan_chunks(sentences, data.engine)
+        indices = selected or list(range(1, len(sentences) + 1))
+        chunks, planned = plan_chunks([sentences[i-1] for i in indices], data.engine, split_clauses=data.split_clauses)
+        positions = {i: planned[p] for p, i in enumerate(indices, 1)}
     except (ValueError, OSError) as exc:
         raise HTTPException(422, str(exc)[:500]) from exc
     task_id = 'tts_' + uuid.uuid4().hex[:16]
     folder = _folder(user, task_id)
     (folder / 'work').mkdir(parents=True, exist_ok=True)
     (folder / 'request.json').write_text(data.model_dump_json(indent=1), encoding='utf-8')
-    plan = {'sentences': sentences, 'chunks': chunks, 'positions': positions}
+    plan = {'sentences': sentences, 'chunks': chunks, 'positions': positions, **(retake or {})}
     (folder / 'work' / 'plan.json').write_text(json.dumps(plan, ensure_ascii=False), encoding='utf-8')
     (folder / 'work' / 'chunks.json').write_text(json.dumps(chunks, ensure_ascii=False), encoding='utf-8')
     write_state(folder, task_id=task_id, status='queued', engine=data.engine, sentence_count=len(sentences),
                 chunk_count=len(chunks), characters=sum(map(len, chunks)), paid=data.engine in PAID_ENGINES,
-                created_at=time.time(), **({'cluster_account': account} if data.engine == 'cluster' else {}))
+                created_at=time.time(), **({'cluster_account': account} if data.engine == 'cluster' else {}),
+                **(_queued_progress(len(chunks)) if local else {}), **(retake or {}))
     _launch(folder, user, task_id)
     return {'task_id': task_id, 'status': 'queued', 'sentence_count': len(sentences), 'chunk_count': len(chunks),
             'message': '已开始配音；用 ocv_agent_tts_status 查询结果。'}
@@ -876,6 +1047,16 @@ def _live_state(user: int, task_id: str) -> tuple[Path, dict]:
                                                                   '本机配音不计费，用 resume 重新合成')
         state = {**state, 'status': 'interrupted', 'resume_available': True, 'resume_kind': resume_kind(state),
                  'error': 'OCV 重启，任务中断；' + note}
+    if state.get('engine') in LOCAL_ENGINES:
+        if state.get('status') == 'interrupted':
+            state.update(phase='interrupted', resource=None)
+        if active:
+            with _LOCAL_GPU:
+                key = (user, task_id)
+                if _GPU_QUEUE and _GPU_QUEUE[0][0] == user:
+                    state['gpu_task_id'] = _GPU_QUEUE[0][1]
+                if key in _GPU_QUEUE[1:]:
+                    state['queue_position'] = _GPU_QUEUE.index(key)
     return folder, state
 
 
@@ -940,10 +1121,48 @@ def _cancel_remote(folder: Path, user: int, state: dict) -> dict:
     return {**state, 'message': f'已发送取消请求，集群当前状态为 {remote or "未知"}，尚未确认停止；稍后查询'}
 
 
+def _retake(user: int, task_id: str, changes: list[RetakeSentence]) -> dict:
+    """Completed takes are immutable. A punch-in creates a new local-only task."""
+    folder, state = _live_state(user, task_id)
+    if state.get('engine') not in LOCAL_ENGINES or state.get('status') != 'completed':
+        raise HTTPException(409, '仅可补录已完成的本机配音任务')
+    result = state.get('result') or {}
+    previous = result.get('sentences') or []
+    if not previous or not result.get('audio_sha256') or not (folder / 'audio.wav').is_file():
+        raise HTTPException(409, '原任务缺少完整音频或逐句采样点记录，不能安全补录')
+    wanted = {item.index: item.text for item in changes}
+    if len(wanted) != len(changes) or max(wanted) > len(previous):
+        raise HTTPException(422, '请按原任务 result.sentences 的 index 选择补录句，不可重复或越界')
+    try:
+        source = TtsRequest.model_validate(read_json(folder / 'request.json'))
+        if source.engine != state['engine'] or not source.tts_voice_id:
+            raise ValueError('原任务本地引擎或音色无法核实')
+        text = source.text
+        for i in sorted(wanted, reverse=True):
+            if wanted[i] is not None:
+                row = previous[i-1]
+                text = text[:row['char_start']] + wanted[i] + text[row['char_end']:]
+        if len(text) > MAX_TEXT:
+            raise ValueError('补录后文稿超过字数上限')
+        rows = _script_rows(text, source.paragraph_ids)
+        if len(rows) != len(previous) or any(
+                r['text'] != (wanted.get(i) or old['text']) or r['paragraph_id'] != old.get('paragraph_id')
+                for i, (r, old) in enumerate(zip(rows, previous), 1)):
+            raise ValueError('补录文字须保留句子和段落边界，请检查句末标点及空白')
+        source = source.model_copy(update={'text': text,
+            'drama3_reference_text': state.get('drama3_reference_text_used') or source.drama3_reference_text})
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(422, str(exc)[:500]) from exc
+    return _new_tts(source, user, selected=sorted(wanted),
+                    retake={'retake_of': task_id, 'original_sha256': result['audio_sha256']})
+
+
 @router.post('/tts/{task_id}/resume')
 def tts_resume(task_id: str, request: Request, data: ResumeRequest | None = None):
     user = _user(request)
     data = data or ResumeRequest()
+    if data.retake_sentences:
+        return _retake(user, task_id, data.retake_sentences)
     # Re-read, validate and claim in one locked step; a refused request changes nothing.
     with _LOCK:
         folder, state = _live_state(user, task_id)
@@ -970,7 +1189,8 @@ def tts_resume(task_id: str, request: Request, data: ResumeRequest | None = None
                                      '不是查询；取得用户同意后传 start_generation=true')
         task = _claim(user, task_id)
         # Only the request that won the claim writes: callers see "queued" as soon as this returns.
-        write_state(folder, status='queued', progress='继续中', error='')
+        write_state(folder, status='queued', progress='继续中', error='',
+                    **(_queued_progress(state['chunk_count']) if engine in LOCAL_ENGINES else {}))
     _start(folder, user, task_id, task, resend_unknown=data.resend_unknown,
            allow_create=engine != 'cluster' or data.start_generation)
     if data.start_generation:
@@ -985,23 +1205,32 @@ def tts_resume(task_id: str, request: Request, data: ResumeRequest | None = None
 @router.get('/voices')
 def voices(request: Request):
     user = _user(request)
-    from .indextts25_local import VOICE_IDS
+    from .indextts25_local import VOICE_IDS, load_indextts25_config, voice_presets
+    from .drama3_local import ready as drama3_ready
     from .qwen_tts import DEFAULT_VOICE, INSTRUCT_COMPATIBLE_VOICES
+    # File checks only. A missing or unreadable optional component must not hide other voices.
+    def component_ready(check):
+        try:
+            return check()
+        except (OSError, ValueError, RuntimeError):
+            return None
+
     uploads = WORK_ROOT.parent / 'editor' / f'user_{user}' / 'uploads'
     uploaded = sorted(p.name for p in uploads.glob('*') if p.suffix.lower() in {'.wav', '.mp3', '.flac'}) \
         if uploads.is_dir() else []
-    from .indextts25_local import voice_presets
     presets = voice_presets()
     recommended = [{'id': v['id'], 'name': v.get('name', ''), 'gender': v.get('gender', ''),
                     'description': v.get('description', ''), 'default': v['id'] == presets['default']}
                    for v in presets['voices']]
     return {
         'engines': {
-            'indextts25': {'cost': '本机显卡，不计费', 'voice_field': 'tts_voice_id',
+            'indextts25': {'component_ready': component_ready(lambda: load_indextts25_config().ready),
+                           'cost': '本机显卡，不计费', 'voice_field': 'tts_voice_id',
                            'recommended': recommended, 'default': default_voice(),
                            'voices': list(VOICE_IDS), 'voices_note': 'voice_01–12 是模型自带示例，没有听感描述，优先用 recommended',
                            'uploaded': [f'upload:{name}' for name in uploaded[-50:]]},
-            'drama3': {'cost': '本机显卡，不计费（需已安装 Drama 3 组件）', 'voice_field': 'tts_voice_id',
+            'drama3': {'component_ready': component_ready(drama3_ready),
+                       'cost': '本机显卡，不计费（需已安装 Drama 3 组件）', 'voice_field': 'tts_voice_id',
                        'voices': '与 indextts25 相同（推荐音色、示例音色与上传音色）',
                        'reference_text': 'drama3_reference_text 填参考音频里说的原话；不填时 OCV 用本机语音识别自动听写，'
                                          '结果在状态的 drama3_reference_text_used 里，同一段音频只识别一次'},
@@ -1009,9 +1238,10 @@ def voices(request: Request):
                      'voices': [{'id': name, 'description': label, 'supports_instructions': name in INSTRUCT_COMPATIBLE_VOICES}
                                 for name, label in QWEN_VOICES.items()],
                      'note': 'Qwen 只能用这些系统音色，不能用上传的声音；supports_instructions=true 的音色可填 qwen_instructions 语气说明'},
-            'cluster': {'cost': 'OCV 集群号池积分：每开始的 200 字 0.2 积分', 'voice_field': 'cluster_voice_id',
+            'cluster': {'cost': '集群配音每开始的 200 字计一档，积分单价以服务端报价和结算为准', 'voice_field': 'cluster_voice_id',
                         'limit': f'单次最多 {CLUSTER_MAX_CHUNKS} 句（长句会占多段），更长请分批',
                         'note': '音色列表用 ocv_cloud_voices 读取，并填写 cluster_voice_type'},
         },
+        'component_note': 'component_ready 仅检查本机组件文件，null 表示无法核实。未测试显卡、具体音色或外部服务；不可用时不要擅自改用付费渠道。',
         'upload_hint': '自己的参考音色先用 ocv_upload 上传（WAV/MP3/FLAC），把上传回执里的 id 写成 upload:<id>（不是原文件名）。',
     }

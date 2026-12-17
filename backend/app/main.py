@@ -2667,7 +2667,7 @@ def delete_job(job_id: str, request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/jobs/{job_id}/resume")
-def resume_job(job_id: str, request: Request) -> dict[str, Any]:
+def resume_job(job_id: str, request: Request, confirm_legacy_image_cost: bool = False) -> dict[str, Any]:
     user = require_user(request)
     job = store.get(job_id)
     if not job or job.user_id != int(user["id"]):
@@ -2684,6 +2684,12 @@ def resume_job(job_id: str, request: Request) -> dict[str, Any]:
                     status_code=409,
                     detail=f"检测到确定性的配音/字幕资产冲突，已禁止重复渲染：{exc}",
                 ) from exc
+    if (not confirm_legacy_image_cost and job.status in {"failed", "cancelled"}
+            and job.request.get("use_cloud_image_pool") and job.step in {"visual", "cancelled", "cloud_login_required"}):
+        from .cloud_image_receipts import legacy_resume_warning
+        warning = legacy_resume_warning(job.logs)
+        if warning:
+            raise HTTPException(status_code=428, detail=warning)
     return store.resume(job)
 
 

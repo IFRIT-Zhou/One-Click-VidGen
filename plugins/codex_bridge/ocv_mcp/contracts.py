@@ -5,9 +5,10 @@ import re
 from .catalog import OPERATIONS
 
 # These are SDK tools, not native operation names. Tested against server.TOOLS.
-MCP_TOOL_NAMES = frozenset(('ocv_guide', 'ocv_connection', 'ocv_start_app', 'ocv_upload_preflight',
+MCP_TOOL_NAMES = frozenset(('ocv_guide', 'ocv_connection', 'ocv_start_app', 'ocv_open_settings', 'ocv_upload_preflight',
     'ocv_operations', 'ocv_describe', 'ocv_read', 'ocv_prepare', 'ocv_commit',
     'ocv_receipt', 'ocv_discard', 'ocv_result', 'ocv_preview_asset'))
+SETTINGS_SERVICES = ('language', 'images', 'video', 'tts')
 OPERATION_NAMES = frozenset(op.name for op in OPERATIONS)
 
 
@@ -86,6 +87,14 @@ def bind(document):
         content = body.get('content', {})
         if op.transfer == 'upload':
             form = copy.deepcopy(content.get('multipart/form-data', {}).get('schema', {}))
+            if op.name == 'ocv_agent_video_create' and 'reference_audio' in form.get('properties', {}):
+                audio = form['properties'].pop('reference_audio')
+                if ('reference_audio' in form.get('required', []) or
+                        not any(s.get('format') == 'binary' for s in audio.get('anyOf', [audio]))):
+                    unavailable.append(op.name)
+                    continue
+                properties['audio_path'] = {'type': 'string', 'minLength': 1,
+                    'description': '仅本地 Tela 对口型：配音绝对路径或本人 ocv://assets/ URI，1–14 秒。与 local_path 同级，省略 form.duration。'}
             binary = [k for k, v in form.get('properties', {}).items() if v.get('format') == 'binary']
             if binary != ['file']:
                 unavailable.append(op.name)

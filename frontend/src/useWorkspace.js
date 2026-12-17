@@ -2272,8 +2272,10 @@ async function saveApiKeySettings() {
   }
 }
 
-async function saveQwenTtsKey() {
-  const key = String(apiKeyForm.qwen_tts_api_key || '').trim()
+async function saveQwenTtsKey(input) {
+  // The regular @click passes a MouseEvent. A settings link supplies its own isolated draft.
+  const fromSettings = typeof input === 'string'
+  const key = (fromSettings ? input : String(apiKeyForm.qwen_tts_api_key || '')).trim()
   if (!key) {
     qwenTtsKeyMessage.value = '请填写 DashScope API Key。'
     return
@@ -2284,7 +2286,7 @@ async function saveQwenTtsKey() {
     const result = await api.saveApiKeySettings({ qwen_tts_api_key: key })
     apiKeyStatus.value = result.keys || apiKeyStatus.value
     apiKeyStatusLoaded = true
-    apiKeyForm.qwen_tts_api_key = ''
+    if (!fromSettings) apiKeyForm.qwen_tts_api_key = ''
     apiKeyEditing.qwen_tts = false
     apiKeyRuntimeErrors.qwen_tts = ''
     qwenTtsKeyMessage.value = 'Qwen-TTS API Key 已保存到本机 .env。'
@@ -5564,7 +5566,14 @@ async function resumeGeneration(queueRetryJobId) {
   prepareCompletionAlerts(true)
   resumingGeneration.value = true
   try {
-    const resumed = await api.resumeJob(job.id)
+    let resumed
+    try {
+      resumed = await api.resumeJob(job.id)
+    } catch (error) {
+      if (error.status !== 428 || queueRetry) throw error
+      if (activeJob.value?.id !== job.id || !window.confirm(error.message + '\n\n仍要继续并接受可能的额外费用吗？')) return
+      resumed = await api.resumeJob(job.id, true)
+    }
     if (activeJob.value?.id === job.id) activeJob.value = resumed
     if (module1Job.value?.id === job.id) module1Job.value = resumed
     await refresh()

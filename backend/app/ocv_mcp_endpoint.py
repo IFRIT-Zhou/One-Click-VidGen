@@ -19,7 +19,7 @@ import subprocess
 import threading
 import time
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .auth import local_auth_enabled, require_user
@@ -222,9 +222,71 @@ def _status():
 
 
 def _guard(request: Request):
-    require_user(request)
+    user = require_user(request)
     if not local_auth_enabled():
         raise HTTPException(409, '账号模式下不提供 MCP 入口：入口会以本机用户身份操作 OCV，只能在本机免登录模式使用。')
+    return user
+
+
+def _readiness_flag(read):
+    # Failed inspection is not evidence of a missing API. Never return an
+    # exception (it could contain an endpoint or part of a secret).
+    try:
+        flag = read()
+    except Exception:
+        return None
+    return flag if isinstance(flag, bool) else None
+
+
+def _personal_services():
+    """Presence only: no provider requests, no activation of stored presets."""
+    from . import gemini_client, image_profiles, video_model_config
+    from .config import ENV_PATH, _parse_env_lines
+
+    try:
+        values = {**_parse_env_lines(ENV_PATH), **os.environ}
+    except (OSError, ValueError):
+        return dict.fromkeys(('language', 'images', 'video', 'tts'))
+
+    def language():
+        # Presets reference the same provider credentials as the editor.
+        # An inactive provider or a keyless local endpoint can still be used.
+        providers = gemini_client.LANGUAGE_PROVIDER_OPTIONS
+        return any(not provider.get('disabled') and gemini_client.language_provider_configured(name, values)
+                   for name, provider in providers.items())
+
+    def images():
+        if image_profiles._legacy_keys(values):
+            return True
+        if any(profile['configured'] for profile in image_profiles.list_profiles()):
+            return True
+        # The profile reader tolerates invalid documents by returning [].
+        # Do not ask for the same credential again if its profile is unreadable.
+        if any(k.startswith('OCV_IMAGE_PROFILE_KEYS_') and v.strip() for k, v in values.items()):
+            return None
+        return False
+
+    return {
+        'language': _readiness_flag(language),
+        'images': _readiness_flag(images),
+        # "image_compatible" alone is not consent to reuse an image credential.
+        'video': _readiness_flag(lambda: video_model_config.load_config()['has_api_key']),
+        'tts': bool(values.get('DASHSCOPE_API_KEY', '').strip()),
+    }
+
+
+@router.get('/service-readiness')
+def service_readiness(request: Request, response: Response):
+    """Local settings hints, not key validation or permission to submit."""
+    from .cloud_client import cloud_client_for
+
+    user = _guard(request)
+    response.headers['Cache-Control'] = 'no-store'
+    return {
+        'cloud_authenticated': _readiness_flag(
+            lambda: cloud_client_for(int(user['id'])).session_snapshot()['authenticated']),
+        'configured': _personal_services(),
+    }
 
 
 @router.get('')

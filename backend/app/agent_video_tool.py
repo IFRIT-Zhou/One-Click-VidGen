@@ -15,12 +15,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import re
 import shutil
 import subprocess
 import threading
 import time
 import uuid
+import wave
+from fractions import Fraction
 from pathlib import Path
 
 from typing import Literal
@@ -28,6 +32,7 @@ from typing import Literal
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 from .agent_tools import WORK_ROOT, _user
 from .agent_tools import read_json as _read, read_state as _state, write_state as _write
@@ -35,10 +40,40 @@ from .agent_tools import read_json as _read, read_state as _state, write_state a
 router = APIRouter(prefix='/api/agent/tools/video')
 API_RATIOS = {'16:9': 16 / 9, '9:16': 9 / 16, '4:3': 4 / 3, '3:4': 3 / 4, '1:1': 1.0, '21:9': 21 / 9}
 MAX_IMAGE = 30 * 1024 * 1024
+MAX_VOICE = 30 * 1024 * 1024
 COMFY_ACTIVE_PER_USER = 3
 _TASK_ID = re.compile(r'^vid_[a-f0-9]{16}$')
 _ACTIVE: dict[tuple[int, str], dict] = {}
 _LOCK = threading.Lock()
+_TELA_DISPATCHING = False
+
+
+def _waiting_limit() -> int:
+    """Only the built-in standalone lane. Never adjust GPU concurrency or another backend's quota."""
+    try:
+        return max(1, min(100, int(os.environ.get('OCV_AGENT_TELA_QUEUE_LIMIT', '20'))))
+    except ValueError:
+        return 20
+
+
+def _tela_tasks() -> list[tuple[int, str]]:
+    # Insertion order is admission order. All queue operations are under _LOCK.
+    return [key for key, task in _ACTIVE.items() if task.get('tela')]
+
+
+def _tela_capacity() -> dict:
+    keys = _tela_tasks()
+    running = int(bool(keys and _ACTIVE[keys[0]].get('running')))
+    waiting = len(keys) - running
+    limit = _waiting_limit()
+    return dict(concurrency=1, running=running, waiting=waiting, waiting_limit=limit,
+                available_slots=max(0, limit - waiting))
+
+
+def _position(key: tuple[int, str]) -> dict:
+    keys = _tela_tasks()
+    ahead = keys.index(key)
+    return dict(queue_ahead=ahead, queue_position=ahead + (0 if _ACTIVE[keys[0]].get('running') else 1))
 
 
 def _folder(user: int, task_id: str) -> Path:
@@ -55,7 +90,60 @@ def nearest_ratio(width: int, height: int) -> str:
 IMAGE_FORMATS = ('image2', 'png_pipe', 'jpeg_pipe', 'webp_pipe', 'bmp_pipe', 'tiff_pipe', 'gif_pipe')
 
 
-def _probe(path: Path) -> dict:
+def _prepare_voice(folder: Path, data: bytes) -> float:
+    """Bound decoding, then measure PCM samples rather than trusting container metadata."""
+    from .pipeline import ffmpeg_binary
+    source, voice = folder / 'recording.bin', folder / 'narration.wav'
+    source.write_bytes(data)
+    try:
+        # Decode slightly past the limit to detect overlong audio, never truncate it silently.
+        subprocess.run([ffmpeg_binary(), '-nostdin', '-v', 'error', '-xerror',
+                        '-protocol_whitelist', 'file', '-format_whitelist', 'wav,mp3,flac,ogg,aac,mov',
+                        '-i', str(source), '-map', '0:a:0', '-t', '14.1', '-map_metadata', '-1',
+                        '-ac', '2', '-ar', '48000', '-c:a', 'pcm_s16le', str(voice)],
+                       capture_output=True, check=True, timeout=30)
+        with wave.open(str(voice), 'rb') as audio:
+            seconds = audio.getnframes() / audio.getframerate()
+    except (subprocess.SubprocessError, wave.Error, EOFError) as exc:
+        raise ValueError('配音无法解码，请使用有效的 WAV、MP3、M4A、AAC、FLAC 或 OGG 音频') from exc
+    finally:
+        source.unlink(missing_ok=True)
+    if not 1 <= seconds <= 14:
+        raise ValueError(f'本地 Tela 对口型需要 1–14 秒配音，请先{"分段" if seconds > 14 else "补足时长"}；未生成视频')
+    return seconds
+
+
+def _clip_timing(stream: dict, duration: float, requested: float | None, *, has_audio=False) -> dict:
+    """Describe the delivered video stream. Never infer a frame count from the container's audio tail."""
+    fps = None
+    for name in ('avg_frame_rate', 'r_frame_rate'):
+        try:
+            rate = Fraction(str(stream.get(name)))
+            if rate > 0:
+                fps = round(float(rate), 6)
+                break
+        except (ValueError, ZeroDivisionError, OverflowError):
+            pass
+    frames = str(stream.get('nb_frames', ''))
+    count = int(frames) if frames.isdecimal() and int(frames) > 0 else None
+    try:
+        picture = float(stream.get('duration'))
+    except (ValueError, TypeError):
+        picture = 0
+    if not picture > 0:
+        try:
+            picture = float(int(stream['duration_ts']) * Fraction(str(stream['time_base'])))
+        except (KeyError, TypeError, ValueError, ZeroDivisionError, OverflowError):
+            picture = 0
+    trim = None
+    if picture > 0 or not has_audio:
+        end = min(duration, picture if picture > 0 else duration, requested or duration)
+        trim = {'start': 0, 'end': round(end, 6)}
+    return dict(fps=fps, frame_count=count, requested_duration=requested,
+                recommended_trim=trim)
+
+
+def _probe(path: Path, *, voice_duration: float | None = None, requested: float | None = None) -> dict:
     """Read a finished clip; anything that is not a real moving video is rejected."""
     from .agent_shot_kit import _probe as probe
     try:
@@ -67,11 +155,18 @@ def _probe(path: Path) -> dict:
     duration = float(fmt.get('duration') or (stream or {}).get('duration') or 0)
     if not stream or any(name in str(fmt.get('format_name') or '') for name in IMAGE_FORMATS) or duration <= 0.1:
         raise ValueError('生成结果不是有效视频（可能是预览图片或空文件），不会当作成片交付')
+    audio = [s for s in info.get('streams') or [] if s.get('codec_type') == 'audio']
+    if voice_duration is not None:
+        # Container duration alone can hide a short picture track or missing narration tail.
+        if (len(audio) != 1 or abs(float(audio[0].get('duration') or 0) - voice_duration) > .025
+                or abs(float(stream.get('duration') or 0) - voice_duration) > 1 / 24 + .001):
+            raise ValueError('对口型成片缺少原声或音画时长与配音不符，未交付')
     return {'file': str(path), 'bytes': path.stat().st_size, 'width': stream.get('width'),
             'height': stream.get('height'), 'duration': round(duration, 3),
+            **_clip_timing(stream, duration, voice_duration or requested, has_audio=bool(audio)),
             'container': str(fmt.get('format_name') or ''),
             'brand': str((fmt.get('tags') or {}).get('major_brand') or '').strip(),
-            'has_audio': any(s.get('codec_type') == 'audio' for s in info.get('streams') or [])}
+            'has_audio': bool(audio)}
 
 
 MP4_BRANDS = ('isom', 'iso2', 'iso4', 'iso5', 'iso6', 'mp41', 'mp42', 'avc1', 'dash', 'msnv')
@@ -208,7 +303,16 @@ def _run_comfy(folder: Path, user: int, request: dict, task: dict):
         known = video_task_state(user, state['prompt_id'], request['profile_id'])
         if known in {'missing', 'failed'}:
             return 'failed', ('ComfyUI 里已找不到原任务（可能重启过）' if known == 'missing' else 'ComfyUI 原任务已失败') \
-                + '；本机不计费，可直接重新提交'
+                + '；OCV 本机不计费，外部服务是否收费请先核实，不会自动重提'
+
+    def tela_progress(**fields):
+        # A heartbeat proves the worker is alive, not that another step was sampled.
+        running = fields['phase'] != 'waiting_gpu'
+        with _LOCK:
+            if running and not task.get('running'):
+                fields['started_at'] = time.time()
+            task['running'] = running
+            _write(folder, status='running' if running else 'queued', **fields)
 
     def submitted(prompt_id):
         task['prompt_id'] = prompt_id
@@ -217,12 +321,15 @@ def _run_comfy(folder: Path, user: int, request: dict, task: dict):
             from .comfyui_bridge import cancel_prompt
             _write(folder, comfyui_cancel=cancel_prompt(user, request['profile_id'], prompt_id))
     raw = folder / 'comfy_output.bin'
+    voice = folder / 'narration.wav' if request.get('lipsync') else None
     try:
         run_video_profile(user, request['profile_id'], prompt=request['prompt'], image_path=folder / 'input.jpg',
                           duration=request['duration'], ratio=request['ratio'], output_path=raw,
-                          progress=lambda message: _write(folder, progress=str(message)[:300]),
+                          progress=None if task.get('tela') else lambda message: _write(folder, progress=str(message)[:300]),
+                          **({'tela_progress': tela_progress} if task.get('tela') else {}),
                           should_stop=lambda: bool(task.get('cancelled')),
                           existing_prompt_id=state.get('prompt_id') or '', on_submitted=submitted,
+                          audio_path=voice, reference_audio_lipsync=bool(voice), deliver_original_voice=bool(voice),
                           resolution=request['resolution'], interrupt_on_stop=False)
     except ComfyUIStopped:
         if request['profile_id'].startswith('ocv-h3-tela-'):
@@ -231,7 +338,8 @@ def _run_comfy(folder: Path, user: int, request: dict, task: dict):
         return 'cancelled', ('已停止，ComfyUI 已确认移除或中断本任务' if outcome in {'removed', 'interrupted'} else
                              '已停止等待；未能确认 ComfyUI 已停止本任务，它可能仍在运行')
     except Exception as exc:  # noqa: BLE001
-        return 'failed', str(exc)[:800] + '（OCV 不收费，可直接重新提交）'
+        return 'failed', str(exc)[:800] + ('（本地 Tela，OCV 不收费）' if task.get('tela') else
+                                           '（OCV 不收费，外部服务可能另计，请核实原任务后再决定是否重做）')
     try:
         _as_mp4(raw, folder / 'clip.mp4')
     except ValueError as exc:
@@ -244,7 +352,10 @@ def _run_comfy(folder: Path, user: int, request: dict, task: dict):
 def _worker(folder: Path, user: int, task_id: str, task: dict):
     request = _read(folder / 'request.json')
     try:
-        _write(folder, status='running', error='')
+        if task.get('tela'):
+            _write(folder, phase='waiting_gpu', progress='已轮到本任务，等待本机显卡', heartbeat_at=time.time())
+        else:
+            _write(folder, status='running', error='')
         if request['backend'] == 'api':
             status, error = _run_api(folder, request, task)
         else:
@@ -252,7 +363,10 @@ def _worker(folder: Path, user: int, task_id: str, task: dict):
         result = None
         if status == 'completed':
             try:
-                result = _probe(folder / 'clip.mp4')
+                result = _probe(folder / 'clip.mp4', requested=request['duration'],
+                                voice_duration=request['duration'] if request.get('lipsync') else None)
+                if request.get('lipsync'):
+                    result.update(lipsync=True, audio_source='original', voice_duration=request['duration'])
             except ValueError as exc:
                 (folder / 'clip.mp4').unlink(missing_ok=True)
                 status, error = 'failed', str(exc)
@@ -262,6 +376,8 @@ def _worker(folder: Path, user: int, task_id: str, task: dict):
     except Exception as exc:  # noqa: BLE001
         final = dict(status='unknown' if request.get('backend') == 'api' else 'failed', error=str(exc)[:800],
                      progress='', **(_resume_fields(folder) if request.get('backend') == 'api' else {}))
+    if task.get('tela'):
+        final.update(phase=final['status'], finished_at=time.time())
     # Final state and leaving _ACTIVE happen together, so a reader never sees a stale "interrupted".
     with _LOCK:
         try:
@@ -270,14 +386,60 @@ def _worker(folder: Path, user: int, task_id: str, task: dict):
             _ACTIVE.pop((user, task_id), None)
 
 
-def _launch(folder: Path, user: int, task_id: str, backend: str):
-    task = {'backend': backend}
+def _dispatch_tela():
+    """One consumer, shared by both recipes and by all local users. The project GPU lease still applies."""
+    global _TELA_DISPATCHING
+    while True:
+        with _LOCK:
+            keys = _tela_tasks()
+            if not keys:
+                _TELA_DISPATCHING = False
+                return
+            key = keys[0]
+            task = _ACTIVE[key]
+            task['claimed'] = True
+        try:
+            _worker(task['folder'], *key, task)
+        except Exception:
+            # A failed state-file write must not strand the entire queue or replay this job.
+            logging.exception('单项 Tela 任务结束异常：%s', key[1])
+            with _LOCK:
+                _ACTIVE.pop(key, None)
+
+
+def _launch(folder: Path, user: int, task_id: str, backend: str, *, initial=None):
+    global _TELA_DISPATCHING
+    key = (user, task_id)
+    tela = (initial or {}).get('runtime') == 'tela'
+    task = {'backend': backend, 'tela': tela, 'folder': folder}
     with _LOCK:
-        if (user, task_id) in _ACTIVE:
+        if key in _ACTIVE:
             raise HTTPException(409, '该任务正在运行')
-        _ACTIVE[(user, task_id)] = task
-        _write(folder, status='queued', error='')  # before the worker starts: never overwrites its result
-    threading.Thread(target=_worker, args=(folder, user, task_id, task), daemon=True).start()
+        if tela:
+            capacity = _tela_capacity()
+            if not capacity['available_slots']:
+                raise HTTPException(422, f"本地 Tela 等待队列已满（{capacity['waiting_limit']} 条），"
+                                         "未创建任务。请稍后提交，或先取消不需要的排队任务。")
+        elif backend == 'comfyui' and initial is not None:
+            busy = sum(owner == user and t['backend'] == 'comfyui' and not t.get('tela')
+                       for (owner, _), t in _ACTIVE.items())
+            if busy >= COMFY_ACTIVE_PER_USER:
+                raise HTTPException(422, f'外接工作流已有 {busy} 条在排队或生成，请等完成后再提交')
+        # Admit, persist and publish the task as one operation. Rejected requests leave no phantom state.
+        _write(folder, status='queued', error='', **(initial or {}))
+        _ACTIVE[key] = task
+        try:
+            if tela:
+                position = _position(key)
+                if not _TELA_DISPATCHING:
+                    threading.Thread(target=_dispatch_tela, daemon=True, name='ocv-agent-tela').start()
+                    _TELA_DISPATCHING = True
+                return position
+            threading.Thread(target=_worker, args=(folder, user, task_id, task), daemon=True).start()
+            return {}
+        except Exception:
+            _ACTIVE.pop(key, None)
+            raise
 
 
 def _has_image_input(profile: dict) -> bool:
@@ -292,10 +454,31 @@ class VideoResume(BaseModel):
         '取得用户同意后传 true'))
 
 
+def _tela_access(user: int) -> dict:
+    """Summarise the current account's human-only gate; never expose its binding or receipt."""
+    from . import h3_terms
+    entry = 'AI 助手 → MiniMax H3 使用条件'
+    try:
+        current = h3_terms.status(user)
+    except HTTPException as exc:
+        return dict(code='H3_TERMS_UNAVAILABLE', accepted=False, needs_confirmation=False,
+                    settings_path=entry, message=str(exc.detail))
+    if current['blocked']:
+        return dict(code='H3_REGION_BLOCKED', accepted=False, needs_confirmation=False,
+                    settings_path=entry, message='当前地区不能使用 MiniMax H3，请改用其他模型。')
+    if not current['accepted']:
+        return dict(code='H3_CONFIRMATION_REQUIRED', accepted=False, needs_confirmation=True,
+                    settings_path=entry, message=h3_terms.REQUIRED)
+    return dict(code='H3_ACCEPTED', accepted=True, needs_confirmation=False, settings_path=entry, message='')
+
+
 @router.get('/options')
 def options(request: Request):
     user = _user(request)
-    result = {'ratios_api': list(API_RATIOS), 'resolutions': ['480p', '720p', '1080p']}
+    access = _tela_access(user)
+    result = {'ratios_api': list(API_RATIOS), 'resolutions': ['480p', '720p', '1080p'], 'h3_access': access}
+    with _LOCK:
+        result['tela_queue'] = _tela_capacity()
     try:
         config = _api_config()
         protocol = config.get('protocol', 'async_task')
@@ -318,9 +501,11 @@ def options(request: Request):
                               '用户配置的外部 ComfyUI 地址；图片会发送到那里，可能在别的机器上'),
                     'default_resolution': p.get('resolution_preset') or ('1664x936' if p.get('runtime') == 'tela' else '720p'),
                     'takes_image': _has_image_input(p),
-                    **({'runtime': 'tela', 'available': tela_ready, 'max_duration': 14,
+                    **({'runtime': 'tela', 'available': tela_ready and access['accepted'], 'max_duration': 14,
+                        'installed': tela_ready, 'needs_confirmation': access['needs_confirmation'],
+                        'supports_lipsync': True, 'lipsync_input': '可选配音 1–14 秒，MCP 顶层 audio_path；时长跟随原声，不用填 duration',
                         'prompt_format': 'h3_ref2va', 'prompt_required': '调用方先写 H3 六段式提示词，不接受普通动作描述，OCV 不另外调用语言模型。',
-                        'reason': '' if tela_ready else '请先按本地 Tela 安装指引补齐运行环境与模型'}
+                        'reason': access['message'] or ('' if tela_ready else '请先按本地 Tela 安装指引补齐运行环境与模型')}
                        if p.get('runtime') == 'tela' else {})}
                    for p in _profiles(user) if p.get('kind') == 'video']
         result['comfyui'] = {'available': any(p['takes_image'] and p.get('available', True) for p in presets), 'presets': presets,
@@ -336,7 +521,8 @@ def options(request: Request):
 async def create(request: Request, file: UploadFile = File(...),
                  backend: Literal['api', 'comfyui'] = Form(..., description='api＝用户自己的视频 API（计费）；comfyui＝本地 Tela 或外部工作流（OCV 不收费）'),
                  prompt: str = Form(..., description='主体动作、镜头运动与节奏。Tela 需调用方提供 H3 六段式提示词，图片作参考，不锁定首帧。'),
-                 duration: float = Form(..., description='秒。api 为 4–30 的整数（上限看服务商模型）；本地 Tela 为 1–14，外部工作流为 1–30'),
+                 duration: float | None = Form(None, description='仅对口型可省略（按原声时长）。api 为 4–30 的整数秒；本地 Tela 为 1–14，外部工作流为 1–30'),
+                 reference_audio: UploadFile | None = File(None, description='本地 Tela 独立对口型配音，1–14 秒，最多 30 MB'),
                  ratio: str = Form('auto', description='auto＝按首帧图选最接近的比例；api 只支持 16:9/9:16/4:3/3:4/1:1/21:9，comfyui 任意如 5:4'),
                  resolution: str = Form('', description='480p/720p/1080p，留空用设置里的默认'),
                  profile_id: str = Form('', description='comfyui 必填：ocv_agent_video_options 里的预设 profile_id')):
@@ -344,6 +530,12 @@ async def create(request: Request, file: UploadFile = File(...),
     prompt, ratio, resolution = prompt.strip(), ratio.strip() or 'auto', resolution.strip()
     if backend not in {'api', 'comfyui'}:  # exact values only, same rule as the MCP cost check
         raise HTTPException(422, 'backend 只能是 api（个人视频 API）或 comfyui；集群 H3 请走项目流程')
+    if reference_audio is not None:
+        from .local_tela import RECIPES
+        if backend != 'comfyui' or profile_id not in RECIPES:
+            raise HTTPException(422, '独立对口型仅支持本地 Tela 4+2 或 6+3，不向其他渠道发送配音')
+    elif duration is None:
+        raise HTTPException(422, '未提供对口型配音，请填写视频时长 duration')
     if not prompt or len(prompt) > 20480:
         raise HTTPException(422, '描述不能为空，且不超过 20480 字')
     if resolution and resolution not in {'480p', '720p', '1080p'}:
@@ -380,13 +572,24 @@ async def create(request: Request, file: UploadFile = File(...),
         else:
             from .comfyui_bridge import video_profile
             from .h3_limits import parse_ratio
-            if not 1 <= duration <= 30:
+            if duration is not None and not 1 <= duration <= 30:
                 raise ValueError('时长须在 1–30 秒之间')
             if parse_ratio(ratio) is None:
                 raise ValueError('比例写法如 16:9、4:3、1:1，或用 auto')
             if not profile_id:
                 raise ValueError('本机生成需要 profile_id；用 ocv_agent_video_options 查看可用预设')
             profile = video_profile(user, profile_id)
+            if reference_audio is not None:
+                if profile.get('runtime') != 'tela' or profile['id'] != profile_id:
+                    raise ValueError('独立对口型仅支持本地 Tela')
+                audio_data = await reference_audio.read(MAX_VOICE + 1)
+                if not audio_data or len(audio_data) > MAX_VOICE:
+                    raise ValueError('配音为空或超过 30 MB')
+                seconds = await run_in_threadpool(_prepare_voice, folder, audio_data)
+                if duration is not None and not abs(duration - seconds) <= 1 / 24:
+                    raise ValueError(f'配音实际为 {seconds:.3f} 秒，与 duration 不符。请省略 duration 或先剪好配音')
+                duration = seconds
+                record['lipsync'] = True
             if profile.get("runtime") == "tela":
                 from . import local_tela
                 from .h3_prompt_agent import validate_standalone_h3
@@ -394,39 +597,47 @@ async def create(request: Request, file: UploadFile = File(...),
                 profile_id = profile["id"]
                 size = _video_dimensions({**profile, "resolution_preset": resolution}, ratio)
                 local_tela.layout(*size, duration)
-                record.update(prompt=validate_standalone_h3(prompt, duration), prompt_format='h3_ref2va')
+                record.update(prompt=validate_standalone_h3(prompt, duration, lipsync=reference_audio is not None),
+                              prompt_format='h3_ref2va')
                 from . import h3_terms
                 h3_terms.require(user)
                 local_tela.require_ready()
             if not _has_image_input(profile):
                 raise ValueError('这个 ComfyUI 预设没有图片输入，不能用来图生视频；请换一个 takes_image=true 的预设')
-            with _LOCK:
-                busy = sum(1 for (owner, _), t in _ACTIVE.items() if owner == user and t.get('backend') == 'comfyui')
-            if busy >= COMFY_ACTIVE_PER_USER:
-                raise ValueError(f'本机已有 {busy} 条在排队或生成，请等完成后再提交')
             record.update(duration=float(duration), profile_id=profile_id,
+                          runtime='tela' if profile.get('runtime') == 'tela' else 'external',
                           resolution=resolution or ('' if profile.get('runtime') == 'tela' else profile.get('resolution_preset') or '720p'))
             if record['resolution'] == 'custom':
                 record['resolution'] = ''
+        (folder / 'request.json').write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding='utf-8')
+        initial = dict(task_id=task_id, backend=backend, ratio=ratio, duration=record['duration'],
+                       resolution=record['resolution'], paid=backend == 'api', lipsync=bool(record.get('lipsync')),
+                       created_at=time.time())
+        if backend == 'comfyui':
+            initial.update(runtime=record['runtime'], profile_id=record['profile_id'])
+        if record.get('runtime') == 'tela':
+            initial.update(phase='queued', progress='等待前面的单项 Tela 任务')
+        position = _launch(folder, user, task_id, backend, initial=initial)
     except HTTPException:
         shutil.rmtree(folder, ignore_errors=True)
         raise
     except Exception as exc:  # noqa: BLE001 - nothing was submitted
         shutil.rmtree(folder, ignore_errors=True)
         raise HTTPException(422, str(exc)[:500]) from exc
-    (folder / 'request.json').write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding='utf-8')
-    _write(folder, task_id=task_id, status='queued', backend=backend, ratio=ratio, duration=record['duration'],
-           resolution=record['resolution'], paid=backend == 'api', created_at=time.time())
-    _launch(folder, user, task_id, backend)
     return {'task_id': task_id, 'status': 'queued', 'backend': backend, 'ratio': ratio,
-            'message': '已开始；用 ocv_agent_video_status 查看进度与结果。'}
+            **position, 'message': '已接收；用 ocv_agent_video_status 查看进度与结果。'}
 
 
 def _live_state(user: int, task_id: str) -> tuple[Path, dict]:
     folder = _folder(user, task_id)
     with _LOCK:
         state = _state(folder)
-        active = (user, task_id) in _ACTIVE
+        key = (user, task_id)
+        active = key in _ACTIVE
+        if active and _ACTIVE[key].get('tela'):
+            state.update(_position(key))
+            if _ACTIVE[key].get('cancelled'):
+                state.update(cancel_requested=True, progress='正在停止本地 Tela 任务')
     if not state:
         raise HTTPException(404, '视频任务不存在')
     if state.get('status') in {'queued', 'running'} and not active:
@@ -437,10 +648,17 @@ def _live_state(user: int, task_id: str) -> tuple[Path, dict]:
                      'error': {'query': 'OCV 重启，等待中断；用 resume 继续查询原任务，不会重新付费提交',
                                'first_submit': 'OCV 重启时还没提交给服务商；继续就是首次付费生成，需要 start_generation=true'
                                }.get(fields['resume_kind'], 'OCV 重启时付费提交的结果不明；为避免重复扣费不会自动重提，请用户到服务商后台核对')}
+        elif state.get('runtime') == 'tela':
+            state.update(status='interrupted', phase='interrupted', progress='', resume_available=False,
+                         error='OCV 已重启，这条本地 Tela 任务已中断，不会自动重做。请核对已有素材后决定是否重新生成。')
         else:
             state = {**state, 'status': 'interrupted', 'resume_available': bool(state.get('prompt_id')),
                      'error': 'OCV 重启，等待中断；用 resume 继续等本机原任务' if state.get('prompt_id')
                      else '本地任务已中断，未保存可查询的任务号；本机不计费，可直接重新提交'}
+    if state.get('runtime') == 'tela' and isinstance(state.get('created_at'), (int, float)):
+        end = time.time() if active else state.get('finished_at') or state.get('updated_at')
+        if isinstance(end, (int, float)):
+            state['elapsed_seconds'] = round(max(0, end - state['created_at']), 2)
     return folder, state
 
 
@@ -464,11 +682,17 @@ def cancel(task_id: str, request: Request):
     with _LOCK:
         task = _ACTIVE.get((user, task_id))
         if task is None:
-            return {**state, 'message': '任务没有在运行，无需停止'}
+            latest = _state(folder) if state.get('status') in {'queued', 'running'} else state
+            return {**latest, 'message': '任务没有在运行，无需停止'}
+        if task.get('tela') and not task.get('claimed'):
+            _write(folder, status='cancelled', phase='cancelled', progress='', finished_at=time.time(),
+                   error='已取消排队，未启动本地 Tela 生成')
+            del _ACTIVE[(user, task_id)]
+            return {'task_id': task_id, 'status': 'cancelled', 'message': '已从本地 Tela 等待队列移除，未启动生成'}
         task['cancelled'] = True
+        if task.get('tela'):
+            return {'task_id': task_id, 'status': 'cancelling', 'message': '正在停止本地 Tela 任务，请查询最终状态'}
     if state.get('backend') == 'comfyui':
-        if _read(folder / 'request.json').get('profile_id', '').startswith('ocv-h3-tela-'):
-            return {'task_id': task_id, 'status': 'cancelling', 'message': '正在停止本地 Tela 生成'}
         prompt_id = task.get('prompt_id') or state.get('prompt_id')
         if not prompt_id:
             return {'task_id': task_id, 'status': 'cancelling', 'comfyui': 'pending_submission',
@@ -492,6 +716,8 @@ def resume(task_id: str, request: Request, data: VideoResume | None = None):
         raise HTTPException(409, '该任务正在运行')
     if state.get('status') == 'completed':
         return {**state, 'message': '已完成，无需继续'}
+    if state.get('runtime') == 'tela':
+        raise HTTPException(409, '本地 Tela 没有可继续查询的远端任务，不会自动重做。请先核对已有素材。')
     if state.get('backend') == 'api':
         kind = api_resume_kind(folder)
         if kind is None:
@@ -506,3 +732,135 @@ def resume(task_id: str, request: Request, data: VideoResume | None = None):
     _launch(folder, user, task_id, state['backend'])
     return {'task_id': task_id, 'status': 'running',
             'message': '开始首次付费生成（创建时已计入预算）' if first else '继续查询原任务，不会重新提交'}
+
+
+# Read-only inventory across the standalone tools. Use the same task IDs and
+# download operations as the individual tools; never trust a recorded path.
+_OUTPUTS = {
+    'tts': ('audio.wav', 'ocv_agent_tts_audio'),
+    'video': ('clip.mp4', 'ocv_agent_video_file'),
+    'image': ('result.png', 'ocv_image_studio_file'),
+}
+
+
+def _asset_file(root: Path, path: Path) -> bool:
+    """Reject links/junctions redirecting any part of a user's asset path."""
+    try:
+        return path.is_file() and path.resolve(strict=True) == root.resolve(strict=True) / path.relative_to(root)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _asset_input(kind, root, folder, state, include_text):
+    if kind == 'image':
+        source = state
+        summary = {k: source[k] for k in ('provider', 'method', 'rh_model', 'ratio', 'resolution',
+                                          'transparent_background') if k in source}
+        summary['reference_count'] = len(source['references']) if isinstance(source.get('references'), list) else 0
+    else:
+        source = _read(folder / 'request.json') if _asset_file(root, folder / 'request.json') else {}
+        fields = ('engine', 'sentence_count', 'chunk_count', 'retake_of') if kind == 'tts' else (
+            'backend', 'runtime', 'profile_id', 'ratio', 'resolution', 'duration', 'lipsync')
+        summary = {k: state[k] for k in fields if k in state}
+    text = source.get('text' if kind == 'tts' else 'prompt')
+    if isinstance(text, str):
+        summary['characters'] = len(text)
+        if include_text:
+            summary['preview'] = text[:96]
+    return summary
+
+
+def _asset_output(kind, root, folder, state):
+    name, operation = _OUTPUTS[kind]
+    path = folder / name
+    if state.get('status') != 'completed' or not _asset_file(root, path):
+        return None
+    try:
+        size = path.stat().st_size
+    except OSError:  # Removed between listing and reading the metadata.
+        return None
+    if not size:
+        return None
+    result = state if kind == 'image' else state.get('result')
+    if not isinstance(result, dict):
+        return None
+    keys = ('width', 'height', 'duration', 'has_audio', 'lipsync', 'voice_duration', 'sample_rate', 'duration_delta',
+            'fps', 'frame_count', 'requested_duration')
+    meta = {k: result[k] for k in keys if isinstance(result.get(k), (int, float))}
+    if kind == 'video' and result.get('audio_source') == 'original':
+        meta['audio_source'] = 'original'
+    trim = result.get('recommended_trim')
+    if isinstance(trim, dict) and all(isinstance(trim.get(k), (int, float)) for k in ('start', 'end')):
+        meta['recommended_trim'] = {k: trim[k] for k in ('start', 'end')}
+    params = {'identity': folder.name, 'name': name} if kind == 'image' else {'task_id': folder.name}
+    return {**meta, 'file': str(path), 'bytes': size,
+            'download': {'operation': operation, 'arguments': {'path': params}}}
+
+
+@router.get('/assets/list')
+def assets(request: Request, kind: Literal['all', 'tts', 'image', 'video'] = 'all',
+           ids: str = '', offset: int = 0, limit: int = 20, include_text: bool = False):
+    """List only this user's saved tasks. Explicit ID batches preserve the caller's order."""
+    from . import agent_tools, image_studio
+    user = _user(request)
+    if not 1 <= limit <= 50 or offset < 0:
+        raise HTTPException(422, 'limit 需在 1–50 之间，offset 不得为负')
+    sources = {
+        'tts': (agent_tools.WORK_ROOT, Path(str(user), 'tools', 'tts'), agent_tools._TASK_ID),
+        'image': (image_studio.ROOT, Path(str(user)), re.compile(r'[a-f0-9]{32}')),
+        'video': (WORK_ROOT, Path(str(user), 'tools', 'video'), _TASK_ID),
+    }
+    wanted = [i.strip() for i in ids.split(',')] if ids else []
+    if len(wanted) > 50 or any(not any(p.fullmatch(i) for _, _, p in sources.values()) for i in wanted):
+        raise HTTPException(422, 'ids 应为逗号分隔的单项任务编号，一次最多 50 个')
+    wanted = list(dict.fromkeys(wanted))
+    found = {}
+    for media, (root, relative, pattern) in sources.items():
+        if kind not in ('all', media):
+            continue
+        base = root / relative
+        if not base.is_dir() or base.resolve() != root.resolve() / relative:
+            continue
+        # Only the task-level records, never synthesis work folders or provider responses.
+        for task_id in wanted or (p.name for p in base.iterdir()):
+            if not pattern.fullmatch(task_id):
+                continue
+            folder = base / task_id
+            record = folder / ('record.json' if media == 'image' else 'state.json')
+            if not _asset_file(root, record):
+                continue
+            if media == 'image':
+                with image_studio.LOCK:
+                    state = _read(record)
+                    if state.get('status') in ('queued', 'running') and (user, task_id) not in image_studio.ACTIVE:
+                        state['status'] = 'failed'  # Same restart behavior as Image Studio history.
+            else:
+                lookup = agent_tools._live_state if media == 'tts' else _live_state
+                try:
+                    _, state = lookup(user, task_id)
+                except HTTPException as exc:
+                    if exc.status_code == 404:
+                        continue
+                    raise
+            if (state.get('id' if media == 'image' else 'task_id') != task_id
+                    or not isinstance(state.get('created_at', 0), (int, float))):
+                continue
+            # Avoid retaining full sentence/chunk timelines while sorting long histories.
+            if media == 'tts' and isinstance(state.get('result'), dict):
+                state['result'] = {key: state['result'][key] for key in ('duration', 'sample_rate', 'duration_delta')
+                                   if key in state['result']}
+            found[task_id] = (media, root, folder, state)
+    order = ([i for i in wanted if i in found] if wanted else
+             sorted(found, key=lambda i: (found[i][-1].get('created_at', 0), i), reverse=True))
+    items = []
+    for task_id in order[offset:offset + limit]:
+        media, root, folder, state = found[task_id]
+        items.append({'task_id': task_id, 'kind': media, 'status': state.get('status'),
+                      'created_at': state.get('created_at'),
+                      **{k: state[k] for k in ('phase', 'queue_position', 'queue_ahead', 'elapsed_seconds',
+                                               'heartbeat_at', 'last_progress_at', 'cancel_requested')
+                         if media == 'video' and k in state},
+                      'input': _asset_input(media, root, folder, state, include_text),
+                      'result': _asset_output(media, root, folder, state)})
+    return {'items': items, 'total': len(found), 'offset': offset, 'limit': limit,
+            'missing_ids': [i for i in wanted if i not in found]}

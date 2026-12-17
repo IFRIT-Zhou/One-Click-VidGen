@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -176,6 +177,27 @@ class FakeCloud:
 
 
 class PureTests(unittest.TestCase):
+    def test_progress_write_failure_keeps_monitoring_local_child(self):
+        with patch.object(tools.subprocess, 'Popen') as popen, \
+                patch.object(tools, 'write_state', side_effect=[PermissionError('locked'), None]) as write:
+            proc = popen.return_value
+            proc.stdout = ['[DRAMA3] 本地配音 1/2 完成', '[DRAMA3] 本地配音 2/2 完成']
+            proc.returncode = 0
+            tools._run_local(['test'], {'folder': Path('unused'), 'total_chunks': 2})
+            self.assertEqual([call.kwargs['done_chunks'] for call in write.call_args_list], [1, 2])
+            proc.wait.assert_called_once_with()
+
+    def test_reports_only_completed_chunks_from_director(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tools.subprocess, 'Popen') as popen:
+            proc = popen.return_value
+            proc.stdout = ['[DRAMA3] 本地配音 1/3 完成', '[TTS_PROGRESS] 配音进度 2/3：原文第 2 句已生成',
+                           '[DRAMA3] 本地配音 1/3 完成', '[DRAMA3] 本地配音 3/4 完成']
+            proc.returncode = 0
+            tools._run_local(['test'], {'folder': Path(tmp), 'total_chunks': 3})
+            state = tools.read_state(Path(tmp))
+            self.assertEqual(state['done_chunks'], 2)
+            self.assertGreater(state['last_chunk_at'], 0)
+
     def test_split_sentences(self):
         self.assertEqual(tools.split_sentences('第一句。第二句！\n第三句？好。'), ['第一句。', '第二句！', '第三句？好。'])
         self.assertEqual(tools.split_sentences('……'), [])
@@ -341,6 +363,80 @@ class ApiTests(unittest.TestCase):
         return self.root / 'agent_work' / '7' / 'tools' / 'tts' / task_id
 
     # ---- local engines
+    def test_waiting_and_busy_report_real_slot(self):
+        busy, release = threading.Event(), threading.Event()
+
+        def run(command, task):
+            busy.set()
+            release.wait(5)
+            fake_local_synthesis(Path(command[command.index('--chunks-json') + 1]).parent)
+
+        args = dict(engine='drama3', text='本机配音。', drama3_reference_text='参考原话。')
+        with patch.object(tools, '_precheck'), patch.object(tools, '_run_local', side_effect=run):
+            first = self.post(**args).json()['task_id']
+            self.assertTrue(busy.wait(3))
+            second = self.post(**args).json()['task_id']
+            try:
+                for _ in range(40):
+                    state = tools._live_state(self.user, second)[1]
+                    if state.get('queue_position'):
+                        break
+                    time.sleep(.02)
+                self.assertEqual((state['phase'], state['queue_position'], state['gpu_task_id']),
+                                 ('waiting_gpu', 1, first))
+                current = tools._live_state(self.user, first)[1]
+                self.assertEqual((current['resource'], current['phase'], current['done_chunks']),
+                                 ('local_gpu', 'synthesizing', 0))
+            finally:
+                release.set()
+                self.wait(first)
+                self.wait(second)
+
+    def test_local_timeline_and_immutable_retake(self):
+        batches = []
+
+        def run(command, task):
+            path = Path(command[command.index('--chunks-json') + 1])
+            batches.append(json.loads(path.read_text('utf-8')))
+            fake_local_synthesis(path.parent)
+            if len(batches) == 2:
+                write_wav(path.parent / 'segments' / 'seg_001.wav', .8)
+
+        text = '  先看清，后判断。\r\n\n  短。接着继续。'
+        with patch.object(tools, '_precheck'), patch.object(tools, '_run_local', side_effect=run):
+            first = self.post(engine='drama3', text=text, drama3_reference_text='参考原话。',
+                              paragraph_ids=['intro', 'chapter-1'], split_clauses=True).json()['task_id']
+            state = self.wait(first)
+            self.assertEqual(state['status'], 'completed', state)
+            self.assertEqual((state['phase'], state['done_chunks'], state['total_chunks']), ('completed', 4, 4))
+            self.assertGreater(state['last_chunk_at'], 0)
+            before = state['result']
+            self.assertEqual([p['paragraph_id'] for p in before['paragraphs']], ['intro', 'chapter-1'])
+            for row in before['sentences']:
+                for span in [row, *row['chunks']]:
+                    self.assertEqual(text[span['char_start']:span['char_end']], span['text'])
+            self.assertEqual(before['sentences'][0]['chunks'][1]['start'], .5)
+            original = Path(before['file']).read_bytes()
+            for bad in [[], [{'index': 4}], [{'index': 1}, {'index': 1}], [{'index': 1, 'text': '改变句数。分成两句。'}]]:
+                self.assertEqual(self.resume(first, retake_sentences=bad).status_code, 422)
+            self.assertEqual(self.resume(first, start_generation=True, retake_sentences=[{'index': 2}]).status_code, 422)
+            retake = self.resume(first, retake_sentences=[{'index': 2, 'text': '请重新说一遍。'}])
+            self.assertEqual(retake.status_code, 200, retake.text)
+            second = retake.json()['task_id']
+            self.assertNotEqual(first, second)
+            state = self.wait(second)
+            self.assertEqual(state['status'], 'completed', state)
+            self.assertEqual(batches[1], ['请重新说一遍。'])
+            after = state['result']
+            self.assertEqual(after['duration_delta'], .3)
+            self.assertEqual(after['sentences'][1]['duration_delta'], .3)
+            self.assertEqual(after['sentences'][2]['start_delta'], .3)
+            self.assertEqual(after['sentences'][2]['paragraph_id'], 'chapter-1')
+            self.assertEqual(Path(before['file']).read_bytes(), original)
+            self.assertEqual([s['retaken'] for s in after['sentences']], [False, True, False])
+            self.user += 1
+            self.assertEqual(self.resume(first, retake_sentences=[{'index': 2}]).status_code, 404)
+
     def test_local_engine_end_to_end(self):
         seen = {}
 
@@ -954,6 +1050,23 @@ class ApiTests(unittest.TestCase):
                 self.assertTrue(3 <= audio.getnframes() / audio.getframerate() <= 30)
         with self.assertRaises(ValueError):
             resolve_voice_reference(load_indextts25_config(), 'ocv:../../secret')
+
+    def test_voice_discovery_checks_components_without_synthesis_or_fallback(self):
+        with patch('backend.app.indextts25_local.load_indextts25_config') as index, \
+             patch('backend.app.drama3_local.ready') as drama, \
+             patch.object(tools, '_new_tts') as submit:
+            index.return_value.ready = True
+            drama.return_value = False
+            engines = self.client.get('/api/agent/tools/voices').json()['engines']
+            self.assertIs(engines['indextts25']['component_ready'], True)
+            self.assertIs(engines['drama3']['component_ready'], False)
+            index.side_effect = OSError('unreadable')
+            drama.return_value = True
+            engines = self.client.get('/api/agent/tools/voices').json()['engines']
+            self.assertIsNone(engines['indextts25']['component_ready'])
+            self.assertIs(engines['drama3']['component_ready'], True)
+            self.assertNotIn('component_ready', engines['qwen'])
+            submit.assert_not_called()
 
     def test_voices_lists_engines(self):
         body = self.client.get('/api/agent/tools/voices').json()

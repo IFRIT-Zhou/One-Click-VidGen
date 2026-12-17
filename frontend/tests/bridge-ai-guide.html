@@ -5,11 +5,12 @@ import CodexBridgePanel from '../src/components/CodexBridgePanel.vue'
 const legacy=new URLSearchParams(location.search).has('legacy')
 const state={calls:[],clipboard:'',clipboardFails:false,openedProject:''};window.fixture=state
 Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{if(state.clipboardFails)throw Error('clipboard unavailable');state.clipboard=text}},configurable:true})
-window.fetch=async(url)=>{
- state.calls.push(String(url))
+window.fetch=async(url,options={})=>{
+ state.calls.push([options.method||'GET',String(url)])
  let result={items:[]}
  if(String(url).endsWith('/info'))result={client_path:'<OCV>/plugins/codex_bridge/ocv_bridge.py',skill_path:'<OCV>/skills/SKILL.md',...(legacy?{}:{ai_guide_path:'<OCV>/plugins/codex_bridge/AI_GUIDE.md',ai_guide_url:'/api/codex-bridge/ai-guide'})}
  else if(String(url).endsWith('/projects'))result={items:[{id:'a'.repeat(32),name:'测试项目',shot_count:2}]}
+ else if(String(url).endsWith('/ocv-mcp-endpoint'))result={local_mode:true,installed:true,settings:{port:8021,upload_roots:[]},entries:[]}
  return new Response(JSON.stringify(result))
 }
 createApp({components:{CodexBridgePanel},methods:{openProject(id){state.openedProject=id}},template:'<main style="max-width:950px;margin:auto"><CodexBridgePanel @open-project="openProject"/></main>'}).mount('#app')

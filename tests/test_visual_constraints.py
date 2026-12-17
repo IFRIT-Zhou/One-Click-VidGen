@@ -512,6 +512,7 @@ class VisualConstraintsTest(unittest.TestCase):
             "img-failed-1",
         )
         result = {
+            "taskId": "img-failed-1",
             "status": "FAILED",
             "data": {"failure": {"error_code": 7301, "failureReason": "model workflow crashed"}},
         }
@@ -528,7 +529,7 @@ class VisualConstraintsTest(unittest.TestCase):
         self.assertEqual(raised.exception.error_code, 7301)
         self.assertIn("model workflow crashed", str(raised.exception))
 
-    def test_cloud_query_404_is_terminal_and_requests_a_new_image_identity(self) -> None:
+    def test_cloud_query_404_never_requests_a_new_image_identity(self) -> None:
         task = visual.PosterTask(
             {"macro_scene_id": "poster_002"},
             Path("poster_002.jpg"),
@@ -549,13 +550,8 @@ class VisualConstraintsTest(unittest.TestCase):
             patch.object(visual, "_new_session", return_value=object()),
             patch.object(visual, "_request_json", side_effect=error),
         ):
-            with self.assertRaises(visual.RunningHubResultRetryableError) as raised:
+            with self.assertRaisesRegex(visual.CloudImagePaused, "HTTP 404.*未重新提交"):
                 visual._wait_for_poster(task, config)
-
-        self.assertTrue(raised.exception.confirmed_terminal)
-        self.assertEqual(raised.exception.status, "NOT_FOUND")
-        self.assertEqual(raised.exception.error_code, 404)
-        self.assertIn("task not found", str(raised.exception))
 
     def test_cloud_query_network_failures_stop_at_configured_limit(self) -> None:
         task = visual.PosterTask(
@@ -736,10 +732,12 @@ class VisualConstraintsTest(unittest.TestCase):
             "cloud_pool": "1",
         }
         with (
-            patch.dict(os.environ, {"USER_REFERENCE_IMAGE_PATHS_JSON": "[\"/tmp/lin.png\"]"}, clear=False),
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"USER_REFERENCE_IMAGE_PATHS_JSON": json.dumps([str(Path(directory) / "lin.png")])}),
             patch.object(visual, "_reference_image_url", return_value="data:image/png;base64,AAA"),
             patch.object(visual, "_request_with_cloud_refresh", side_effect=request),
         ):
+            (Path(directory) / "lin.png").write_bytes(b"ref")
             task_id = visual._submit_poster_request(macro, config, object())
 
         self.assertEqual(task_id, "image-task-1")
@@ -950,8 +948,8 @@ class VisualConstraintsTest(unittest.TestCase):
             self.assertEqual(saved_mapping[1]["asset_filename"], results[1].name)
             self.assertIn(saved_mapping[1]["fallback_from_macro_scene_id"], {"poster_001", "poster_003"})
 
-    def test_cloud_pool_always_enqueues_the_whole_image_batch(self) -> None:
-        with patch.dict(os.environ, {"RUNNINGHUB_ACTIVE_TASK_CONCURRENCY": "1"}):
+    def test_cloud_pool_enqueues_the_whole_image_batch_within_pool_limit(self) -> None:
+        with patch.dict(os.environ, {"RUNNINGHUB_ACTIVE_TASK_CONCURRENCY": "1", "CLOUD_IMAGE_POOL_CONCURRENCY": "12"}):
             self.assertEqual(
                 visual._poster_worker_count([{"cloud_pool": "1"}], 12),
                 12,

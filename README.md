@@ -8,11 +8,14 @@
 
 ## 给 AI 智能体 / For AI agents
 
-OCV 提供本地 MCP 服务，Claude Code、Codex、Cursor 等智能体可直接制作视频（配音、字幕、分镜、出图出视频、导出）。
-便携版手动制作直接打开 Launcher，无需安装 MCP。仅在需要 AI 接入时运行 `tools\setup_ocv_mcp.ps1`，登记后重新打开 AI 对话即可使用；
-OCV 未运行时智能体可自行启动它。详见 [AGENTS.md](./AGENTS.md)。
+OCV 提供本地 MCP 服务。Claude Code、Codex、Cursor 等智能体可以只取一段配音、一张透明 PNG、一段图生视频或原声对口型素材，无需建项目；也可以在工作台从文案做完整视频、接着改已有作品。见 [AI 创作与操作指南](plugins/codex_bridge/AI_GUIDE.md)。
+便携版手动制作直接打开 Launcher，无需安装 MCP。需要接入 AI 时，打开左侧「AI 助手」：
 
-OCV exposes a local MCP server so AI agents can produce narrated explainer videos. Run the setup once and it registers
+1. Codex、Claude Code、Claude 桌面版和 Cursor 选「本机直连」，不需要开启网址入口。Cindy 等客户端选[网址连接](plugins/codex_bridge/README_HTTP.md)。如果缺少连接组件，按页面提示安装并刷新。
+2. 点「复制检查指令」，在 AI 工具里新开对话，粘贴并发送。登记过不代表当前对话已经连通。
+3. 从「接上后，试着这样说」里复制示例，换成自己的需求。检查连接不用开放生成；实际制作前按需设置「AI 权限」和「AI 预算」。详见 [AGENTS.md](./AGENTS.md)。
+
+OCV's local MCP server provides standalone voice-over, images, image-to-video and lip sync as well as full video projects. Run the setup once and it registers
 itself with the AI tools installed on the machine — see [AGENTS.md](./AGENTS.md).
 
 2026.10.08 更新：[Codex 制作桥使用指南](plugins/codex_bridge/README.md)、

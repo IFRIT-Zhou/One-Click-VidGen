@@ -72,9 +72,10 @@ def media_kind(path: Path) -> str:
     return "file"
 
 
-def user_upload_dir(user_id: int) -> Path:
+def user_upload_dir(user_id: int, *, create: bool = True) -> Path:
     path = EDITOR_DIR / f"user_{user_id}" / "uploads"
-    path.mkdir(parents=True, exist_ok=True)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 
@@ -84,8 +85,8 @@ def user_render_dir(user_id: int) -> Path:
     return path
 
 
-def upload_path(user_id: int, filename: str) -> Path:
-    root = user_upload_dir(user_id).resolve()
+def upload_path(user_id: int, filename: str, *, create: bool = True) -> Path:
+    root = user_upload_dir(user_id, create=create).resolve()
     path = (root / filename).resolve()
     if root not in path.parents or not path.exists():
         raise FileNotFoundError(filename)

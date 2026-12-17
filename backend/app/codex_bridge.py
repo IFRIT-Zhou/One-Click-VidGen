@@ -311,7 +311,7 @@ def guide(request: Request):
 
 
 @router.get('/ai-guide')
-def ai_guide(request: Request, topic: Literal['start', 'capabilities', 'protocol', 'workflows', 'audio', 'references', 'recovery', 'bridge', 'all'] = 'start'):
+def ai_guide(request: Request, topic: Literal['start', 'capabilities', 'creation', 'protocol', 'assets', 'workflows', 'audio', 'references', 'recovery', 'bridge', 'all'] = 'start'):
     user_for(request)
     from plugins.codex_bridge.ocv_mcp.guidance import read_guide
     try:

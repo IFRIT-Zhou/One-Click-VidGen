@@ -51,6 +51,28 @@ function handler(file, factory, name, deps) {
   return new Function(...Object.keys(deps), 'return (' + js.slice(fn.start, fn.end) + ')')(...Object.values(deps))
 }
 
+test('legacy image resume: cancel never starts a run and explicit consent is scoped to this job', async () => {
+  const { ref } = Vue
+  for (const allow of [false, true]) {
+    const calls = []
+    const resumingGeneration = ref(false)
+    const resume = handler('useWorkspace.js', 'useWorkspace', 'resumeGeneration', {
+      activeJob: ref({ id: 'old', status: 'failed' }), module1Job: ref(null),
+      resumingGeneration, canResumeGeneration: ref(true), session: ref({ user: { id: 1 } }),
+      prepareCompletionAlerts() {}, async refresh() {},
+      window: { confirm(message) { assert.match(message, /再次扣积分/); return allow } },
+      api: { async resumeJob(id, confirmed = false) {
+        calls.push([id, confirmed])
+        if (!confirmed) throw Object.assign(new Error('可能再次扣积分'), { status: 428 })
+        return { id, status: 'queued' }
+      } },
+    })
+    await resume()
+    assert.deepEqual(calls, allow ? [['old', false], ['old', true]] : [['old', false]])
+    assert.equal(resumingGeneration.value, false)
+  }
+})
+
 const queueFailure = {
   id: 'displayed-project', status: 'failed', step: 'tts', message: '生成失败',
   request: { tts_engine: 'cluster', dynamic_video: true, _step_mode_stage: 'audio_running' },

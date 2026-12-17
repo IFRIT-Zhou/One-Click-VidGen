@@ -36,6 +36,10 @@ class FakeBackend:
         self.schema, self.user, self.revision = schema, 1, 3
         self.calls, self.error = [], None
         self.bookkeeping = []
+        self.h3_access = {'accepted': True, 'needs_confirmation': False}
+        self.tela_queue = {}
+        self.readiness = {'cloud_authenticated': False, 'configured': {'images': True}}
+        self.image_route = {'route_key': 'first'}
         self.wait = None
         self.enabled = True
 
@@ -51,6 +55,17 @@ class FakeBackend:
             return {'plugin_version': '1.6.0'}
         if path == '/openapi.json':
             return self.schema
+        if path == '/api/ocv-mcp-endpoint/service-readiness':
+            assert method == 'GET'
+            return self.readiness
+        if path == '/api/agent/tools/video/options':
+            assert method == 'GET'
+            return {'h3_access': self.h3_access, 'tela_queue': self.tela_queue, 'comfyui': {'presets': [
+                {'profile_id': 'ocv-h3-tela-' + recipe, 'available': True, 'runtime': 'tela'}
+                for recipe in ('42', '63')]}}
+        if path == '/api/image-studio/preflight':
+            assert method == 'POST'
+            return dict(self.image_route)
         if path.endswith('/pack'):
             return {'id': 'a'*32, 'revision': self.revision, 'status': 'video_review', 'timeline_token': 't'*64}
         if method == 'GET' and path == '/api/jobs/job1':
@@ -158,6 +173,33 @@ class McpAdapterTests(unittest.TestCase):
         self.assertEqual(len(bound), len(OPERATIONS))
         self.assertGreaterEqual(len(bound), 150)
 
+    def test_entry_points_use_live_contracts_without_probing_or_generating(self):
+        entries = self.adapter.status()['entry_points']
+        self.assertEqual(entries['video']['check'], 'ocv_agent_video_options')
+        self.assertTrue(entries['video']['accepts_audio_path'])
+        self.assertEqual(entries['reuse']['check'], 'ocv_agent_assets')
+        for item in entries.values():
+            self.assertEqual(self.adapter.describe(item['check'])['access'], 'read')
+            self.adapter.validate(item['check'], {})
+            if 'create' in item:
+                self.assertTrue(item['create_enabled'])
+                self.assertEqual(self.adapter.describe(item['create'])['access'], 'generate')
+        readonly = self.new_adapter(read_only=True).status()['entry_points']
+        for key in ('voice', 'image', 'video', 'project'):
+            self.assertFalse(readonly[key]['create_enabled'])
+        self.assertFalse(self.backend.calls)
+        self.assertFalse(self.backend.bookkeeping)
+
+    def test_entry_points_do_not_invent_missing_operations_on_old_backends(self):
+        self.backend.schema = copy.deepcopy(self.schema)
+        paths = self.backend.schema['paths']
+        del paths['/api/image-studio/options']
+        del paths['/api/agent/tools/video']['post']
+        entries = self.adapter.status()['entry_points']
+        self.assertNotIn('image', entries)
+        self.assertEqual(entries['video'], {'check': 'ocv_agent_video_options', 'create_enabled': False})
+        self.assertTrue(entries['voice']['create_enabled'])
+
     def test_unique_names_and_no_unsafe_global_routes(self):
         self.assertEqual(len({o.name for o in OPERATIONS}), len(OPERATIONS))
         for op in OPERATIONS:
@@ -227,6 +269,7 @@ class McpAdapterTests(unittest.TestCase):
         with self.adapter.state.connect() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM plans').fetchone()[0], 0)
         self.assertFalse(self.backend.calls)
+
         valid = {**base, 'reference_image_notes': {'ref1': '本次参考'}, 'tts_speed': .9,
                  'image_resolution': '2k', 'visual_style_prompt': None}
         plan = self.prep('ocv_bridge_draft_save', {'body': {'id': 'b'*32, 'parameters': valid}})
@@ -235,6 +278,74 @@ class McpAdapterTests(unittest.TestCase):
         self.adapter.commit(plan['plan_id'])
         self.assertEqual(self.completed(plan['plan_id'])['status'], 'submitted')
         self.assertEqual(self.backend.calls[0][2]['json']['parameters'], valid)
+
+    def test_open_settings_only_for_the_required_missing_api_rechecks_and_deduplicates(self):
+        with patch('ocv_mcp.adapter._settings_frontend_ready', return_value=True), \
+                patch('ocv_mcp.adapter.webbrowser.open', return_value=True) as browser:
+            for service in ('language', 'images', 'video', 'tts'):
+                self.backend.readiness = {'configured': {service: False}, 'cloud_authenticated': False}
+                status = self.adapter.status()
+                self.assertIs(status['service_readiness']['configured'][service], False)
+                self.assertNotIn('setup_hint', status)
+                browser.assert_not_called()
+                # The user may finish setting up between the connection check and the tool call.
+                self.backend.readiness['configured'][service] = True
+                self.assertEqual(self.adapter.open_settings(service)['reason'], 'configured')
+                self.backend.readiness = {'configured': {service: False}, 'cloud_authenticated': True}
+                self.assertEqual(self.adapter.open_settings(service)['reason'], 'cloud_signed_in')
+                self.backend.readiness['cloud_authenticated'] = False
+                self.assertTrue(self.adapter.open_settings(service)['opened'])
+                self.assertEqual(self.adapter.open_settings(service)['reason'], 'already_opened')
+                browser.assert_called_once_with('http://127.0.0.1:5173/#ocv-settings=' + service, new=2)
+                browser.reset_mock()
+        self.assertFalse(self.backend.calls)
+        self.assertFalse(self.backend.bookkeeping)
+
+    def test_settings_requires_a_matching_local_ui_and_an_up_to_date_backend(self):
+        from ocv_mcp.adapter import _settings_frontend_ready
+        import httpx
+        markup = (ROOT / 'frontend/index.html').read_bytes()
+        with patch('ocv_mcp.adapter.httpx.stream') as get:
+            for code, body, expected in ((302, markup, False), (200, b'<html></html>', False), (200, markup, True)):
+                get.return_value.__enter__.return_value = httpx.Response(
+                    code, headers={'content-type': 'text/html; charset=utf-8'}, content=body)
+                self.assertEqual(_settings_frontend_ready(), expected)
+                get.assert_called_with('GET', 'http://127.0.0.1:5173/', follow_redirects=False, trust_env=False, timeout=2)
+        original = self.backend.call
+        def old_backend(method, path, **kwargs):
+            if path.endswith('/service-readiness'):
+                raise ApiError(404, 'not found')
+            return original(method, path, **kwargs)
+        with patch.object(self.backend, 'call', side_effect=old_backend), patch('ocv_mcp.adapter.webbrowser.open') as browser:
+            status = self.adapter.status()
+            self.assertTrue(status['connected'])
+            self.assertIsNone(status['service_readiness']['cloud_authenticated'])
+            self.assertEqual(self.adapter.open_settings('images')['reason'], 'unknown')
+            browser.assert_not_called()
+
+    def test_open_settings_unknown_read_only_and_malformed_fail_closed(self):
+        with patch('ocv_mcp.adapter._settings_frontend_ready') as front, \
+                patch('ocv_mcp.adapter.webbrowser.open') as browser:
+            for payload in (None, {}, {'configured': {'images': False}},
+                            {'configured': {'images': 'false', 'api_key': 'secret'}, 'cloud_authenticated': False},
+                            {'configured': {'images': False}, 'cloud_authenticated': 0}):
+                self.backend.readiness = payload
+                self.assertNotIn('secret', str(self.adapter.status()['service_readiness']))
+                self.assertEqual(self.adapter.open_settings('images')['reason'], 'unknown')
+            self.backend.readiness = {'cloud_authenticated': False, 'configured': {'images': False}}
+            self.assertEqual(self.new_adapter(read_only=True).open_settings('images')['reason'], 'read_only')
+            for value in ('images#', 'https://example.invalid/', 'images?api_key=anything', '../video'):
+                with self.assertRaises(ValueError):
+                    self.adapter.open_settings(value)
+            front.assert_not_called()
+            front.return_value = False
+            self.assertEqual(self.adapter.open_settings('images')['reason'], 'ui_unavailable')
+            browser.assert_not_called()
+            front.return_value = True
+            browser.return_value = False
+            self.assertEqual(self.adapter.open_settings('images')['reason'], 'browser_unavailable')
+            browser.return_value = True
+            self.assertTrue(self.adapter.open_settings('images')['opened'])
 
     def test_old_server_opaque_draft_contract_is_not_approved(self):
         document = copy.deepcopy(self.schema)
@@ -442,6 +553,135 @@ class McpAdapterTests(unittest.TestCase):
         image.write_bytes(b'fake')
         with self.assertRaisesRegex(ValueError, '授权'):
             self.prep('ocv_upload', {'local_path':str(image)})
+
+    def test_tela_without_voice_uses_resolved_runtime_and_checks_it_again(self):
+        image = self.folder/'frame.png'
+        image.write_bytes(b'image')
+        self.adapter = self.new_adapter(upload_files=[image])
+        args = {'local_path': str(image), 'form': {'backend': 'comfyui', 'profile_id': 'ocv-h3-managed-v1',
+                                                   'duration': 5, 'prompt': 'h3'}}
+        plan = self.prep('ocv_agent_video_create', args)
+        for note in (plan['cost'], plan['ai_budget']['note']):
+            self.assertIn('本地 Tela', note)
+            self.assertNotIn('ComfyUI', note)
+        self.assertIn('不外发', plan['cost'])
+        self.assertEqual(plan['ai_budget']['estimate'], {})
+        original = self.backend.call
+        def changed_runtime(method, path, **kwargs):
+            response = original(method, path, **kwargs)
+            if path == '/api/agent/tools/video/options':
+                response['comfyui']['presets'][0]['runtime'] = 'external'
+            return response
+        self.backend.call = changed_runtime
+        with self.assertRaisesRegex(OperationError, 'TELA_UNAVAILABLE'):
+            self.adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertFalse(self.backend.calls)
+        self.assertFalse(any(row[1] == '/api/agent/activity' for row in self.backend.bookkeeping))
+
+    def test_tela_full_at_prepare_or_commit_does_not_reserve_budget_or_send(self):
+        image = self.folder/'frame.png'
+        image.write_bytes(b'image')
+        self.adapter = self.new_adapter(upload_files=[image])
+        args = {'local_path': str(image), 'form': {'backend': 'comfyui', 'profile_id': 'ocv-h3-tela-42',
+                                                   'duration': 5, 'prompt': 'h3'}}
+        self.backend.tela_queue = {'available_slots': 0}
+        with self.assertRaisesRegex(OperationError, 'TELA_QUEUE_FULL.*未提交.*查询已有任务.*付费渠道'):
+            self.prep('ocv_agent_video_create', args)
+        with self.adapter.state.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM plans').fetchone()[0], 0)
+        self.backend.tela_queue = {'available_slots': 2}
+        plan = self.prep('ocv_agent_video_create', args)
+        self.backend.tela_queue = {'available_slots': 0}
+        with self.assertRaisesRegex(OperationError, 'TELA_QUEUE_FULL'):
+            self.adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertFalse(self.backend.calls)
+        self.assertFalse(any(row[1] == '/api/agent/activity' for row in self.backend.bookkeeping))
+        self.backend.tela_queue = {'available_slots': 1}  # changed snapshot, same approved inputs
+        self.adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertEqual(self.completed(plan['plan_id'])['status'], 'submitted')
+        self.assertEqual(len(self.backend.calls), 1)
+
+    def test_local_queue_does_not_affect_personal_api_or_external_comfyui_permissions(self):
+        image = self.folder/'frame.png'
+        image.write_bytes(b'image')
+        self.adapter = self.new_adapter(upload_files=[image])
+        self.backend.tela_queue = {'available_slots': 0}
+        self.backend.h3_access = {'accepted': False, 'needs_confirmation': True}
+        for backend, profile, wording, budget in [('api', '', '付费请求', {'paid_video_shots': 1}),
+                                                  ('comfyui', 'external', '外部 ComfyUI', {})]:
+            form = {'backend': backend, 'profile_id': profile, 'duration': 5, 'prompt': 'wave'}
+            plan = self.prep('ocv_agent_video_create', {'local_path': str(image), 'form': form}, 'request_' + backend)
+            self.assertIn(wording, plan['cost'])
+            self.assertEqual(plan['ai_budget']['estimate'], budget)
+            with self.assertRaisesRegex(ValueError, '明确授权'):
+                self.adapter.commit(plan['plan_id'])
+            self.adapter.commit(plan['plan_id'], confirmed=True)
+            self.assertEqual(self.completed(plan['plan_id'])['status'], 'submitted')
+            self.assertEqual(self.backend.calls[-1][2]['data']['backend'], backend)
+        self.assertEqual(len(self.backend.calls), 2)
+
+    def test_tela_lipsync_guards_both_files_and_only_sends_to_local(self):
+        image, voice = self.folder/'face.png', self.folder/'voice.wav'
+        image.write_bytes(b'image')
+        voice.write_bytes(b'voice')
+        op = 'ocv_agent_video_create'
+        args = {'local_path': str(image), 'audio_path': str(voice),
+                'form': {'backend': 'comfyui', 'profile_id': 'ocv-h3-tela-42', 'prompt': 'h3'}}
+        self.adapter = self.new_adapter(upload_files=[image])
+        with self.assertRaisesRegex(ValueError, '授权'):
+            self.prep(op, args)
+        self.adapter = self.new_adapter(upload_files=[image, voice])
+        for backend, profile in [('api', 'ocv-h3-tela-42'), ('comfyui', 'external')]:
+            with self.assertRaisesRegex(ValueError, '本地 Tela'):
+                self.prep(op, {**args, 'form': dict(args['form'], backend=backend, profile_id=profile)})
+        plan = self.prep(op, args)
+        self.assertIn('原配音', plan['cost'])
+        self.assertEqual(plan['ai_budget']['estimate'], {})
+        voice.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, '已变化'):
+            self.adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertFalse(self.backend.calls)
+        plan = self.prep(op, args, 'request_new')
+        self.adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertEqual(self.completed(plan['plan_id'])['status'], 'submitted')
+        method, path, kwargs = self.backend.calls[0]
+        self.assertEqual((method, path), ('POST', '/api/agent/tools/video'))
+        self.assertEqual(kwargs['files']['reference_audio'][1], b'changed')
+        self.assertEqual(kwargs['files']['file'][1], b'image')
+        self.assertEqual(kwargs['data'], args['form'])
+
+    def test_tela_requires_human_before_plan_and_again_at_commit(self):
+        op = 'ocv_agent_video_create'
+        args = {'local_path': str(self.folder / 'image.png'), 'audio_path': str(self.folder / 'audio.wav'),
+                'form': {'backend': 'comfyui', 'profile_id': 'ocv-h3-tela-63', 'prompt': 'h3'}}
+        self.backend.h3_access = {'accepted': False, 'needs_confirmation': True}
+        with self.assertRaises(OperationError) as error:
+            self.prep(op, args)
+        self.assertEqual(error.exception.detail['code'], 'H3_CONFIRMATION_REQUIRED')
+        self.assertIn('AI 助手 → MiniMax H3 使用条件', str(error.exception))
+        with self.adapter.state.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM plans').fetchone()[0], 0)
+        self.backend.h3_access = {'accepted': True}
+        for file in ('image.png', 'audio.wav'):
+            (self.folder / file).write_bytes(b'data')
+        self.adapter = self.new_adapter(upload_roots=[self.folder])
+        plan = self.prep(op, args)
+        self.backend.h3_access = {'accepted': False, 'code': 'H3_REGION_BLOCKED', 'message': '当前地区不可用'}
+        with self.assertRaisesRegex(OperationError, 'H3_REGION_BLOCKED'):
+            self.adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertFalse(self.backend.calls)
+        self.assertFalse(any(row[1] == '/api/agent/activity' for row in self.backend.bookkeeping))
+
+    def test_image_route_changes_do_not_reach_billing(self):
+        args = {'body': {'prompt': 'test', 'provider': 'custom', 'profile_id': 'saved'}}
+        plan = self.prep('ocv_image_studio_create', args)
+        self.assertEqual(plan['guard']['image_route']['route_key'], 'first')
+        self.assertIn('自己的图像 API', plan['cost'])
+        self.assertIn('不知道单价', plan['cost'])
+        self.backend.image_route = {'route_key': 'second'}
+        with self.assertRaisesRegex(ValueError, '出图渠道'):
+            self.adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertFalse(self.backend.calls)
 
     def test_upload_changed_after_preview(self):
         self.adapter = self.new_adapter(upload_roots=[self.folder])
@@ -861,22 +1101,34 @@ class StdioProtocolTests(unittest.TestCase):
                         async with ClientSession(reader,writer) as session:
                             initialized = await session.initialize()
                             self.assertIn('ocv_guide', initialized.instructions)
-                            tool_names = {tool.name for tool in (await session.list_tools()).tools}
-                            self.assertEqual(len(tool_names), 13)  # + ocv_start_app
-                            self.assertIn('ocv_guide', tool_names)
+                            self.assertIn('对口型', initialized.instructions)
+                            self.assertRegex(initialized.instructions, r'(?:无需|不必|不用|不需要|不建).{0,8}项目')
+                            tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+                            self.assertEqual(set(tools), MCP_TOOL_NAMES)
+                            self.assertFalse(tools['ocv_open_settings'].annotations.readOnlyHint)
+                            # Some clients surface only tools/list before the first call.
+                            entry = ' '.join(tools[name].description for name in ('ocv_guide', 'ocv_operations'))
+                            for capability in ('配音', '出图', '图生视频', '对口型'):
+                                self.assertIn(capability, entry)
+                            self.assertIn('creation', tools['ocv_guide'].inputSchema['properties']['topic']['enum'])
                             with patch.object(backend, 'call', side_effect=AssertionError('guide must be offline')):
                                 doc = await session.call_tool('ocv_guide', {})
                                 self.assertFalse(doc.isError)
                                 self.assertEqual(doc.structuredContent['topic'], 'start')
-                                self.assertIn('ocv://guide/start', {str(r.uri) for r in (await session.list_resources()).resources})
-                                resource = await session.read_resource('ocv://guide/start')
-                                self.assertEqual(resource.contents[0].text, doc.content[0].text)
+                                self.assertEqual(doc.content[0].text, read_guide('start')['content'])
+                                self.assertIn('creation', doc.content[0].text)
+                                resources = {str(r.uri) for r in (await session.list_resources()).resources}
                                 for topic in (*TOPICS, 'all'):
                                     result = await session.call_tool('ocv_guide', {'topic': topic})
                                     self.assertFalse(result.isError)
                                     self.assertEqual(len(result.content), 1)
                                     self.assertEqual(result.content[0].type, 'text')
                                     self.assertEqual(result.content[0].text, read_guide(topic)['content'])
+                                    if topic in ('start', 'creation'):
+                                        uri = f'ocv://guide/{topic}'
+                                        self.assertIn(uri, resources)
+                                        resource = await session.read_resource(uri)
+                                        self.assertEqual(resource.contents[0].text, result.content[0].text)
                                     self.assertEqual(result.structuredContent['topic'], topic)
                                     self.assertEqual(result.structuredContent['content_location'], 'content[0].text')
                                     self.assertEqual([row['topic'] for row in result.structuredContent['topics']], list(TOPICS))
@@ -887,7 +1139,7 @@ class StdioProtocolTests(unittest.TestCase):
                                 self.assertEqual(legacy.contents[0].text, read_guide('all')['content'])
                                 invalid = await session.call_tool('ocv_guide', {'topic': '../cookies.txt'})
                                 self.assertTrue(invalid.isError)
-                            self.assertIn('ocv_upload_preflight', tool_names)
+                            self.assertIn('ocv_upload_preflight', tools)
                             for name, code in [('ocv_upload_preflight', 'STANDALONE_MCP_TOOL'),
                                                ('ocv_no_such_operation', 'UNKNOWN_OPERATION')]:
                                 error = await session.call_tool('ocv_describe', {'operation': name})
@@ -912,6 +1164,11 @@ class StdioProtocolTests(unittest.TestCase):
                             connection = await session.call_tool('ocv_connection',{})
                             self.assertFalse(connection.isError)
                             self.assertEqual(connection.structuredContent['ai_guide']['tool'], 'ocv_guide')
+                            self.assertTrue(connection.structuredContent['service_readiness']['configured']['images'])
+                            skipped = await session.call_tool('ocv_open_settings', {'service': 'images'})
+                            self.assertEqual(skipped.structuredContent['reason'], 'configured')
+                            invalid = await session.call_tool('ocv_open_settings', {'service': 'images', 'url': 'https://example.invalid'})
+                            self.assertTrue(invalid.isError)
                             self.assertFalse((await session.read_resource('ocv://guide/workflow')).contents == [])
                             described=await session.call_tool('ocv_describe',{'operation':'ocv_video_export'})
                             self.assertIn('input_schema',described.structuredContent)

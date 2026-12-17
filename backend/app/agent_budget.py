@@ -248,7 +248,7 @@ def reserve(data: Reservation, request: Request):
         if over:
             raise HTTPException(409, {'code': 'AGENT_BUDGET_EXCEEDED', 'units': units, 'remaining': _view(state)['remaining'],
                                       'message': '超出用户设定的 AI 预算：' + '；'.join(over) + '。未提交。',
-                                      'next_action': '请如实告诉用户需要多少、还剩多少，由用户在 OCV「插件与设置 → AI 预算」中调高上限，'
+                                      'next_action': '请如实告诉用户需要多少、还剩多少，由用户在 OCV「AI 助手 → AI 预算」中调高上限，'
                                                      '或缩小本次范围；不要拆成多次小请求绕过预算。'})
         for period in PERIODS:
             for key, amount in units.items():

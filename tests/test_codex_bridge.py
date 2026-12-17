@@ -85,14 +85,16 @@ class CodexBridgeTests(unittest.TestCase):
         self.assertFalse((self.path/'codex_bridge_backups').exists())
 
     def test_ai_guide_matches_mcp_and_preserves_native_access_gate(self):
-        from plugins.codex_bridge.ocv_mcp.guidance import read_guide
+        from plugins.codex_bridge.ocv_mcp.guidance import TOPICS, read_guide
         before = (self.path/'record.json').read_bytes()
         info = self.client.get('/api/codex-bridge/info').json()
         response = self.client.get(info['ai_guide_url'])
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), read_guide('start'))
         self.assertEqual(Path(info['ai_guide_path']).read_text(encoding='utf-8-sig'), read_guide('all')['content'])
-        self.assertEqual(self.client.get(info['ai_guide_url'], params={'topic': 'audio'}).json(), read_guide('audio'))
+        for topic in TOPICS:
+            with self.subTest(topic=topic):
+                self.assertEqual(self.client.get(info['ai_guide_url'], params={'topic': topic}).json(), read_guide(topic))
         self.assertEqual(self.client.get(info['ai_guide_url'], params={'topic': '../.env'}).status_code, 422)
         with patch.object(bridge, 'enabled', return_value=False):
             self.assertEqual(self.client.get(info['ai_guide_url']).status_code, 404)
@@ -101,6 +103,18 @@ class CodexBridgeTests(unittest.TestCase):
         with patch.object(bridge, 'PROJECT_ROOT', self.root):
             self.assertEqual(self.client.get(info['ai_guide_url']).status_code, 404)
         self.assertEqual((self.path/'record.json').read_bytes(), before)
+
+    def test_bundled_lipsync_example_passes_the_real_standalone_prompt_check(self):
+        from backend.app.h3_prompt_agent import validate_standalone_h3
+        from plugins.codex_bridge.ocv_mcp.guidance import read_guide
+        text = read_guide('assets')['content']
+        sample = text.split('```text\nsubject_definitions:', 1)[1].split('\n```', 1)[0]
+        prompt = 'subject_definitions:' + sample
+        checked = validate_standalone_h3(prompt, 4.6, lipsync=True)
+        self.assertIn('[00:00-00:05]', checked)
+        self.assertIn('<Audio 1>', checked)
+        with self.assertRaisesRegex(ValueError, '音频标签'):
+            validate_standalone_h3(prompt, 4.6, lipsync=False)
 
     def test_apply_backup_readback_idempotency_no_generation(self):
         result = self.client.post(self.endpoint('apply'), json=self.payload).json()

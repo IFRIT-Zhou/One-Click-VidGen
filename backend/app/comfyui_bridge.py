@@ -593,13 +593,16 @@ def run_video_profile(user_id: int, profile_id: str, *, prompt: str, image_path:
                       should_stop=None, seed: int = -1, existing_prompt_id: str = '',
                       on_submitted=None, audio_path: Path | None = None,
                       resolution: str = '', dimensions: tuple[int, int] | None = None,
-                      interrupt_on_stop: bool = True, reference_audio_lipsync: bool = False) -> None:
+                      interrupt_on_stop: bool = True, reference_audio_lipsync: bool = False,
+                      deliver_original_voice: bool = False, tela_progress=None) -> None:
     """Run one configured video preset synchronously for a storyboard worker.
 
     interrupt_on_stop=False: stopping only ends local waiting; the caller removes its own prompt with
     cancel_prompt (the global /interrupt could hit another job that is running at that moment).
     """
     profile = video_profile(user_id, profile_id)
+    if deliver_original_voice and not (audio_path and reference_audio_lipsync and profile.get("runtime") == "tela"):
+        raise ValueError("独立对口型必须选择本地 Tela 并提供配音")
     if resolution:
         if resolution == 'custom':
             if not dimensions or any(not isinstance(value, int) or value < 32 or value > 8192 for value in dimensions):
@@ -616,7 +619,8 @@ def run_video_profile(user_id: int, profile_id: str, *, prompt: str, image_path:
             return render(profile["id"], prompt=prompt, image_path=image_path, duration=duration,
                           dimensions=(width, height), output_path=output_path, progress=progress,
                           should_stop=should_stop, seed=seed, audio_path=audio_path,
-                          reference_audio_lipsync=reference_audio_lipsync)
+                          reference_audio_lipsync=reference_audio_lipsync,
+                          deliver_original_voice=deliver_original_voice, tela_progress=tela_progress)
         except InterruptedError as exc:
             raise ComfyUIStopped("本地 Tela 生成已停止") from exc
     connection = _connection(user_id)

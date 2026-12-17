@@ -203,7 +203,8 @@ export const api = {
   job: (id) => requestJSON(`/api/jobs/${id}`),
   deleteJob: (id) => requestJSON(`/api/jobs/${id}`, { method: 'DELETE' }),
   cancelJob: (id) => requestJSON(`/api/jobs/${id}/cancel`, { method: 'POST' }),
-  resumeJob: (id) => requestJSON(`/api/jobs/${id}/resume`, { method: 'POST' }),
+  resumeJob: (id, confirmLegacyImageCost = false) => requestJSON(
+    `/api/jobs/${id}/resume${confirmLegacyImageCost ? '?confirm_legacy_image_cost=true' : ''}`, { method: 'POST' }),
   advanceStepWorkflow: (id, action, parameters = {}) => requestJSON(`/api/jobs/${id}/step-workflow/advance`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, parameters }),
   }),

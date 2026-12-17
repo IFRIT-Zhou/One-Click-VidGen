@@ -7,13 +7,14 @@ import re
 import threading
 import time
 import uuid
+import webbrowser
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import httpx
 from jsonschema import Draft202012Validator
 
-from .contracts import bind, is_credential_field, check_operation_name, OperationError
+from .contracts import bind, is_credential_field, check_operation_name, OperationError, SETTINGS_SERVICES
 from .state import State
 from .guidance import discovery
 
@@ -21,6 +22,50 @@ UPLOAD_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.wav', '.mp3', '.m4a', '
                      '.flac', '.ogg', '.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v',
                      '.srt', '.ass', '.vtt'}
 MAX_BYTES = 256 * 1024 * 1024
+SETTINGS_UI = 'http://127.0.0.1:5173/'
+TOOL_ASSETS = '/api/agent/tools/video/assets/list'
+TOOL_TASK = re.compile(r'(?:(?:tts|vid)_[0-9a-f]{16}|[0-9a-f]{32})')
+# backend=comfyui is not itself proof of local processing. Keep the
+# built-in names in sync with local_tela.canonical; check the live preset too.
+TELA_RECIPES = {'ocv-h3-tela-42': '均衡 4+2', 'ocv-h3-tela-63': '高品质 6+3'}
+TELA_LEGACY = {'ocv-h3-managed-v1': 'ocv-h3-tela-42', 'ocv-h3-aiwood-v1': 'ocv-h3-tela-63'}
+
+
+def _tela_profile(form):
+    profile = form.get('profile_id')
+    if form.get('backend') == 'comfyui':
+        profile = TELA_LEGACY.get(profile, profile)
+        if profile in TELA_RECIPES:
+            return profile
+    return None
+
+
+def tool_asset(task_id):
+    """A stable handle, not a bearer credential. Resolve ownership again on every access."""
+    ident = 'task_' + task_id
+    return {'asset_id': ident, 'uri': 'ocv://assets/' + ident, 'http_download': '/assets/' + ident}
+
+
+def _task_summary(payload):
+    """Keep progress and usable output handles even when full details need paging."""
+    if not isinstance(payload, dict):
+        return {}
+    fields = ('id', 'task_id', 'kind', 'status', 'revision', 'message', 'error',
+              'engine', 'backend', 'runtime', 'profile_id', 'phase', 'progress',
+              'done_chunks', 'total_chunks', 'last_chunk_at', 'resource', 'gpu_task_id',
+              'queue_position', 'queue_ahead', 'elapsed_seconds', 'heartbeat_at', 'last_progress_at',
+              'cancel_requested', 'resume_available', 'resume_kind', 'total', 'offset', 'limit',
+              'missing_ids', 'tela_queue')
+    summary = {k: payload[k] for k in fields if k in payload}
+    result = payload.get('result')
+    if isinstance(result, dict) and result.get('uri'):
+        output = ('file', 'uri', 'asset_id', 'http_download', 'duration', 'duration_delta',
+                  'width', 'height', 'bytes', 'has_audio', 'lipsync', 'voice_duration', 'audio_source',
+                  'requested_duration', 'fps', 'frame_count', 'recommended_trim')
+        summary['result'] = {k: result[k] for k in output if k in result}
+    return summary
+
+
 # The current user is re-checked on every call (owner scoping of plans/results/assets must
 # follow logins immediately). Only the plugin-enabled gate is reused briefly per user, so
 # consecutive tool calls pay one extra round trip instead of two. ocv_connection always re-checks.
@@ -52,7 +97,7 @@ def _image_cost(routes):
     route = (routes or {}).get('image')
     if route == 'pool':
         method = {'ican': 'ICAN', 'running': '稳定版'}.get(routes.get('image_method'), '号池')
-        return f'费用：使用 OCV 号池出图（{method}），按张扣号池积分，单价以账户积分说明为准'
+        return f'费用：使用 OCV 号池出图（{method}），按张扣号池积分，以服务端报价及结算为准，不另加托管费'
     if route == 'personal':
         return (f'费用：使用你自己的图像 API（{routes.get("image_profile") or "本项目个人配置"}），'
                 '每张图 1 次请求，按你的服务商计费；OCV 不知道单价，只能告诉你请求次数')
@@ -143,7 +188,7 @@ def estimate_units(op, arguments, status):
     if name in {'ocv_video_generate', 'ocv_video_queue_resume'}:
         targets = _video_targets(arguments, status, queued_only=name == 'ocv_video_queue_resume')
         paid = [i for i, backend in targets if backend in PAID_VIDEO]
-        return {'paid_video_shots': len(paid)}, '只计视频 API 与集群 H3 镜头，本机 ComfyUI 不计', [i for i, _ in targets]
+        return {'paid_video_shots': len(paid)}, '只计视频 API 与集群 H3 镜头，Tela 和外接工作流不计入此预算', [i for i, _ in targets]
     if name == 'ocv_video_vibe_design':
         if body.get('engine', 'local') == 'local':
             return {}, '', [path.get('shot_id')] if path.get('shot_id') else []
@@ -177,10 +222,14 @@ def estimate_units(op, arguments, status):
         if backend == 'api':
             return {'paid_video_shots': 1}, '个人视频 API 1 镜', []
         if backend == 'comfyui':
-            return {}, 'ComfyUI 预设，OCV 不收费', []
+            if _tela_profile(arguments['form']):
+                return {}, '本地 Tela，OCV 不收费', []
+            return {}, '外部 ComfyUI，OCV 不收费，外部服务可能另计费', []
         raise ValueError('backend 只能是 api 或 comfyui')
     if name == 'ocv_agent_tts_resume':
         action = tts_resume_action(arguments, status)
+        if action == 'local_retake':
+            return {}, '本机仅补录指定句，生成新文件，原配音不变', []
         if action == 'resend_qwen':
             return {'paid_tts_requests': 1}, '重新合成结果不明的 Qwen 段落，可能重复计费，按 1 次计', []
         if action == 'cluster_first_submit':
@@ -203,7 +252,8 @@ def _video_cost(arguments, status):
     parts = []
     for backend, n in counts.items():
         if backend == 'comfyui':
-            parts.append(f'{n} 镜用本机 ComfyUI：不产生 API 费用（占用本机显卡时间）')
+            parts.append(f'{n} 镜按预设使用本地 Tela 或外部 ComfyUI：OCV 不收视频生成费，'
+                         '请先核对本镜预设；外接工作流可能外发素材并另计费')
         elif backend == 'cloud_h3':
             parts.append(f'{n} 镜用集群 H3：按号池积分计费，提交前可用 ocv_cloud_quote 查询报价')
         elif backend == 'vibe':
@@ -234,6 +284,17 @@ def tts_resume_action(arguments, task):
     budget and the engine call can never disagree."""
     body = arguments.get('body') or {}
     resend, start = body.get('resend_unknown') is True, body.get('start_generation') is True
+    if 'retake_sentences' in body:
+        if (resend or start or not isinstance(task, dict) or task.get('status') != 'completed'
+                or task.get('engine') not in {'drama3', 'indextts25'}):
+            raise ValueError('指定句补录仅支持已完成的本地配音，不能与付费重试同时使用')
+        result = task.get('result') or {}
+        if not result.get('audio_sha256') or not result.get('sentences'):
+            raise ValueError('旧任务缺少精确切点，请用 ocv_agent_tts_create 单独录制所需句子；原录音不会改变')
+        indices = [change['index'] for change in body['retake_sentences']]
+        if not indices or len(set(indices)) != len(indices) or min(indices) < 1 or max(indices) > len(result['sentences']):
+            raise ValueError('请按原任务的句子序号补录（index 从 1 起），不能重复、留空或超出范围')
+        return 'local_retake'
     if resend and start:
         raise ValueError('resend_unknown（仅 Qwen）和 start_generation（仅集群）不能同时使用')
     if not isinstance(task, dict) or not task.get('engine'):
@@ -257,17 +318,40 @@ def tts_resume_action(arguments, task):
 
 def operation_cost(op, arguments, schema=None, task=None):
     body = arguments.get('body') or {}  # an explicit null body is valid
+    if op.name == 'ocv_job_resume' and (arguments.get('query') or {}).get('confirm_legacy_image_cost'):
+        return ('费用：继续旧版号池任务可能重新生成未完成的图片并重复扣积分，尤其是带参考图的画面。'
+                '请先核对原单和账单，单独取得用户对这次风险的明确同意后才能继续。')
+    if op.name == 'ocv_image_studio_create':
+        route = task or {}
+        provider = route.get('provider') or body.get('provider', 'custom')
+        if provider == 'pool':
+            cost = _image_cost({'image': 'pool', 'image_method': route.get('method') or body.get('method', 'running')})
+        elif provider == 'custom':
+            cost = '费用：使用你自己的图像 API，按服务商计费；OCV 不知道单价，不能套用号池积分价格'
+        else:
+            return UNPRICED
+        return cost + '；提示词和所选参考图将发送至该渠道，计入 AI 预算出图 1 张'
     if op.name == 'ocv_agent_tts_create':
         return {'qwen': '费用：使用你自己的阿里云 Qwen 配音 API，按字数由服务商计费；计入 AI 预算的付费配音 1 次',
-                'cluster': '费用：使用 OCV 集群配音，按字数扣号池积分（每开始的 200 字 0.2 积分，失败或取消时未用部分退回）；计入 AI 预算的付费配音 1 次'}.get(
+                'cluster': '费用：使用 OCV 集群配音，按字数扣号池积分（每开始的 200 字为一个计费单位，单价及结算以服务端为准）；计入 AI 预算的付费配音 1 次'}.get(
                     body.get('engine'), '费用：本机显卡配音，不计费；不写入任何项目')
     if op.name == 'ocv_agent_video_create':
-        if (arguments.get('form') or {}).get('backend') == 'api':
-            return '费用：使用你自己的视频 API，1 次付费请求，按服务商计费（OCV 不知道单价）；计入 AI 预算的付费动态视频 1 镜；提交后停止不会撤销远端任务'
-        return ('费用：OCV 不收费。图片会发送到所选预设的 ComfyUI：内置引擎在 OCV 这台电脑上运行；'
-                '外部 ComfyUI 可能在别的机器上，若是付费服务由它另计。与项目生成共用同一个 ComfyUI，可能排队；不写入任何项目')
+        form = arguments.get('form') or {}
+        if form.get('backend') == 'api':
+            return '费用：图片与提示词将发往你自己的视频 API，1 次付费请求，按服务商计费（OCV 不知道单价）；计入 AI 预算的付费动态视频 1 镜；提交后停止不会撤销远端任务'
+        profile = _tela_profile(form)
+        if profile:
+            mode = '对口型，成片使用原配音' if arguments.get('audio_path') else '图生视频'
+            return (f'费用：本地 Tela {TELA_RECIPES[profile]} {mode}，OCV 不收费。'
+                    '素材仅在 OCV 所在电脑上处理，不外发，不调用付费语言模型；共用本机显卡，可能排队。')
+        if form.get('backend') == 'comfyui':
+            return ('费用：OCV 不收费。图片与提示词会发送到所选的外部 ComfyUI，可能在别的机器上；'
+                    '若为付费服务，由该服务另计。')
+        return UNPRICED
     if op.name == 'ocv_agent_tts_resume':
         action = tts_resume_action(arguments, task)
+        if action == 'local_retake':
+            return '费用：本机补录指定句，不计费；另存新任务，未改的句子复用原音频。'
         if action == 'cluster_first_submit':
             return ('费用：这条集群配音的原单不存在或无法确认，现在用原请求号重新投递：若原单其实存在只会找回、不会重复扣；'
                     '否则就是第一次付费提交，按字数扣号池积分。创建时已计入预算，不再重复计入')
@@ -440,6 +524,32 @@ class HttpSession:
             temporary.unlink(missing_ok=True)
 
 
+def _readiness(client):
+    """A missing endpoint on an older OCV means unknown, never missing credentials."""
+    try:
+        data = client.call('GET', '/api/ocv-mcp-endpoint/service-readiness', timeout=4)
+    except (ApiError, httpx.HTTPError, ValueError, OSError):
+        data = None
+    data = data if isinstance(data, dict) else {}
+    configured = data.get('configured')
+    configured = configured if isinstance(configured, dict) else {}
+    return {'cloud_authenticated': data.get('cloud_authenticated') if isinstance(data.get('cloud_authenticated'), bool) else None,
+            'configured': {k: configured.get(k) if isinstance(configured.get(k), bool) else None
+                           for k in SETTINGS_SERVICES}}
+
+
+def _settings_frontend_ready():
+    # Never navigate to an unrelated service on the dev port, or follow its redirects.
+    try:
+        with httpx.stream('GET', SETTINGS_UI, follow_redirects=False, trust_env=False, timeout=2) as page:
+            if page.status_code != 200 or 'text/html' not in page.headers.get('content-type', ''):
+                return False
+            head = next(page.iter_bytes(chunk_size=8192), b'')
+            return b'name="ocv-settings" content="1"' in head
+    except (httpx.HTTPError, OSError):
+        return False
+
+
 class Adapter:
     def __init__(self, base_url, state_dir, *, cookie_file=None, upload_roots=(), upload_files=(),
                  read_only=False, allow_generation=False, allow_delete=False, transport_factory=None):
@@ -450,7 +560,6 @@ class Adapter:
         # OCV's own AI work folders (agent kits): always allowed, they only hold files OCV or the AI made there.
         # Only the signed-in OCV user's own folder (agent_work/<user id>/) counts; see upload_file.
         self.work_root = (Path(__file__).resolve().parents[3] / 'workspace' / 'agent_work')
-        self.ocv_user_id = None
         self.upload_files = frozenset(Path(p).resolve(strict=True) for p in upload_files)
         self.started_at = time.time()
         if any(not p.is_file() or p.suffix.lower() not in UPLOAD_EXTENSIONS for p in self.upload_files):
@@ -464,8 +573,10 @@ class Adapter:
         self.dispatch_lock = threading.Lock()
         self.active = set()
         self.active_lock = threading.Lock()
-        self.auth_cache = None  # (owner, plugin gate checked_at)
+        self.auth_cache = None  # (owner, plugin gate checked_at, OCV user ID)
         self.auth_lock = threading.Lock()
+        self._settings_lock = threading.Lock()
+        self._last_settings = {}
         try:
             self.state.maybe_prune()
         except Exception:
@@ -477,7 +588,6 @@ class Adapter:
         if not user or user.get('id') is None:
             raise ValueError('请先登录 OCV；账号模式需提供有效 cookie-file，本地模式自动使用本地用户')
         owner = digest([self.base_url, user['id'], session.get('auth_mode')])
-        self.ocv_user_id = str(user['id'])
         with self.auth_lock:
             cached = self.auth_cache
             fresh = (not refresh and cached and cached[0] == owner
@@ -485,8 +595,18 @@ class Adapter:
         if not fresh:
             client.call('GET', '/api/codex-bridge/info')  # Honor native plugin enable/auth gate.
             with self.auth_lock:
-                self.auth_cache = (owner, time.monotonic())
+                self.auth_cache = (owner, time.monotonic(), str(user['id']))
         return owner
+
+    def _agent_work_dir(self, owner):
+        # A concurrent login must not lend its auto-authorized folder to an
+        # already prepared request, including uploads on a submit worker.
+        with self.auth_lock:
+            cached = self.auth_cache
+        if not cached or cached[0] != owner or not cached[2].isdigit():
+            return None
+        folder = self.work_root.resolve() / cached[2]
+        return folder if folder.resolve() == folder else None
 
     def ensure_catalog(self, client, refresh=False):
         with self.schema_lock:
@@ -516,28 +636,97 @@ class Adapter:
         return not self.read_only and (op.access != 'generate' or self.allow_generation) and (
             op.access != 'delete' or self.allow_delete)
 
+    def _entry_points(self):
+        """Advertise only routes in this backend's schema. No provider or model probes at connect."""
+        entries = {}
+        bound = self.bound
+        for key, check, create in (
+            ('voice', 'ocv_agent_tts_voices', 'ocv_agent_tts_create'),
+            ('image', 'ocv_image_studio_options', 'ocv_image_studio_create'),
+            ('video', 'ocv_agent_video_options', 'ocv_agent_video_create'),
+            ('project', 'ocv_creation_options', 'ocv_job_create'),
+            ('reuse', 'ocv_agent_assets', None),
+            ('toolbox', 'ocv_agent_toolbox', None),
+        ):
+            if check not in bound:
+                continue
+            entry = entries[key] = {'check': check}
+            if create:
+                entry['create_enabled'] = create in bound and self.allowed(bound[create][0])
+                if create in bound:
+                    entry['create'] = create
+                    if key == 'video':
+                        entry['accepts_audio_path'] = 'audio_path' in bound[create][1]['properties']
+        return entries
+
     def status(self):
-        client, _ = self.connect(refresh=True)
-        client.close()
+        client, owner = self.connect(refresh=True)
+        try:
+            readiness = _readiness(client)
+        finally:
+            client.close()
+        work = self._agent_work_dir(owner)
         return {'connected': True, 'base_url': self.base_url, 'operations': len(self.bound), 'ai_guide': discovery(),
+                'entry_points': self._entry_points(),
+                'entry_note': 'check 是 ocv_read 的 operation。create_enabled 只表示接口权限，非用户授权；'
+                              '按需查模型、许可、渠道和预算。人物对口型还需本地 Tela 预设可用并支持原声。',
+                'service_readiness': readiness,
                 'read_only': self.read_only, 'generation_enabled': self.allow_generation,
                 'delete_enabled': self.allow_delete, 'unavailable_operations': self.unavailable,
                 'ui_automation': False, 'remote_connections': False,
                 'upload_roots': [str(p) for p in self.upload_roots],
-                'agent_work_root': str(self.work_root),
+                'agent_work_root': str(work) if work else None,
+                'asset_hint': 'agent_work_root 已是本人的工作目录，无需追加账号。续作用 ocv_agent_assets 按任务号取 result.uri，不猜路径或扩大授权。',
                 'upload_files': [str(p) for p in sorted(self.upload_files)],
                 'upload_policy_loaded_at': self.started_at,
                 'upload_policy_fingerprint': digest([sorted(map(str, self.upload_roots)), sorted(map(str, self.upload_files))]),
                 'upload_policy_reload': '启动配置修改后需重新连接 MCP；此处显示当前连接实际生效范围，不自动扩大授权。'}
 
+    def open_settings(self, service):
+        """Explicit tool only. Neither connecting nor reading an operation opens the browser."""
+        if service not in SETTINGS_SERVICES:
+            raise ValueError('仅支持 language、images、video、tts')
+        skip = {'service': service, 'opened': False}
+        if self.read_only:
+            return {**skip, 'reason': 'read_only'}
+        with self._settings_lock:
+            client, owner = self.connect(refresh=True)
+            try:
+                readiness = _readiness(client)
+            finally:
+                client.close()
+            configured = readiness['configured'][service]
+            if readiness['cloud_authenticated'] is True:
+                return {**skip, 'reason': 'cloud_signed_in'}
+            if configured is True:
+                return {**skip, 'reason': 'configured'}
+            if configured is not False or readiness['cloud_authenticated'] is not False:
+                return {**skip, 'reason': 'unknown', 'message': '无法确认是否缺配置，未打开浏览器。'}
+            if self.base_url not in ('http://127.0.0.1:8010', 'http://localhost:8010') or not _settings_frontend_ready():
+                return {**skip, 'reason': 'ui_unavailable', 'message': '未确认本机工作台入口，请用户从 OCV 工作台打开对应设置。'}
+            url = SETTINGS_UI + '#ocv-settings=' + service
+            recent = self._last_settings.get(service)
+            if recent and recent[0] == owner and time.monotonic() - recent[1] < 60:
+                return {**skip, 'reason': 'already_opened', 'url': url}
+            try:
+                opened = webbrowser.open(url, new=2)
+            except (OSError, webbrowser.Error):
+                opened = False
+            if not opened:
+                return {**skip, 'reason': 'browser_unavailable', 'url': url,
+                        'message': '未能唤起浏览器，请用户在 OCV 电脑上打开此链接。'}
+            self._last_settings[service] = (owner, time.monotonic())
+            return {'service': service, 'opened': True, 'url': url,
+                    'message': '已请求浏览器打开设置。由用户本人填写，切勿把密钥发到聊天。保存后只读复查。'}
+
     def upload_preflight(self, local_path):
         try:
             try:  # learn the signed-in user so their own OCV work folder is recognised; read-only
-                client, _ = self.connect()
+                client, owner = self.connect()
                 client.close()
             except Exception:  # noqa: BLE001 - without OCV only explicitly authorised paths qualify
-                self.ocv_user_id = None
-            file = self.upload_file({'local_path': local_path})
+                owner = None
+            file = self.upload_file({'local_path': local_path}, owner)
             return {'allowed': True, 'bytes': file.stat().st_size, 'upload_started': False}
         except (OSError, ValueError) as exc:
             return {'allowed': False, 'reason': clean(str(exc)), 'upload_started': False,
@@ -596,6 +785,13 @@ class Adapter:
             raise ValueError('此操作未获 MCP 启动配置授权；请由用户开启写入/生成/删除权限')
         if op.name=='ocv_video_vibe_design' and arguments.get('body',{}).get('engine')=='model' and arguments['body'].get('confirm_model') is not True:
             raise ValueError('模型设计将向项目语言渠道发送本镜资料，可能计费。必须先取得用户同意并传 confirm_model=true，或使用 local。')
+        if operation == 'ocv_agent_video_create':
+            form = arguments['form']
+            if 'audio_path' in arguments:
+                if form['backend'] != 'comfyui' or form.get('profile_id') not in TELA_RECIPES:
+                    raise ValueError('独立对口型只能使用本地 Tela 4+2 或 6+3')
+            elif form.get('duration') is None:
+                raise ValueError('图生视频需要 form.duration，只有提供 audio_path 时可省略')
         return op
 
     def route(self, op, args):
@@ -606,11 +802,11 @@ class Adapter:
             raise ValueError('缺少路径参数')
         return path
 
-    def upload_file(self, arguments):
+    def upload_file(self, arguments, owner=None):
         local = str(arguments['local_path'])
         if local.startswith('ocv://assets/'):
             # A file this user downloaded through MCP earlier (e.g. an image-studio result): only their own.
-            file, _mime = self.asset_file(local.removeprefix('ocv://assets/'))
+            file, _mime = self.asset_file(local.removeprefix('ocv://assets/'), expected_owner=owner)
             if file.suffix.lower() not in UPLOAD_EXTENSIONS or file.stat().st_size > 100 * 1024 * 1024:
                 raise ValueError('不支持该上传文件类型或文件过大')
             return file
@@ -619,8 +815,8 @@ class Adapter:
             raise ValueError('上传路径必须是绝对路径')
         file = raw.resolve(strict=True)
         # OCV's AI work folders hold only files OCV or the AI made there, but only the current user's own.
-        own = self.work_root / self.ocv_user_id if self.ocv_user_id and self.ocv_user_id.isdigit() else None
-        in_work = bool(own) and own.exists() and own.resolve() in file.parents
+        own = self._agent_work_dir(owner)
+        in_work = bool(own) and own in file.parents
         if file not in self.upload_files and not in_work and not any(root in file.parents for root in self.upload_roots):
             raise ValueError('文件不在用户授权的上传目录内')
         if not file.is_file() or file.suffix.lower() not in UPLOAD_EXTENSIONS:
@@ -629,7 +825,53 @@ class Adapter:
             raise ValueError('单次上传上限 100 MB；具体入口可能有更低限制')
         return file
 
-    def guard(self, client, op, arguments):
+    def _upload_parts(self, op, arguments, owner):
+        # Both inputs use the same owner/allowlist checks. Hash the exact bytes
+        # that will be sent, including the optional narration, in fixed order.
+        sources = {'file': self.upload_file(arguments, owner)}
+        if op.name == 'ocv_agent_video_create' and 'audio_path' in arguments:
+            audio = self.upload_file({'local_path': arguments['audio_path']}, owner)
+            if audio.suffix.lower() not in {'.wav', '.mp3', '.m4a', '.aac', '.flac', '.ogg'}:
+                raise ValueError('audio_path 需要 WAV、MP3、M4A、AAC、FLAC 或 OGG 音频')
+            sources['reference_audio'] = audio
+        parts, hashes = {}, []
+        for field, file in sources.items():
+            limit = (30 if op.name == 'ocv_agent_video_create' else 100) * 1024 * 1024
+            with file.open('rb') as handle:
+                data = handle.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError(f'上传文件超过 {limit // 1024 // 1024} MB')
+            hashes.append(hashlib.sha256(data).hexdigest())
+            parts[field] = ('upload' + file.suffix.lower(), data,
+                            mimetypes.guess_type(file.name)[0] or 'application/octet-stream')
+        return parts, hashes[0] if len(hashes) == 1 else digest(hashes)
+
+    @staticmethod
+    def _check_tela(client, op, profile):
+        options = client.call('GET', '/api/agent/tools/video/options')
+        access = options.get('h3_access') or {}
+        if access.get('accepted') is not True:
+            if access.get('needs_confirmation'):
+                raise OperationError(op.name, 'H3_CONFIRMATION_REQUIRED',
+                    '本地 Tela 需要本人确认 MiniMax H3 地区和许可，尚未提交。',
+                    '请本人在 OCV「AI 助手 → MiniMax H3 使用条件」查看并确认；确认后重新预检，不要代用户确认或切换付费渠道。')
+            raise OperationError(op.name, access.get('code') or 'H3_TERMS_UNAVAILABLE',
+                access.get('message') or '无法核实 MiniMax H3 使用条件，请更新并重启 OCV。',
+                '未提交。请检查 ocv_agent_video_options 的 h3_access；不要自动改用其他渠道。')
+        presets = options.get('comfyui', {}).get('presets', [])
+        preset = next((p for p in presets if p.get('profile_id') == profile), {})
+        if preset.get('runtime') != 'tela' or preset.get('available') is not True:
+            raise OperationError(op.name, 'TELA_UNAVAILABLE', preset.get('reason') or '本地 Tela 预设不可用。',
+                                 '未提交。请先核对本地 Tela 安装指引。')
+        # Advisory snapshot, checked again before commit. Do not fingerprint
+        # volatile occupancy: only the backend can atomically admit this task.
+        queue = options.get('tela_queue') or {}
+        if queue.get('available_slots') == 0:
+            raise OperationError(op.name, 'TELA_QUEUE_FULL', '本地 Tela 等待队列已满，本次未提交。',
+                                 '先用 ocv_agent_video_status 或 ocv_agent_assets 查询已有任务，等有空位再核对。'
+                                 '不要重复提交已有任务，也不要擅自切换付费渠道。')
+
+    def guard(self, client, op, arguments, owner):
         path = arguments.get('path', {})
         if op.name == 'ocv_video_vibe_cloud_stop':
             # This endpoint targets an immutable task ID and checks ownership.
@@ -652,18 +894,37 @@ class Adapter:
                 result = {k: record.get(k) for k in ('id', 'status', 'updated_at', 'step')}
         else:
             result = {}
+        if op.name == 'ocv_agent_video_create':
+            profile = _tela_profile(arguments['form'])
+            if profile:
+                self._check_tela(client, op, profile)
+        elif op.name == 'ocv_image_studio_create':
+            result['image_route'] = client.call('POST', '/api/image-studio/preflight', json=arguments['body'])
+        elif op.name == 'ocv_agent_tts_resume' and 'retake_sentences' in (arguments.get('body') or {}):
+            tts_resume_action(arguments, self._agent_task(client, op, arguments))
         if op.transfer == 'upload':
-            file = self.upload_file(arguments)
-            result['upload_sha256'] = hashlib.sha256(file.read_bytes()).hexdigest()
+            result['upload_sha256'] = self._upload_parts(op, arguments, owner)[1]
         return result
 
-    def compact(self, owner, payload):
+    def compact(self, owner, payload, *, asset_list=False):
         payload = clean(payload)
         text = json.dumps(payload, ensure_ascii=False)
         if len(text) <= 18000:
             return {'data': payload}
         ident = self.state.put_result(owner, payload)
-        summary = {k: payload[k] for k in ('id', 'status', 'revision', 'message', 'error') if isinstance(payload, dict) and k in payload}
+        summary = _task_summary(payload)
+        if asset_list:
+            # Keep the next pointer relative to this stored response, not the
+            # original query's offset in all of the user's tasks.
+            remaining = 16000 - len(json.dumps(summary, ensure_ascii=False))
+            items = summary['items'] = []
+            for row in payload.get('items', []):
+                brief = _task_summary(row)
+                remaining -= len(json.dumps(brief, ensure_ascii=False)) + 2
+                if remaining < 0:
+                    summary['next_page'] = {'result_id': ident, 'pointer': '/items', 'offset': len(items)}
+                    break
+                items.append(brief)
         return {'result_id': ident, 'summary': summary, 'characters': len(text),
                 'root_keys': list(payload)[:80] if isinstance(payload, dict) else None,
                 'instruction': '使用 ocv_result 按 JSON pointer 读取字段或分页列表；完整结果未丢弃。'}
@@ -674,17 +935,14 @@ class Adapter:
             kwargs['json'] = arguments['body']
         path = self.route(op, arguments)
         if op.transfer == 'upload':
-            file = self.upload_file(arguments)
             # Freeze the exact bytes inspected in prepare, rather than streaming
             # a mutable source file after the guard check.
-            with file.open('rb') as handle:
-                data = handle.read(100 * 1024 * 1024 + 1)
-            if len(data) > 100 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != upload_sha256:
+            files, current_hash = self._upload_parts(op, arguments, owner)
+            if current_hash != upload_sha256:
                 raise ValueError('上传内容在确认后变化，未发送文件')
             kwargs.update(data={k: (json.dumps(v) if not isinstance(v, str) else v)
                                 for k, v in arguments.get('form', {}).items()},
-                          files={'file': ('upload' + file.suffix.lower(), data,
-                                          mimetypes.guess_type(file.name)[0] or 'application/octet-stream')})
+                          files=files)
             return self.compact(owner, client.call(op.method, path, **kwargs))
         if op.transfer == 'download':
             folder = self.state.folder / 'assets' / owner
@@ -692,7 +950,16 @@ class Adapter:
             file, mime_or_payload = client.download(op.method, path, folder, **kwargs)
             return {'asset': self.state.add_asset(owner, file, mime_or_payload)} if file else self.compact(owner, mime_or_payload)
         payload = client.call(op.method, path, **kwargs)
-        if op.name == 'ocv_creation_options':
+        if op.name in {'ocv_agent_assets', 'ocv_agent_video_status', 'ocv_agent_tts_status'}:
+            for row in payload.get('items', []) if op.name == 'ocv_agent_assets' else [payload]:
+                task_id = row.get('task_id', '')
+                if row.get('status') == 'completed' and row.get('result') and TOOL_TASK.fullmatch(task_id):
+                    row['result'].update(tool_asset(task_id))
+        elif op.name == 'ocv_image_studio_list':
+            for row in payload.get('items', []):
+                if row.get('status') == 'completed' and TOOL_TASK.fullmatch(row.get('id', '')):
+                    row['asset'] = tool_asset(row['id'])
+        elif op.name == 'ocv_creation_options':
             # /settings historically includes recent cross-project text and
             # local script names: expose only public creation choices.
             payload = {'tts': payload.get('tts', {}), 'model_options': payload.get('model_options', []),
@@ -700,7 +967,7 @@ class Adapter:
         elif op.name == 'ocv_vibe_model':
             payload = {k: payload[k] for k in ('base_url', 'model', 'max_image_requests', 'configured', 'source',
                 'generation_policy','image_generation_enabled','effective_max_image_requests') if k in payload}
-        return self.compact(owner, payload)
+        return self.compact(owner, payload, asset_list=op.name == 'ocv_agent_assets')
 
     def read(self, operation, arguments):
         check_operation_name(operation)
@@ -734,13 +1001,13 @@ class Adapter:
             op = self.validate(operation, arguments)
             if op.access == 'read':
                 raise ValueError('读取操作直接使用 ocv_read')
-            guard = self.guard(client, op, arguments)
+            guard = self.guard(client, op, arguments, owner)
             plan = self.state.prepare(owner, request_id, digest([operation, arguments]), operation, arguments, guard)
             return {**self.receipt_data(owner, plan), 'description': op.description, 'arguments': clean(arguments),
                     'guard': json.loads(plan['guard']),
                     'state_changed_since_prepare': guard != json.loads(plan['guard']),
                     'requires_confirmation': op.access in {'generate', 'delete'} or op.name in CONFIRM_FORMAL_EDITS,
-                    'cost': self.cost(client, op, arguments, cost_schema),
+                    'cost': self.cost(client, op, arguments, cost_schema, guard),
                     'ai_budget': self.budget_preview(client, op, arguments),
                     'native_validation': '尚未提交原生接口；业务条件仍以提交时的 OCV 校验为准',
                     'expires_at': plan['created'] + 600}
@@ -758,7 +1025,9 @@ class Adapter:
         except Exception:  # noqa: BLE001
             return None
 
-    def cost(self, client, op, arguments, schema=None):
+    def cost(self, client, op, arguments, schema=None, guard=None):
+        if op.name == 'ocv_image_studio_create':
+            return operation_cost(op, arguments, schema, (guard or {}).get('image_route'))
         if op.name in AGENT_TASK_STATUS:
             return operation_cost(op, arguments, schema, self._agent_task(client, op, arguments))
         identity = (arguments.get('path') or {}).get('identity')
@@ -873,12 +1142,14 @@ class Adapter:
                 raise ValueError('预览已过期，请核对当前状态后使用新的 request_id 准备')
             if (op.access in {'generate', 'delete'} or op.name in CONFIRM_FORMAL_EDITS) and not confirmed:
                 raise ValueError('此操作必须取得用户对本计划的明确授权后 confirmed=true')
-            guard = self.guard(client, op, args)
+            guard = self.guard(client, op, args, owner)
             with self.dispatch_lock:
                 latest = self.state.get(owner, plan_id)
                 if latest['status'] != 'prepared':
                     return self.receipt_data(owner, latest)
                 if guard != json.loads(plan['guard']):
+                    if op.name == 'ocv_image_studio_create':
+                        raise ValueError('出图渠道或配置已变化，本次未提交。请重新核对 ocv_image_studio_options 并预检。')
                     raise ValueError('项目/最终配音/上传文件在预览后已变化，请重新读取并准备；未提交')
                 if not self.slots.acquire(blocking=False):
                     raise ValueError('MCP 同时提交请求已达 4 个，请稍后查询并重试同一计划')
@@ -988,15 +1259,46 @@ class Adapter:
             return {'keys': list(value), 'instruction': '结果仍较大，请使用更具体的 JSON pointer'}
         return {'data': value}
 
-    def asset_file(self, asset_id):
-        """A downloaded asset of the signed-in user only (no size limit; used for full-file transfer)."""
+    def asset_file(self, asset_id, *, expected_owner=None):
+        """A downloaded or finished asset of the signed-in user only, including full HTTP transfers."""
         client, owner = self.connect()
-        client.close()
+        try:
+            if expected_owner and owner != expected_owner:
+                raise ValueError('当前用户已变化，请切回原账号后重新核对素材')
+            if asset_id.startswith('task_'):
+                return self._finished_asset(client, owner, asset_id[5:])
+        finally:
+            client.close()
         item = self.state.asset(owner, asset_id)
         path = Path(item['filename']).resolve()
         if self.state.folder / 'assets' / owner not in path.parents or not path.is_file():
             raise ValueError('素材不可用或路径无效')
         return path, item['mime']
+
+    def _finished_asset(self, client, owner, task_id):
+        # No copies of large MP4s on each status check. Authorize via the live index,
+        # and only serve the canonical fixed output, never an arbitrary returned path.
+        if not TOOL_TASK.fullmatch(task_id):
+            raise ValueError('单项素材编号无效')
+        rows = client.call('GET', TOOL_ASSETS, params={'ids': task_id}).get('items', [])
+        if (len(rows) != 1 or rows[0].get('task_id') != task_id or rows[0].get('status') != 'completed'
+                or not rows[0].get('result')):
+            raise ValueError('找不到当前用户已完成的素材')
+        session = client.call('GET', '/api/session')
+        user = (session.get('user') or {}).get('id')
+        if not str(user).isdigit() or digest([self.base_url, user, session.get('auth_mode')]) != owner:
+            raise ValueError('当前用户已变化，请重新查询素材')
+        if task_id.startswith('tts_'):
+            root, sub, mime = self.work_root, Path('tools/tts') / task_id / 'audio.wav', 'audio/wav'
+        elif task_id.startswith('vid_'):
+            root, sub, mime = self.work_root, Path('tools/video') / task_id / 'clip.mp4', 'video/mp4'
+        else:
+            root, sub, mime = self.work_root.parent / 'image_studio', Path(task_id) / 'result.png', 'image/png'
+        path = root.resolve() / str(user) / sub
+        if (not path.is_file() or path.resolve() != path or
+                Path(rows[0]['result'].get('file', '')).resolve() != path):
+            raise ValueError('素材不可用或路径无效，请重新查询任务或使用下载操作')
+        return path, mime
 
     def asset(self, asset_id):
         path, mime = self.asset_file(asset_id)

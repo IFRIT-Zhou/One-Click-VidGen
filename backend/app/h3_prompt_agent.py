@@ -455,13 +455,17 @@ def _validate(prompt: str, duration: int, *, reference_audio: bool = False,
     return _repair_section_structure(prompt)
 
 
-def validate_standalone_h3(prompt: str, seconds: float) -> str:
+def validate_standalone_h3(prompt: str, seconds: float, *, lipsync: bool = False) -> str:
     """The calling AI supplies the conversion. Never bill a hidden language call."""
     import math
-    if not 1 <= seconds <= 14 or '<Audio 1>' in prompt:
-        raise ValueError('单项 H3 需要 1–14 秒，暂不接收参考音频')
+    if not 1 <= seconds <= 14:
+        raise ValueError('单项 H3 需要 1–14 秒')
+    for label in re.findall(r'<\s*audio\s*\d+\s*>', prompt, re.I):
+        if not lipsync or label != '<Audio 1>':
+            raise ValueError('有配音时仅使用 <Audio 1>；没有上传配音时请移除音频标签')
     try:
-        return _validate(prompt, math.ceil(seconds), standalone=True)
+        return _validate(prompt, math.ceil(seconds), standalone=True,
+                         reference_audio=lipsync, lipsync=lipsync)
     except ValueError as exc:
         raise ValueError(f'请先将动作描述转换为 H3 六段式提示词再提交：{exc}。未调用语言模型或视频引擎。') from exc
 

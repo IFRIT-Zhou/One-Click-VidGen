@@ -211,7 +211,7 @@ def _managed_queue_idle(process, port, timeout):
 
 
 @contextmanager
-def standalone_gpu_lease(*, cancelled=None, timeout=120):
+def standalone_gpu_lease(*, cancelled=None, timeout=120, on_wait=None):
     """Exclusive access versus this backend's managed ComfyUI jobs (not external applications).
 
     Never starts, unloads, or stops an engine. The caller must reap its GPU child
@@ -228,10 +228,21 @@ def standalone_gpu_lease(*, cancelled=None, timeout=120):
             raise TimeoutError('本机显卡仍在执行任务，或无法确认内置引擎队列空闲；未开始本地任务')
         return value
 
+    def busy():
+        return _STANDALONE_ACTIVE or LEASES or _ENGINE_STARTERS
+
     while True:
+        # Only standalone Tela requests report a heartbeat. Its callback can
+        # write task state, so never call it while holding the shared GPU lock.
+        if on_wait:
+            on_wait()
         with _GPU_CONDITION:
-            while _STANDALONE_ACTIVE or LEASES or _ENGINE_STARTERS:
+            while busy():
                 _GPU_CONDITION.wait(timeout=min(.25, remaining()))
+                if on_wait:
+                    break
+            if busy():
+                continue
             wait = remaining()
             _STANDALONE_ACTIVE = True
             process, port = PROCESS, PORT
