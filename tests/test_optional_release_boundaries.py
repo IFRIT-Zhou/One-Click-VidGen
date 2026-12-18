@@ -16,6 +16,24 @@ class OptionalReleaseBoundaries(unittest.TestCase):
         self.assertFalse(is_excluded(Path('plugins/codex_bridge/README_HTTP.md')))
         self.assertFalse(is_excluded(Path('tools/start_ocv_mcp_http.ps1')))
 
+    def test_prompt_review_files_ship_in_all_editions(self):
+        from tools.portable_release_audit import REQUIRED_FILES
+        for path in ('backend/app/poster_review.py', 'frontend/src/components/GuidedPromptReview.vue'):
+            self.assertIn(path, REQUIRED_FILES)
+            self.assertTrue((Path(__file__).resolve().parents[1] / path).is_file())
+            self.assertFalse(is_excluded(Path(path)), path)
+            self.assertFalse(is_excluded(Path(path), without_local_tts=True, without_local_video=True,
+                                         without_models=True), path)
+
+    def test_motion_analysis_modules_are_required_in_all_editions(self):
+        from tools.portable_release_audit import REQUIRED_FILES
+        for name in ('music_analysis', 'seam_review', 'seam_project'):
+            path = f'backend/app/{name}.py'
+            self.assertIn(path, REQUIRED_FILES)
+            self.assertFalse(is_excluded(Path(path)), path)
+            self.assertFalse(is_excluded(Path(path), without_local_tts=True, without_local_video=True,
+                                         without_models=True), path)
+
 
 if __name__ == '__main__':
     unittest.main()

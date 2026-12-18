@@ -45,6 +45,33 @@ class CloudClientTest(unittest.TestCase):
 
         self.assertEqual(config.base_url, "https://cluster.example/api/v1")
 
+    @patch.dict("os.environ", {"REQUESTS_CA_BUNDLE": "", "CURL_CA_BUNDLE": ""})
+    def test_missing_ca_has_actionable_login_and_registration_error(self) -> None:
+        error = OSError("Could not find a suitable TLS CA certificate bundle, invalid path: private-path")
+        for action in (self.client.register, self.client.login):
+            with self.subTest(action=action), patch("backend.app.cloud_client.requests.request", side_effect=error) as send:
+                with self.assertRaises(CloudApiError) as caught:
+                    action("user@example.com", "password")
+                self.assertEqual(caught.exception.code, "CLOUD_CA_BUNDLE_MISSING")
+                self.assertIn("运行环境体检", str(caught.exception))
+                self.assertNotIn("private-path", str(caught.exception))
+                send.assert_called_once()
+
+    def test_custom_ca_error_identifies_setting_without_disclosing_it(self) -> None:
+        with patch.dict("os.environ", {"REQUESTS_CA_BUNDLE": "private-path"}), patch(
+            "backend.app.cloud_client.requests.request",
+            side_effect=OSError("Could not find a suitable TLS CA certificate bundle, invalid path: private-path"),
+        ):
+            with self.assertRaises(CloudApiError) as caught:
+                self.client.login("user@example.com", "password")
+        self.assertIn("REQUESTS_CA_BUNDLE", str(caught.exception))
+        self.assertNotIn("private-path", str(caught.exception))
+
+    def test_unrelated_os_error_is_not_a_certificate_problem(self) -> None:
+        with patch("backend.app.cloud_client.requests.request", side_effect=OSError("disk")):
+            with self.assertRaisesRegex(OSError, "disk"):
+                self.client.login("user@example.com", "password")
+
     def test_login_keeps_tokens_out_of_public_snapshot(self) -> None:
         response = json_response({
             "access_token": "access-secret",

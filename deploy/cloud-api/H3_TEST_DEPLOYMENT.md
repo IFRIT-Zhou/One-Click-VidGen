@@ -56,7 +56,7 @@ Normalized spec contains prompt, reference_image_asset_id, width, height,
 duration_seconds, seed, model='minimax-h3', workflow_revision='h3-fast-linux-v1',
 fps=24, num_frames (ceil(seconds*24), rounded upwards to 17n+5),
 actual_duration_seconds. Asset storage_key yields the validated RGB PNG via
-storage_path(). No user-provided graph, remote URL, or audio is accepted.
+storage_path(). No user-provided graph or remote URL is accepted. Optional audio is described below.
 
 Write complete, validated output atomically to `results/{job.id}.mp4`; set
 result_path to that relative key (not an absolute filesystem path), status
@@ -116,3 +116,17 @@ tests/h3_isolated/test_gpu_scheduler.py (scheduler ownership/fairness tests).
 On-demand admission requires GPU_SCHEDULER_ENABLED=1 in the shared API/scheduler environment. Default is disabled. /health.tts_admission only permits sleeping-model admission with a fresh healthy scheduler heartbeat; all four flags must be true.
 
 Repository isolated tests: python -m unittest discover -s tests/h3_isolated -v (install project dependencies first). No real GPU, users or billing are touched.
+# Optional shot reference audio (off by default)
+
+Deploy the updated API, H3 queue worker and node adapter together **before** enabling the feature.
+On a staging node verify the fast graph (node 181 MiniMaxH3ReferenceToVideo, LoadAudio to
+ref_audios.ref_audio_0) using a consenting/test portrait and short speech with a pause. Confirm
+mouth movements and silence against the original WAV, not just that the MP4 has an audio track.
+After acceptance set CLOUD_VIDEO_AUDIO_ENABLED=1 on the API. For a canary set
+CLOUD_VIDEO_REFERENCE_AUDIO_TEST_USER_IDS to the test account ID (comma-separated); ordinary H3
+users outside that list retain access to image-only jobs.
+For legacy canaries only, if the new flag is unset, set CLOUD_VIDEO_REFERENCE_AUDIO_ENABLED=1
+on both API and worker and provision /opt/ocv-h3/reference-audio-verified on the verified node.
+The legacy worker checks this marker; the standard CLOUD_VIDEO_AUDIO_ENABLED path does not.
+Disable the API flag first to stop new uploads/quotes/jobs; drain existing jobs before rollback.
+Only the shot interval (mono PCM16 48 kHz WAV, max 14s) is uploaded; exports retain original narration.

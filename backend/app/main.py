@@ -70,6 +70,7 @@ from .pipeline import (
     store, system_subtitle_fonts, validate_step_audio_snapshot, validate_visual_coverage,
     user_reference_image_path, user_upload_path,
 )
+from . import poster_review
 from .visual_editor import IMAGE_EXTENSIONS, visual_editor
 from .tts_editor import tts_editor
 from module4_video_render import (
@@ -256,7 +257,7 @@ class ParameterPresetRequest(BaseModel):
 
 
 class StepWorkflowAdvanceRequest(BaseModel):
-    action: Literal["confirm_audio", "start_visual", "confirm_visual", "start_render"]
+    action: Literal["confirm_audio", "start_visual", "preview_prompts", "confirm_prompts", "confirm_visual", "start_render"]
     parameters: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -570,6 +571,8 @@ app.include_router(agent_shot_kit_router)
 app.include_router(agent_toolbox_router)
 from .agent_review import router as agent_review_router
 app.include_router(agent_review_router)
+from .seam_review import router as seam_review_router
+app.include_router(seam_review_router)
 from .agent_tools import router as agent_tools_router
 app.include_router(agent_tools_router)
 from .agent_video_tool import router as agent_video_tool_router
@@ -2676,6 +2679,8 @@ def resume_job(job_id: str, request: Request, confirm_legacy_image_cost: bool = 
         raise HTTPException(status_code=400, detail="只有失败、已停止或等待确认的任务可以继续")
     if is_step_workflow_v2(job.request):
         stage = str(job.request.get("_step_mode_stage") or "")
+        if stage == "prompt_review":
+            raise HTTPException(status_code=409, detail="请在分步模式核对提示词，确认后再生成图片")
         if stage in {"visual_running", "render_setup", "render_running"}:
             try:
                 validate_step_audio_snapshot(job, require_revision=stage == "visual_running")
@@ -2693,6 +2698,21 @@ def resume_job(job_id: str, request: Request, confirm_legacy_image_cost: bool = 
     return store.resume(job)
 
 
+@app.get("/api/jobs/{job_id}/step-workflow/prompts")
+def get_step_prompts(job_id: str, request: Request):
+    user = require_user(request)
+    job = store.get(job_id)
+    if not job or job.user_id != int(user["id"]):
+        raise HTTPException(404, "job not found")
+    if (not is_step_workflow_v2(job.request) or job.status != "waiting_confirmation"
+            or job.request.get("_step_mode_stage") != "prompt_review"):
+        raise HTTPException(409, "当前任务未在等待确认提示词")
+    try:
+        return {"revision": job.request["_step_prompt_revision"], "items": poster_review.items(poster_review.load(job))}
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        raise HTTPException(409, "未能读取本任务的分镜提示词，请检查项目文件") from exc
+
+
 @app.post("/api/jobs/{job_id}/step-workflow/advance")
 def advance_step_workflow(
     job_id: str,
@@ -2705,8 +2725,38 @@ def advance_step_workflow(
         raise HTTPException(status_code=404, detail="job not found")
     if not is_step_workflow_v2(job.request):
         raise HTTPException(status_code=409, detail="该任务不是新版分步任务")
+    # Serialize validation, snapshot writes and queue handoff for this job only.
+    lock = vars(job).setdefault("_advance_lock", threading.Lock())
+    if not lock.acquire(blocking=False):
+        raise HTTPException(409, "已在处理本次确认，请勿重复提交")
+    try:
+        return _advance_guided_job(job, payload, user)
+    finally:
+        lock.release()
+
+
+def _advance_guided_job(job, payload, user):
     if job.status != "waiting_confirmation":
         raise HTTPException(status_code=409, detail="当前分步阶段仍在运行或尚未准备好")
+    stage = job.request.get("_step_mode_stage")
+    if stage == 'prompt_review' or payload.action == 'confirm_prompts':
+        if stage != 'prompt_review' or payload.action != 'confirm_prompts':
+            raise HTTPException(409, "请先核对提示词，不能跳过确认直接出图")
+        params = payload.parameters
+        if (set(params) - {'revision', 'updates'} or params.get('updates', {}) is None
+                or not params.get('revision') or params['revision'] != job.request.get('_step_prompt_revision')):
+            raise HTTPException(409, '提示词版本已变化，请刷新后再确认')
+        try:
+            audio = validate_step_audio_snapshot(job)['fingerprint']
+            parts = poster_review.load(job, audio)
+            poster_review.items(parts, params.get('updates', {}))
+            job.request['_step_prompt_revision'] = poster_review.save(job, parts, audio)
+            return store.advance_step_workflow(job, payload.action)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            raise HTTPException(409, f"无法确认提示词：{exc}") from exc
+    start_visual = payload.action in {'start_visual', 'preview_prompts'}
+    if start_visual and (stage != 'visual_setup' or job.request.get('dynamic_video')):
+        raise HTTPException(409, '请在图文分步的画面设置阶段操作')
     if payload.action == "confirm_audio" and tts_editor.status(job.id).get("status") == "running":
         raise HTTPException(status_code=409, detail="选中句仍在重配音，请等待完成后再确认")
     if payload.action == "confirm_visual" and visual_editor.status(job.id).get("has_active_image_tasks"):
@@ -2734,7 +2784,7 @@ def advance_step_workflow(
             "bgm_fade_enabled", "bgm_fade_duration",
         },
     }
-    allowed = allowed_by_action[payload.action]
+    allowed = allowed_by_action["start_visual" if start_visual else payload.action]
     updates = {key: value for key, value in payload.parameters.items() if key in allowed}
     if updates:
         merged = {**job.request, **updates}
@@ -2745,7 +2795,7 @@ def advance_step_workflow(
             }).model_dump()
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=f"阶段参数格式不正确：{exc}") from exc
-        if payload.action == "start_visual" and validated.get("visual_prompt_mode") == "simple":
+        if start_visual and validated.get("visual_prompt_mode") == "simple":
             validated["visual_prompt_system"] = build_visual_prompt_system(
                 str(validated.get("visual_style_prompt") or ""),
                 str(validated.get("content_mode") or CONTENT_MODE_STORY),
@@ -2767,7 +2817,9 @@ def advance_step_workflow(
             store.log(job, f"配音精修已封存为唯一时间轴：{revision['sentence_count']} 句")
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=409, detail=f"配音精修确认失败：{exc}") from exc
-    if payload.action == "start_visual":
+    if start_visual:
+        if payload.action == 'preview_prompts' and str(job.request.get('visual_backend') or 'poster').lower() not in {'poster', 'online-poster', 'runninghub'}:
+            raise HTTPException(400, '仅在线海报模式支持先看提示词')
         if not job.request.get("use_cloud_image_pool") and str(job.request.get("image_profile_id") or "").strip():
             from .image_profiles import profile_snapshot
             try:

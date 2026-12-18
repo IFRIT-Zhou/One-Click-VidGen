@@ -28,7 +28,7 @@
       </label>
     </div>
     <p v-if="!authenticated && (routes.language_route === 'cloud' || routes.use_cloud_image_pool)" class="route-warning">请先在“接口与服务”登录云端账户，再继续生成。</p>
-    <small>点击“确认设置并开始作图”时保存并使用以上渠道。只影响本项目，不重配音，不修改其他项目。</small>
+    <small>开始规划画面时保存并使用以上渠道。只影响本项目，不重配音，不修改其他项目。</small>
   </section>
 </template>
 

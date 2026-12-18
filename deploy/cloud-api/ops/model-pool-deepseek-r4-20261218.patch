@@ -1,0 +1,1277 @@
+diff --git a/app/adapters/model_pool.py b/app/adapters/model_pool.py
+index adccc950be1947892e512cdc63e448466a7557b9..b89a8bb03d370f3547efde9e606cff0040ad1c51 100644
+--- a/app/adapters/model_pool.py
++++ b/app/adapters/model_pool.py
+@@ -13,6 +13,7 @@ from typing import Any
+ import httpx
+ 
+ from ..config import settings
++from .. import model_routes as routes
+ from ..model_pool_errors import ModelPoolError
+ 
+ LOG = logging.getLogger(__name__)
+@@ -21,7 +22,8 @@ LOG = logging.getLogger(__name__)
+ async def post_once(url, **kwargs):
+     """One cancellable transport, including complete response-body reception."""
+     timeout = kwargs.pop("timeout")
+-    async with httpx.AsyncClient(timeout=timeout) as client:
++    direct = url == routes.DS_URL + "/chat/completions"
++    async with httpx.AsyncClient(timeout=timeout, **({"trust_env": False} if direct else {})) as client:
+         return await client.post(url, **kwargs)
+ 
+ 
+@@ -51,7 +53,7 @@ def safe_identifier(value: Any) -> str | None:
+     value = str(value)
+     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", value):
+         return None
+-    if any(key in value for key in settings.model_pool_api_keys):
++    if any(key and key in value for key in (*settings.model_pool_api_keys, settings.deepseek_pool_api_key)):
+         return None
+     return value
+ 
+@@ -91,7 +93,11 @@ def valid_completion(result: Any) -> bool:
+ 
+ 
+ class ModelPoolAdapter:
++    provider = routes.RH
++
+     def configured(self) -> bool:
++        if self.provider == routes.DS:
++            return bool(settings.deepseek_pool_api_key)
+         return bool(settings.model_pool_api_keys and settings.model_pool_models)
+ 
+     def complete(self, *, slot: int, payload: dict[str, Any],
+@@ -101,12 +107,15 @@ class ModelPoolAdapter:
+         """Exactly one HTTP attempt. The durable dispatcher owns all retries."""
+         if not self.configured():
+             raise ModelPoolError("MODEL_POOL_UNAVAILABLE", "文本模型号池未配置")
+-        upstream_payload = dict(payload)
++        direct = self.provider == routes.DS
++        upstream_payload = routes.ds_payload(payload) if direct else dict(payload)
+         if upstream_payload.get("model", "auto") == "auto":
+             upstream_payload["model"] = settings.model_pool_models[0]
+-        headers = {"Authorization": f"Bearer {settings.model_pool_api_keys[slot]}",
++        key = settings.deepseek_pool_api_key if direct else settings.model_pool_api_keys[slot]
++        base = routes.DS_URL if direct else settings.model_pool_base_url
++        headers = {"Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json"}
+-        if idempotency_key:
++        if idempotency_key and not direct:
+             headers["Idempotency-Key"] = idempotency_key
+         started = time.monotonic()
+         status = None
+@@ -120,7 +129,7 @@ class ModelPoolAdapter:
+         try:
+             try:
+                 response = asyncio.run(bounded_post(
+-                    f"{settings.model_pool_base_url}/chat/completions",
++                    f"{base}/chat/completions",
+                     headers=headers, json=upstream_payload,
+                     timeout=min(settings.model_pool_timeout_seconds, budget), budget=budget,
+                 ))
+@@ -172,6 +181,14 @@ class ModelPoolAdapter:
+             if status >= 300:
+                 raise ModelPoolError("MODEL_REQUEST_REJECTED", "上游拒绝文本模型请求",
+                                      status_code=422, **facts)
++            if direct and isinstance(result, dict) and isinstance(result.get("choices"), list):
++                for choice in result["choices"]:
++                    reason = choice.get("finish_reason") if isinstance(choice, dict) else None
++                    if reason in ("length", "content_filter"):
++                        # A completed, request-specific refusal is not an account outage.
++                        raise ModelPoolError("MODEL_REQUEST_REJECTED",
++                            "规划超过输出长度上限，请分段后再试" if reason == "length" else "模型未通过内容审核",
++                            422, finish_reason=reason, **facts)
+             if not valid_completion(result):
+                 raise ModelPoolError("MODEL_OUTCOME_UNKNOWN", "上游未返回有效结果，用量状态未知，请勿自动重提",
+                                      status_code=502, outcome_unknown=True, **facts)
+@@ -186,10 +203,21 @@ class ModelPoolAdapter:
+                 "request_id": safe_identifier(request_id or idempotency_key),
+                 "idempotency_key": safe_identifier(idempotency_key),
+                 "model": upstream_payload.get("model")
+-                if upstream_payload.get("model") in settings.model_pool_models else None,
++                if upstream_payload.get("model") in routes.models(self.provider) else None,
+                 "elapsed_ms": round((time.monotonic() - started) * 1000),
+                 "error": error,
+             }, ensure_ascii=True))
+ 
+ 
+ model_pool = ModelPoolAdapter()
++
++
++class DeepSeekAdapter(ModelPoolAdapter):
++    provider = routes.DS
++
++
++deepseek_pool = DeepSeekAdapter()
++
++
++def adapter(provider):
++    return deepseek_pool if provider == routes.DS else model_pool
+diff --git a/app/config.py b/app/config.py
+index 0d8e4b2326e85c15f09609e6cc505c1992b24b4c..d2bdca86039755e108c1dc8376cc7d313299f596 100644
+--- a/app/config.py
++++ b/app/config.py
+@@ -135,6 +135,11 @@ class Settings:
+     )
+     max_voice_bytes: int = int(os.getenv("MAX_VOICE_BYTES", str(20 * 1024 * 1024)))
+     max_user_voices: int = int(os.getenv("MAX_USER_VOICES", "20"))
++    model_pool_route: str = os.getenv("MODEL_POOL_ROUTE", "rh").strip().lower()
++    deepseek_pool_user_ids: tuple[str, ...] = _csv("DEEPSEEK_POOL_USER_IDS", "")
++    deepseek_pool_api_key: str = field(
++        default_factory=lambda: os.getenv("DEEPSEEK_POOL_API_KEY", "").strip(), repr=False)
++    deepseek_pool_concurrency: int = int(os.getenv("DEEPSEEK_POOL_CONCURRENCY", "40"))
+     model_pool_api_keys: tuple[str, ...] = field(
+         default_factory=lambda: _secret_pool("MODEL_POOL_API_KEYS"), repr=False
+     )
+@@ -250,6 +255,18 @@ class Settings:
+     )
+ 
+     def validate(self) -> None:
++        if self.model_pool_route not in {"rh", "canary", "deepseek"}:
++            raise ValueError("Invalid MODEL_POOL_ROUTE")
++        if self.model_pool_route == "canary" and not self.deepseek_pool_user_ids:
++            raise ValueError("DEEPSEEK_POOL_USER_IDS required for canary")
++        if self.model_pool_route != "rh":
++            key = self.deepseek_pool_api_key
++            if not key or not key.isascii() or not key.isprintable() or any(c in key for c in " ,;"):
++                raise ValueError("One dedicated DEEPSEEK_POOL_API_KEY is required")
++            if key in self.model_pool_api_keys:
++                raise ValueError("Separate provider credentials required")
++        if not 1 <= self.deepseek_pool_concurrency <= 2500:
++            raise ValueError("Invalid DEEPSEEK_POOL_CONCURRENCY")
+         if not 0 <= self.ican_image_markup_percent <= 100:
+             raise RuntimeError("ICAN_IMAGE_MARKUP_PERCENT must be between 0 and 100")
+         if not 1 <= self.ican_image_concurrency <= 16 or not 30 <= self.ican_image_timeout_seconds <= 900:
+diff --git a/app/model_routes.py b/app/model_routes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3507141485a75270b61c4e3dccd14b4aa343b576
+--- /dev/null
++++ b/app/model_routes.py
+@@ -0,0 +1,92 @@
++"""Server-only selection. Never use a request field/header to choose credentials."""
++from datetime import datetime
++
++from .config import settings
++from .deepseek_cost import charge_deepseek
++from .model_pool_errors import ModelPoolError
++
++RH = "model_pool"
++DS = "deepseek_pool"
++DS_MODEL = "deepseek-flash"
++DS_URL = "https://api.deepseek.com"
++
++
++def route_for(user_id):
++    if settings.model_pool_route == "deepseek" or (
++        settings.model_pool_route == "canary" and user_id in settings.deepseek_pool_user_ids
++    ):
++        return DS
++    return RH
++
++
++def saved_route(response):
++    route = ((response or {}).get("_model_dispatch") or {}).get("provider", RH)
++    if route not in (DS, RH):
++        raise ModelPoolError("MODEL_POOL_STATE_UNAVAILABLE", "原模型渠道信息不可用")
++    return route
++
++
++def models(route):
++    return (DS_MODEL,) if route == DS else settings.model_pool_models
++
++
++def slots(route):
++    return int(bool(settings.deepseek_pool_api_key)) if route == DS else len(settings.model_pool_api_keys)
++
++
++def capacity(route):
++    return settings.deepseek_pool_concurrency if route == DS else settings.model_pool_per_account_concurrency
++
++
++def ds_usage(marker, result):
++    at = datetime.fromisoformat(marker["sent_at"])
++    if any(choice.get("finish_reason") != "stop" for choice in result["choices"]):
++        raise ValueError("incomplete DeepSeek response")
++    amount = charge_deepseek(result["usage"], at)
++    return amount, {**result["usage"], "provider": "deepseek", "model": DS_MODEL,
++                    "sent_at": marker["sent_at"], "markup_percent": 5}
++
++
++def ds_payload(payload):
++    """Build a fresh wire body, not a merge with untrusted compatibility options."""
++    invalid = ModelPoolError("MODEL_REQUEST_REJECTED", "DeepSeek 仅支持文本及内嵌图片，请检查请求格式", 422)
++    messages = []
++    for message in payload["messages"]:
++        role, content = message["role"], message["content"]
++        if role not in ("user", "assistant", "system"):
++            raise invalid
++        if isinstance(content, list):
++            parts = []
++            for item in content:
++                if item.get("type") == "text" and isinstance(item.get("text"), str):
++                    parts.append({"type": "text", "text": item["text"]})
++                elif item.get("type") == "image_url" and role == "user":
++                    image = item.get("image_url")
++                    url = image.get("url") if isinstance(image, dict) else None
++                    if not isinstance(url, str) or not url.startswith((
++                        "data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,"
++                    )):
++                        raise invalid
++                    parts.append({"type": "image_url", "image_url": {"url": url}})
++                else:
++                    raise invalid
++            if not parts:
++                raise invalid
++            content = parts
++        messages.append({"role": role, "content": content})
++    wire = {"messages": messages, "model": DS_MODEL, "stream": False,
++            "max_tokens": payload.get("max_tokens") or 4096, "thinking": {"type": "disabled"}}
++    if payload.get("temperature") is not None:
++        wire["temperature"] = payload["temperature"]
++    extra = payload.get("extra_body")
++    fmt = payload.get("response_format") or (extra.get("response_format") if isinstance(extra, dict) else None)
++    # Legacy segmentation and semantic summaries send a conflicting JSON-object
++    # flag. Only inspect the system contract, never the user's story.
++    system = "".join(m["content"] for m in messages
++                     if m["role"] == "system" and isinstance(m["content"], str))
++    if isinstance(fmt, dict) and fmt.get("type") == "json_object" and "输出严格 JSON 数组" not in system:
++        wire["response_format"] = {"type": "json_object"}
++        if not any("json" in m["content"].lower() for m in messages if isinstance(m["content"], str)):
++            messages.insert(0, {"role": "system", "content": "只返回一个有效的 JSON 对象。"})
++    return wire
++
+diff --git a/app/deepseek_cost.py b/app/deepseek_cost.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c31ddc910150c27215adcb3061883d946e4395c4
+--- /dev/null
++++ b/app/deepseek_cost.py
+@@ -0,0 +1,130 @@
++"""Direct DeepSeek Flash only. One credit = CNY 1. No network, DB, or local clock.
++
++Tariff: https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
++Usage: https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/
++Vision: https://api-docs.deepseek.com/zh-cn/guides/vision/
++"""
++from __future__ import annotations
++
++from datetime import datetime, timedelta, timezone
++from decimal import Decimal, ROUND_CEILING
++
++
++CREDIT_QUANTUM = Decimal("0.000001")  # Match services without importing the DB/config.
++_BEIJING = timezone(timedelta(hours=8))
++_IMAGE_TOKENS = 1024
++_CONTEXT = 1 << 20
++_OUTPUT_LIMIT = 384 * 1024
++
++# Inclusive MMDD ranges from 国办发明电〔2025〕7号 and 〔2026〕10号.
++# DeepSeek explicitly prices *all* weekends off-peak, even working weekends.
++_HOLIDAYS = {
++    2026: ((101, 103), (215, 223), (404, 406), (501, 505), (619, 621), (925, 927), (1001, 1007)),
++    2027: ((101, 103), (205, 213), (403, 405), (501, 505), (609, 609), (915, 915), (1001, 1007)),
++}
++
++
++def _peak(at: datetime) -> bool:
++    if not isinstance(at, datetime):
++        raise ValueError("missing DeepSeek billing instant")
++    # The service stores naive timestamps as UTC on some database backends.
++    local = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone(_BEIJING)
++    holidays = _HOLIDAYS.get(local.year)
++    if holidays is None or local.weekday() >= 5:
++        return False  # Unknown calendar: favour the customer until it is updated.
++    day = local.month * 100 + local.day
++    return (9 <= local.hour < 12 or 14 <= local.hour < 18) and not any(
++        start <= day <= end for start, end in holidays
++    )
++
++
++def _credits(hit: int, miss: int, output: int, *, peak: bool) -> Decimal:
++    # CNY per million tokens. Half price off peak. Add 5% once; round only the final sum.
++    cost = Decimal("0.04") * hit + 2 * miss + 8 * output
++    return (cost * Decimal("1.05") / (1_000_000 if peak else 2_000_000)).quantize(
++        CREDIT_QUANTUM, rounding=ROUND_CEILING
++    )
++
++
++def _text_size(text: str) -> int:
++    if not isinstance(text, str):
++        raise ValueError("invalid DeepSeek text")
++    return len(text.encode("utf-8"))
++
++
++def reserve_deepseek(payload: dict) -> Decimal:
++    """Upper estimate for OCV chat messages: all cache misses and peak prices.
++
++    Pass the actual outbound payload including the enforced output limit. UTF-8
++    bytes plus message framing conservatively estimate text without a tokenizer.
++    Image URLs/data URIs are references, not the text seen by the model.
++    """
++    if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list) or not payload["messages"]:
++        raise ValueError("invalid DeepSeek messages")
++    output = payload.get("max_tokens")
++    if output is None:
++        thinking = payload.get("thinking") or {}
++        if not isinstance(thinking, dict):
++            raise ValueError("invalid DeepSeek thinking mode")
++        output = 8192 if thinking.get("type") == "disabled" else (
++            131072 if payload.get("reasoning_effort") == "max" else 65536
++        )
++    if type(output) is not int or not 1 <= output <= _OUTPUT_LIMIT:
++        raise ValueError("invalid DeepSeek output limit")
++    size = 8
++    for message in payload["messages"]:
++        if not isinstance(message, dict):
++            raise ValueError("invalid DeepSeek message")
++        size += 16 + _text_size(message.get("name", ""))
++        content = message.get("content")
++        if isinstance(content, str):
++            size += _text_size(content)
++        elif isinstance(content, list):
++            for part in content:
++                if not isinstance(part, dict):
++                    raise ValueError("invalid DeepSeek content")
++                if part.get("type") == "image_url":
++                    size += _IMAGE_TOKENS + 8
++                elif part.get("type") == "text":
++                    size += _text_size(part.get("text"))
++                else:
++                    raise ValueError("unsupported DeepSeek content")
++        else:
++            raise ValueError("invalid DeepSeek message content")
++    return _credits(0, min(size, _CONTEXT - output), output, peak=True)
++
++
++def _count(value: int) -> int:
++    if type(value) is not int or not 0 <= value <= _CONTEXT:
++        raise ValueError("invalid DeepSeek token count")
++    return value
++
++
++def charge_deepseek(usage: dict, at: datetime) -> Decimal:
++    """Use official usage counts at the original request instant, never replay time.
++
++    completion_tokens already includes reasoning tokens. No per-request CNY
++    amount is specified in the chat API; do not interpret undocumented fields.
++    """
++    if not isinstance(usage, dict):
++        raise ValueError("missing DeepSeek usage")
++    prompt = _count(usage.get("prompt_tokens"))
++    output = _count(usage.get("completion_tokens"))
++    total = prompt + output
++    if not 0 < total <= _CONTEXT or output > _OUTPUT_LIMIT or _count(usage.get("total_tokens", total)) != total:
++        raise ValueError("inconsistent DeepSeek total")
++    details = usage.get("prompt_tokens_details", {})
++    if not isinstance(details, dict):
++        raise ValueError("invalid DeepSeek prompt details")
++    if "prompt_cache_hit_tokens" in usage:
++        hit = _count(usage["prompt_cache_hit_tokens"])
++    elif "cached_tokens" in details:
++        hit = _count(details["cached_tokens"])
++    elif "prompt_cache_miss_tokens" in usage:
++        hit = prompt - _count(usage["prompt_cache_miss_tokens"])
++    else:
++        raise ValueError("missing DeepSeek cache statistics")
++    miss = _count(usage.get("prompt_cache_miss_tokens", prompt - hit))
++    if not 0 <= hit <= prompt or hit + miss != prompt or _count(details.get("cached_tokens", hit)) != hit:
++        raise ValueError("inconsistent DeepSeek cache statistics")
++    return _credits(hit, miss, output, peak=_peak(at))
+diff --git a/app/api.py b/app/api.py
+index 0ee5c19295cb6bdffefc991937b6154283b02536..68536dedf3fb60d9ce8afcda442e586940a05968 100644
+--- a/app/api.py
++++ b/app/api.py
+@@ -15,7 +15,9 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+ from sqlalchemy import func, or_, select, update
+ from sqlalchemy.orm import Session, load_only
+ 
+-from .adapters.model_pool import model_pool
++from .adapters.model_pool import adapter, model_pool
++from . import model_routes as routes
++from .deepseek_cost import reserve_deepseek
+ from .model_pool_dispatch import complete_model_job, availability, limit_sql_wait
+ from .model_pool_errors import ModelPoolError
+ from .adapters.payments import PaymentProduct, payment_provider
+@@ -952,14 +954,17 @@ def _request_token_estimate(payload: ModelPoolCompletionRequest) -> int:
+ 
+ @router.post("/model-pool/status")
+ def model_pool_status(user: CurrentUser, db: Db) -> dict[str, Any]:
+-    state = availability(db)
++    provider = routes.route_for(user.id)
++    state = availability(db, provider)
+     available = state["available"]
+     return {
+         "code": 0,
+         "data": {
+             **state,
+             "model": "auto",
+-            "models": list(settings.model_pool_models) if available else [],
++            "models": list(routes.models(provider)) if available else [],
++            **({"provider": "deepseek", "resolved_model": routes.DS_MODEL}
++               if provider == routes.DS else {}),
+         },
+     }
+ 
+@@ -997,10 +1002,6 @@ def _model_pool_completion(
+ ) -> dict[str, Any]:
+     request_started = utcnow()
+     limit_sql_wait(db)
+-    if not model_pool.configured():
+-        raise ModelPoolError("MODEL_POOL_UNAVAILABLE", "文本模型号池暂不可用")
+-    if payload.model != "auto" and payload.model not in settings.model_pool_models:
+-        raise ServiceError("MODEL_NOT_ALLOWED", "请求的文本模型不在云端允许列表中", 422)
+     db.scalar(select(User).where(User.id == user.id).with_for_update())
+     upstream_payload = payload.model_dump(exclude_none=True)
+     request_hash = json_hash(upstream_payload if bill_user else {"free_storyboard": upstream_payload})
+@@ -1014,13 +1015,28 @@ def _model_pool_completion(
+             raise ServiceError("IDEMPOTENCY_CONFLICT", "幂等键对应的请求内容不一致", 409)
+         return existing_model_result(db, existing)
+ 
+-    reserve = 0 if not bill_user else model_pool_reserve_credits(
+-        _request_token_estimate(payload), payload.max_tokens or 4096
+-    )
++    provider = routes.route_for(user.id)
++    if not adapter(provider).configured():
++        raise ModelPoolError("MODEL_POOL_UNAVAILABLE", "文本模型号池暂不可用")
++    if payload.model != "auto" and payload.model not in routes.models(provider):
++        raise ServiceError("MODEL_NOT_ALLOWED", "请求的文本模型不在云端允许列表中", 422)
++    if provider == routes.DS:
++        if not bill_user:
++            upstream_payload.setdefault("max_tokens", 16000)
++        upstream_payload = routes.ds_payload(upstream_payload)
++        try:
++            reserve = reserve_deepseek(upstream_payload) if bill_user else 0
++        except ValueError:
++            raise ModelPoolError("MODEL_REQUEST_REJECTED", "无法核算本次请求的费用，未提交", 422) from None
++    else:
++        reserve = 0 if not bill_user else model_pool_reserve_credits(
++            _request_token_estimate(payload), payload.max_tokens or 4096
++        )
+     job = ModelPoolJob(
+         id=new_id("llm"), user_id=user.id, idempotency_key=key, status="running",
+         request_hash=request_hash, reserved_credits=reserve, created_at=request_started,
+         response_json={"_model_dispatch": {"attempts": 0, "slots": [], "active": False,
++            "provider": provider,
+             "deadline_at": (request_started + timedelta(
+                 seconds=settings.model_pool_total_timeout_seconds)).isoformat()}},
+     )
+@@ -1064,13 +1080,16 @@ def _model_pool_completion(
+         completion_tokens = int(usage.get("completion_tokens") or 0)
+         if prompt_tokens + completion_tokens <= 0:
+             prompt_tokens = max(1, int(usage.get("total_tokens") or 0))
+-        actual = model_pool_reserve_credits(prompt_tokens, completion_tokens) if bill_user else 0
+         with db.begin():
+             limit_sql_wait(db)
+             job = db.get(ModelPoolJob, job_id, with_for_update=True, populate_existing=True)
+             if job and job.status != "running":
+                 return existing_model_result(db, job)
+             require_running_model(job)
++            if routes.saved_route(job.response_json) == routes.DS:
++                actual, usage = routes.ds_usage(job.response_json["_model_dispatch"], result)
++            else:
++                actual = model_pool_reserve_credits(prompt_tokens, completion_tokens) if bill_user else 0
+             job.status = "completed"
+             job.response_json = result
+             job.upstream_usage = usage
+diff --git a/app/model_pool_dispatch.py b/app/model_pool_dispatch.py
+index 5b12404ab5a1a252bb1a504769980c25be1eba1b..e9d1024f84f382d3a9872f046f224fe32eba765b 100644
+--- a/app/model_pool_dispatch.py
++++ b/app/model_pool_dispatch.py
+@@ -16,7 +16,8 @@ from datetime import datetime, timedelta, timezone
+ from sqlalchemy import select, text
+ from sqlalchemy.exc import SQLAlchemyError
+ 
+-from .adapters.model_pool import model_pool, safe_identifier, valid_completion
++from .adapters.model_pool import adapter, model_pool, safe_identifier, valid_completion
++from . import model_routes as routes
+ from .config import settings
+ from .db import SessionLocal
+ from .model_pool_errors import ModelPoolError
+@@ -56,8 +57,8 @@ def transaction(sessions):
+             raise
+ 
+ 
+-def locked_circuit(db):
+-    upstream = circuit_key()
++def locked_circuit(db, provider=routes.RH):
++    upstream = circuit_key(provider)
+     dialect = db.get_bind().dialect.name
+     if dialect == "postgresql":
+         from sqlalchemy.dialects.postgresql import insert
+@@ -80,10 +81,10 @@ def save_state(job, state):
+     job.response_json = {**(job.response_json or {}), "_model_dispatch": state}
+ 
+ 
+-def pool_unavailable(db, excluded):
++def pool_unavailable(db, excluded, provider=routes.RH):
+     rows = db.scalars(select(ProviderAccountState).where(
+-        ProviderAccountState.provider == "model_pool",
+-        ProviderAccountState.slot < len(settings.model_pool_api_keys))).all()
++        ProviderAccountState.provider == provider,
++        ProviderAccountState.slot < routes.slots(provider))).all()
+     eligible = [r for r in rows if not r.permanently_disabled and r.slot not in excluded]
+     if rows and not any(not r.permanently_disabled for r in rows):
+         return ModelPoolError("MODEL_ACCOUNT_AUTH_FAILED", "文本模型账号均已因认证失败停用", 502)
+@@ -119,17 +120,18 @@ def probe_live(circuit, now):
+                 aware(circuit.probe_expires_at) > now)
+ 
+ 
+-def circuit_key():
+-    return hashlib.sha256(settings.model_pool_base_url.encode()).hexdigest()
++def circuit_key(provider=routes.RH):
++    group = "deepseek:official" if provider == routes.DS else settings.model_pool_base_url
++    return hashlib.sha256(group.encode()).hexdigest()
+ 
+ 
+-def availability(db):
++def availability(db, provider=routes.RH):
+     """Read-only readiness. An expired lease permits one future queued probe."""
+-    if not model_pool.configured():
++    if not adapter(provider).configured():
+         return {"available": False, "error_code": "MODEL_POOL_UNAVAILABLE", "retry_after_seconds": 60}
+     try:
+         limit_sql_wait(db)
+-        circuit = db.get(ModelPoolCircuit, circuit_key())
++        circuit = db.get(ModelPoolCircuit, circuit_key(provider))
+         now = utcnow()
+         if circuit and probe_live(circuit, now):
+             wait = max(1, math.ceil((aware(circuit.probe_expires_at) - now).total_seconds()))
+@@ -140,21 +142,21 @@ def availability(db):
+                     "circuit_state": "open", "retry_after_seconds": math.ceil(
+                         (aware(circuit.open_until) - now).total_seconds())}
+         rows = db.scalars(select(ProviderAccountState).where(
+-            ProviderAccountState.provider == "model_pool")).all()
++            ProviderAccountState.provider == provider)).all()
+         by_slot = {r.slot: r for r in rows}
+         active = {}
+         for job in db.scalars(select(ModelPoolJob).where(ModelPoolJob.status == "running")):
+-            if model_job_holds_slot(job, now):
++            if routes.saved_route(job.response_json) == provider and model_job_holds_slot(job, now):
+                 active[job.account_slot] = active.get(job.account_slot, 0) + 1
+-        for slot in range(len(settings.model_pool_api_keys)):
++        for slot in range(routes.slots(provider)):
+             row = by_slot.get(slot)
+             if row and (row.permanently_disabled or
+                         (row.disabled_until and aware(row.disabled_until) > now)):
+                 continue
+-            if active.get(slot, 0) < settings.model_pool_per_account_concurrency:
++            if active.get(slot, 0) < routes.capacity(provider):
+                 return {"available": True, "retry_after_seconds": 0,
+                         "circuit_state": "probe_ready" if circuit and circuit.open_until else "closed"}
+-        error = pool_unavailable(db, ())
++        error = pool_unavailable(db, (), provider)
+         return {"available": False, "error_code": error.code,
+                 "retry_after_seconds": error.details["retry_after_seconds"]}
+     except SQLAlchemyError:
+@@ -164,7 +166,10 @@ def availability(db):
+ 
+ def claim(job_id, payload, sessions):
+     with transaction(sessions) as db:
+-        circuit = locked_circuit(db)
++        # No row lock here. Preserve R4 lock order; recheck once the job is locked.
++        provider = routes.saved_route(db.scalar(select(ModelPoolJob.response_json).where(
++            ModelPoolJob.id == job_id)))
++        circuit = locked_circuit(db, provider)
+         job = db.get(ModelPoolJob, job_id, with_for_update=True)
+         if job is not None and job.status == "completed":
+             return {"result": job.response_json}
+@@ -178,6 +183,8 @@ def claim(job_id, payload, sessions):
+             return {"result": state["result"]}
+         now = utcnow()
+         deadline = request_deadline(job, state)
++        if provider != routes.saved_route(job.response_json) or not adapter(provider).configured():
++            raise ModelPoolError("MODEL_POOL_UNAVAILABLE", "原模型渠道暂不可用，未改投其他渠道")
+         if state.get("active"):
+             if deadline <= now:
+                 raise ModelPoolError("MODEL_OUTCOME_UNKNOWN", "原调用已超过总预算，结果未知，禁止自动重发",
+@@ -204,13 +211,13 @@ def claim(job_id, payload, sessions):
+                                  retry_after_seconds=wait, cause=circuit.failure_kind)
+         excluded = tuple(state.get("slots", []))
+         try:
+-            slot = pick_provider_account_slot(db, provider="model_pool",
++            slot = pick_provider_account_slot(db, provider=provider,
+                                               exclude_slots=excluded, exclude_job_id=job_id).slot
+         except ServiceError:
+             # Preserve a meaningful last upstream failure instead of overwriting it.
+             if previous:
+                 raise ModelPoolError.restore(previous) from None
+-            raise pool_unavailable(db, excluded) from None
++            raise pool_unavailable(db, excluded, provider) from None
+         probe = circuit.open_until is not None
+         token = uuid.uuid4().hex if probe else None
+         if probe:
+@@ -220,19 +227,24 @@ def claim(job_id, payload, sessions):
+         attempt = int(state.get("attempts", 0)) + 1
+         if attempt > MAX_ATTEMPTS:
+             raise ModelPoolError("MODEL_ATTEMPT_LIMIT", "该请求已达到两次上游调用上限", 409)
+-        models = settings.model_pool_models
++        models = routes.models(provider)
+         requested = payload.get("model", "auto")
+         model = models[min(attempt - 1, len(models) - 1)] if requested == "auto" else requested
+         state.update(attempts=attempt, slots=[*excluded, slot], active=True, deadline_at=deadline.isoformat())
++        if provider == routes.DS:
++            state["sent_at"] = now.isoformat()
+         save_state(job, state)
+         job.account_slot = slot
+-        return {"slot": slot, "attempt": attempt, "generation": circuit.generation,
++        return {"provider": provider, "slot": slot, "attempt": attempt, "generation": circuit.generation,
++                "sent_at": state.get("sent_at"),
+                 "probe": probe, "probe_token": token, "model": model, "deadline_at": deadline}
+ 
+ 
+ def finish(job_id, handle, sessions, *, result=None, error=None):
+     with transaction(sessions) as db:
+-        circuit = locked_circuit(db)
++        provider = handle["provider"]
++        direct = provider == routes.DS
++        circuit = locked_circuit(db, provider)
+         job = db.get(ModelPoolJob, job_id, with_for_update=True)
+         if job is None or job.status != "running":
+             # A late completion must not overwrite recovery/cancellation decisions.
+@@ -252,7 +264,8 @@ def finish(job_id, handle, sessions, *, result=None, error=None):
+         if error is None:
+             state["result"] = result
+             state.pop("error", None)
+-            mark_provider_account_success(db, provider="model_pool", slot=handle["slot"])
++            if not direct or owns_generation:
++                mark_provider_account_success(db, provider=provider, slot=handle["slot"])
+             # Pre-breaker requests may finish later; only the actual probe can close it.
+             if handle["probe"] and circuit.probe_job_id == job_id and owns_generation:
+                 circuit.open_until = None
+@@ -270,15 +283,21 @@ def finish(job_id, handle, sessions, *, result=None, error=None):
+         else:
+             explicit_rate_limit = (error.code == "MODEL_UPSTREAM_RATE_LIMITED" and
+                                    error.details.get("retry_after_explicit"))
+-            if explicit_rate_limit:
++            if explicit_rate_limit or direct:
+                 # All configured RH keys share one quota group until proven otherwise.
+                 error.retry_account = False
+             state["error"] = error.record()
++            if direct and error.code == "MODEL_REQUEST_REJECTED":
++                # A refused/oversized prompt is inconclusive, not a failed recovery probe.
++                if handle["probe"]:
++                    clear_probe(circuit)
++                save_state(job, state)
++                return
+             if error.code != "MODEL_REQUEST_REJECTED":
+                 mark_provider_account_failure(
+-                    db, provider="model_pool", slot=handle["slot"],
++                    db, provider=provider, slot=handle["slot"],
+                     error_code=str(error.details.get("upstream_status") or error.code),
+-                    permanent=error.code == "MODEL_ACCOUNT_AUTH_FAILED",
++                    permanent=not direct and error.code == "MODEL_ACCOUNT_AUTH_FAILED",
+                     retry_after_seconds=error.details["retry_after_seconds"],
+                     model_cooldown_seconds=error.details["retry_after_seconds"]
+                     if error.code in {"MODEL_UPSTREAM_UNAVAILABLE", "MODEL_UPSTREAM_CONNECT_FAILED"}
+@@ -306,7 +325,8 @@ def finish(job_id, handle, sessions, *, result=None, error=None):
+                 circuit.failure_wait_until = max(aware(circuit.failure_wait_until), wait_until) \
+                     if circuit.failure_wait_until else wait_until
+             if (explicit_rate_limit or (handle["probe"] and circuit.probe_job_id == job_id) or
+-                    (owns_generation and error.code in FAULT_KINDS and len(circuit.failure_slots) >= 2)):
++                    (owns_generation and error.code in FAULT_KINDS and
++                     (direct or len(circuit.failure_slots) >= 2))):
+                 if handle["probe"]:
+                     circuit.recovery_step = min(circuit.recovery_step + 1, 2)
+                 pause = (10, 30, 60)[circuit.recovery_step]
+@@ -345,8 +365,6 @@ def finish(job_id, handle, sessions, *, result=None, error=None):
+ 
+ def complete_model_job(job_id, payload, *, idempotency_key=None, request_id=None, sessions=SessionLocal):
+     """Budget survives crashes/re-entry. Unknown results are never resent."""
+-    if not model_pool.configured():
+-        raise ModelPoolError("MODEL_POOL_UNAVAILABLE", "文本模型号池未配置")
+     while True:
+         try:
+             handle = claim(job_id, payload, sessions)
+@@ -360,16 +378,20 @@ def complete_model_job(job_id, payload, *, idempotency_key=None, request_id=None
+             finish(job_id, handle, sessions, error=error)
+             raise error
+         request = {**payload, "model": handle["model"]}
++        if handle["provider"] == routes.DS:
++            request.setdefault("max_tokens", 16000)  # Server-owned, multi-shot worker prompts.
+         LOG.info("model_pool_dispatch %s", json.dumps({
+             "job_id": job_id, "request_id": safe_identifier(request_id or idempotency_key),
+             "slot": handle["slot"], "attempt": handle["attempt"], "probe": handle["probe"],
+         }))
+         try:
+-            result = model_pool.complete(slot=handle["slot"], payload=request,
++            result = adapter(handle["provider"]).complete(slot=handle["slot"], payload=request,
+                                          idempotency_key=idempotency_key, request_id=request_id, timeout_budget=budget)
+             if not valid_completion(result):
+                 raise ModelPoolError("MODEL_OUTCOME_UNKNOWN", "上游未返回可用回复，禁止自动重提",
+                                      outcome_unknown=True)
++            if handle["provider"] == routes.DS:
++                routes.ds_usage(handle, result)
+         except Exception as exc:
+             error = exc if isinstance(exc, ModelPoolError) else ModelPoolError(
+                 "MODEL_OUTCOME_UNKNOWN", "上游执行结果未知，请勿自动重提", 502,
+diff --git a/app/services.py b/app/services.py
+index 40b00d9186e7060e5cb45f09634bd2a49440236e..41d83ef477d006ccaf6cd80f9817520bdab15633 100644
+--- a/app/services.py
++++ b/app/services.py
+@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
+ from sqlalchemy.orm import Session
+ 
+ from .config import settings
++from . import model_routes as routes
+ from .exceptions import ServiceError
+ from .models import (
+     AdminAuditLog,
+@@ -149,6 +150,8 @@ def upsert_provider_account_states(db: Session, *, provider: str | None = None)
+         "model_pool": max(1, len(settings.model_pool_api_keys)),
+         "runninghub_image": max(1, len(settings.runninghub_image_api_keys)),
+     }
++    if provider == routes.DS:
++        counts[provider] = routes.slots(provider)
+     if provider is not None:
+         counts = {provider: counts[provider]}
+     for provider, count in counts.items():
+@@ -197,19 +200,20 @@ def pick_provider_account_slot(db: Session, *, provider: str,
+     for state in states:
+         if state.slot in exclude_slots:
+             continue
+-        if provider == "model_pool" and state.slot >= len(settings.model_pool_api_keys):
++        if provider in (routes.RH, routes.DS) and state.slot >= routes.slots(provider):
+             continue
+         if state.disabled_until and _aware_utc(state.disabled_until) > now:
+             continue
+-        if provider == "model_pool":
++        if provider in (routes.RH, routes.DS):
+             active_query = select(ModelPoolJob).where(
+                 ModelPoolJob.account_slot == state.slot,
+                 ModelPoolJob.status == "running",
+             )
+             if exclude_job_id:
+                 active_query = active_query.where(ModelPoolJob.id != exclude_job_id)
+-            active = sum(model_job_holds_slot(job, now) for job in db.scalars(active_query))
+-            if active >= settings.model_pool_per_account_concurrency:
++            active = sum(model_job_holds_slot(job, now) for job in db.scalars(active_query)
++                         if routes.saved_route(job.response_json) == provider)
++            if active >= routes.capacity(provider):
+                 continue
+         return state
+     raise ServiceError(
+@@ -254,7 +258,7 @@ def mark_provider_account_failure(
+         state.disabled_until = None
+     else:
+         cooldown = settings.provider_account_cooldown_seconds
+-        if provider == "model_pool":
++        if provider in (routes.RH, routes.DS):
+             base = settings.model_pool_account_cooldown_seconds
+             if model_cooldown_seconds is not None:
+                 base = model_cooldown_seconds
+diff --git a/app/video_providers.py b/app/video_providers.py
+index 559828e45659761d5d1e6738e8a8b93a244f6ba0..63cbad83e70992b7490828b687168837980e9060 100644
+--- a/app/video_providers.py
++++ b/app/video_providers.py
+@@ -11,6 +11,7 @@ from sqlalchemy import select
+ from sqlalchemy.orm import Session
+ 
+ from .model_pool_dispatch import complete_model_job
++from .model_routes import RH, route_for, saved_route
+ from .model_pool_errors import ModelPoolError
+ from .adapters.ray_tts import ray_tts
+ from .adapters.runninghub_image import runninghub_image
+@@ -96,7 +97,8 @@ class VideoStoryboardProvider:
+                     idempotency_key=self.idempotency_key, status="running",
+                     request_hash=request_hash, account_slot=None,
+                     reserved_credits=0, consumed_credits=0, released_credits=0,
+-                    response_json=self._submission(payload, 1),
++                    response_json={**self._submission(payload, 1),
++                                   "_model_dispatch": {"provider": route_for(self.user_id), "active": False}},
+                 )
+                 db.add(child)
+                 db.flush()
+@@ -123,7 +125,15 @@ class VideoStoryboardProvider:
+                 isinstance(details, dict)
+                 and details.get("upstream_status") == 402
+             )
+-            if code in {"UPSTREAM_AUTH_ERROR", "MODEL_ACCOUNT_AUTH_FAILED"} or payment_required:
++            legacy_fallback = code in {"UPSTREAM_AUTH_ERROR", "MODEL_ACCOUNT_AUTH_FAILED"} or payment_required
++            if legacy_fallback:
++                # Only pre-existing RH routes may substitute a local storyboard.
++                # A failed DS account must not trigger paid work from a guessed plan.
++                with self._session_factory.begin() as db:
++                    current = db.get(ModelPoolJob, child_id)
++                    legacy_fallback = (current is not None and current.status == "running"
++                                       and saved_route(current.response_json) == RH)
++            if legacy_fallback:
+                 storyboard = build_fallback_storyboard(payload.get("messages") or [])
+                 result = {
+                     "choices": [{"message": {"content": json.dumps(
+diff --git a/app/dynamic_providers.py b/app/dynamic_providers.py
+index f0e95f36d14f95750ef130c64acb54325ba16b4f..127180c7f6640a196268cf3cbbf7b7813a8154af 100644
+--- a/app/dynamic_providers.py
++++ b/app/dynamic_providers.py
+@@ -255,6 +255,7 @@ class Providers:
+     def complete(self, messages, key):
+         """Free, server-owned planning. Persist each stage; never fallback to fake shots."""
+         from .model_pool_dispatch import complete_model_job
++        from .model_routes import route_for
+         from .model_pool_errors import ModelPoolError
+         from .generation_recovery import existing_model_result, recover_model_job
+         payload = {"model": "auto", "messages": messages, "temperature": .35, "max_tokens": 16000}
+@@ -275,6 +276,7 @@ class Providers:
+                     raise ValueError("上次文本模型请求失败，请重试规划")
+             if job is None:
+                 job = ModelPoolJob(id=new_id("llm"), user_id=self.user_id, idempotency_key=key,
++                    response_json={"_model_dispatch": {"provider": route_for(self.user_id), "active": False}},
+                     request_hash=digest, status="running", reserved_credits=0, consumed_credits=0, released_credits=0)
+                 db.add(job)
+             job_id = job.id
+diff --git a/app/generation_recovery.py b/app/generation_recovery.py
+index a8f51da04fc05a7cf200cbed151f06a6d3091859..8cb71625840c3cd43bcb8b7301e812dc409f6ba8 100644
+--- a/app/generation_recovery.py
++++ b/app/generation_recovery.py
+@@ -6,6 +6,7 @@ from sqlalchemy import select
+ 
+ from .config import settings
+ from .adapters.model_pool import valid_completion
++from . import model_routes as routes
+ from .exceptions import ServiceError
+ from .model_pool_errors import ModelPoolError
+ from .models import ModelPoolJob, utcnow
+@@ -46,7 +47,14 @@ def recover_model_job(db, job):
+     marker = (job.response_json or {}).get('_model_dispatch') or {}
+     result = marker.get('result')
+     if isinstance(result, dict):
+-        if not valid_completion(result):
++        direct = routes.saved_route(job.response_json) == routes.DS
++        valid = valid_completion(result)
++        if direct and valid:
++            try:
++                amount, receipt = routes.ds_usage(marker, result)
++            except (KeyError, TypeError, ValueError):
++                valid = False
++        if not valid:
+             error = ModelPoolError('MODEL_OUTCOME_UNKNOWN', '缓存回复不可用，禁止自动重提',
+                                    outcome_unknown=True, terminal=True, job_id=job.id)
+             job.response_json = {**(job.response_json or {}), 'error': error.record()}
+@@ -56,7 +64,11 @@ def recover_model_job(db, job):
+         completion = int(usage.get('completion_tokens') or 0)
+         if prompt + completion <= 0:
+             prompt = max(1, int(usage.get('total_tokens') or 0))
+-        actual = model_pool_reserve_credits(prompt, completion) if job.reserved_credits else 0
++        if direct:
++            usage = receipt
++            actual = amount if job.reserved_credits else 0
++        else:
++            actual = model_pool_reserve_credits(prompt, completion) if job.reserved_credits else 0
+         settle_model_pool_job(db, job=job, actual_credits=actual)
+         job.status, job.response_json = 'completed', result
+         job.upstream_usage, job.finished_at = usage, utcnow()
+diff --git a/tests/test_deepseek_cost.py b/tests/test_deepseek_cost.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..01b60e679373bc9dbfb47eb2a386243dab3237be
+--- /dev/null
++++ b/tests/test_deepseek_cost.py
+@@ -0,0 +1,94 @@
++"""Offline tariff checks. No app startup, DB, credentials or HTTP required."""
++import unittest
++from datetime import datetime, timedelta, timezone
++from decimal import Decimal
++
++from app.deepseek_cost import charge_deepseek, reserve_deepseek
++
++
++BJ = timezone(timedelta(hours=8))
++PEAK = datetime(2026, 12, 18, 11, tzinfo=BJ)
++USAGE = dict(prompt_tokens=2000, completion_tokens=100, total_tokens=2100,
++             prompt_cache_hit_tokens=800, prompt_cache_miss_tokens=1200)
++
++
++def request(content, **kwargs):
++    return dict(messages=[{"role": "user", "content": content}], **kwargs)
++
++
++class DeepSeekCostTest(unittest.TestCase):
++    def test_rates_and_markup(self):
++        # ((800 * .04) + (1200 * 2) + (100 * 8)) * 1.05 = 3393.6 microcredits.
++        usage = dict(USAGE, completion_tokens_details={"reasoning_tokens": 45},
++                     prompt_tokens_details={"cached_tokens": 800}, cost=100)
++        self.assertEqual(charge_deepseek(usage, PEAK), Decimal("0.003394"))
++        self.assertEqual(charge_deepseek(usage, PEAK.replace(hour=22)), Decimal("0.001697"))
++
++    def test_boundary_hours_in_beijing(self):
++        for hour, minute, expected_peak in (
++            (8, 59, False), (9, 0, True), (11, 59, True), (12, 0, False),
++            (13, 59, False), (14, 0, True), (17, 59, True), (18, 0, False),
++        ):
++            at = PEAK.replace(hour=hour, minute=minute).astimezone(timezone.utc)
++            expected = Decimal("0.003394" if expected_peak else "0.001697")
++            with self.subTest(at=at):
++                self.assertEqual(charge_deepseek(USAGE, at), expected)
++                self.assertEqual(charge_deepseek(USAGE, at.replace(tzinfo=None)), expected)
++
++    def test_holidays_working_weekends_and_unknown_calendar(self):
++        for date in ("2026-02-23", "2026-09-25", "2026-10-10", "2027-01-01", "2027-02-12",
++                     "2027-05-08", "2027-06-09", "2027-09-15", "2027-10-07", "2028-01-04"):
++            at = datetime.fromisoformat(date).replace(hour=10, tzinfo=BJ)
++            with self.subTest(date=date):
++                self.assertEqual(charge_deepseek(USAGE, at), Decimal("0.001697"))
++        self.assertEqual(charge_deepseek(USAGE, datetime(2027, 10, 8, 10, tzinfo=BJ)),
++                         Decimal("0.003394"))
++
++    def test_recover_one_missing_cache_field_or_use_details(self):
++        for fields in ({"prompt_cache_hit_tokens": 800}, {"prompt_cache_miss_tokens": 1200},
++                       {"prompt_tokens_details": {"cached_tokens": 800}}):
++            with self.subTest(fields=fields):
++                usage = dict(prompt_tokens=2000, completion_tokens=100, **fields)
++                self.assertEqual(charge_deepseek(usage, PEAK), Decimal("0.003394"))
++
++    def test_bad_counts_never_default_to_cache_misses_or_estimated_charge(self):
++        for usage in (None, {}, {"total_tokens": 100}, dict(prompt_tokens=1, completion_tokens=3),
++                      dict(USAGE, total_tokens=0), dict(USAGE, completion_tokens=-1),
++                      dict(USAGE, prompt_cache_hit_tokens=799), dict(USAGE, prompt_tokens=2000.0),
++                      dict(USAGE, prompt_cache_miss_tokens=True), dict(USAGE, prompt_tokens=None),
++                      dict(USAGE, prompt_tokens_details={"cached_tokens": 0}),
++                      dict(prompt_tokens=50, completion_tokens=3, prompt_cache_miss_tokens=51),
++                      dict(prompt_tokens=0, completion_tokens=0, prompt_cache_hit_tokens=0)):
++            with self.subTest(usage=usage), self.assertRaises(ValueError):
++                charge_deepseek(usage, PEAK)
++
++    def test_round_once_after_combining_components(self):
++        usage = dict(prompt_tokens=2, completion_tokens=1, prompt_cache_hit_tokens=1)
++        self.assertEqual(charge_deepseek(usage, PEAK), Decimal("0.000011"))
++
++    def test_images_are_not_billed_as_base64_text(self):
++        def price(url, count):
++            parts = [{"type": "text", "text": "海报"}] + [
++                {"type": "image_url", "image_url": {"url": url}} for _ in range(count)
++            ]
++            return reserve_deepseek(request(parts, max_tokens=512))
++
++        one = price("data:image/png;base64," + "A" * 200000, 1)
++        self.assertEqual(one, price("https://example.invalid/p.png", 1))
++        self.assertGreaterEqual(one - price("", 0), Decimal("0.002150"))
++        self.assertGreaterEqual(price("b.png", 2) - one, Decimal("0.002150"))
++        usage = dict(prompt_tokens=1024 + 6, completion_tokens=512, prompt_cache_hit_tokens=0)
++        self.assertGreaterEqual(one, charge_deepseek(usage, PEAK))
++
++    def test_reserve_defaults_follow_actual_mode_when_uncapped(self):
++        for kwargs, expected in (({}, 65536), ({"thinking": {"type": "disabled"}}, 8192),
++                                 ({"reasoning_effort": "max"}, 131072)):
++            with self.subTest(mode=kwargs):
++                self.assertEqual(reserve_deepseek(request("文字", **kwargs)),
++                                 reserve_deepseek(request("文字", max_tokens=expected)))
++
++    def test_invalid_request_never_has_silent_zero_hold(self):
++        for payload in ({}, request("X", max_tokens=-1), request("X", max_tokens=True),
++                        request([{"type": "unknown"}]), request([{"type": "text"}])):
++            with self.subTest(payload=payload), self.assertRaises(ValueError):
++                reserve_deepseek(payload)
+diff --git a/tests/test_deepseek_route.py b/tests/test_deepseek_route.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f2535b13f631e068113db3f5462ef4f58aae8ea
+--- /dev/null
++++ b/tests/test_deepseek_route.py
+@@ -0,0 +1,311 @@
++"""Exercise real API/worker dispatch and accounting; all upstream I/O is mocked."""
++import os
++from datetime import datetime, timedelta
++from decimal import Decimal
++
++import httpx
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy import select
++
++from app.adapters import model_pool as transport
++from app.config import settings
++from app.db import Base, SessionLocal, engine
++from app.deepseek_cost import charge_deepseek, reserve_deepseek
++from app.generation_recovery import existing_model_result, expire_model_jobs
++from app.model_pool_errors import ModelPoolError
++from app.models import (ModelPoolJob, User, VideoJob, WalletAccount, WalletLedger,
++                        new_id, utcnow)
++from app.security import create_access_token
++from app.services import model_pool_reserve_credits, reserve_model_pool_credits
++
++pytestmark = pytest.mark.skipif(os.name == "nt", reason="The live API imports Linux fcntl")
++USER = "usr_ds_canary"
++CONTROL = "usr_rh_control"
++CHAT = "/api/v1/model-pool/v1/chat/completions"
++DS_URL = "https://api.deepseek.com/chat/completions"
++RH_URL = "https://rh-test.invalid/v1/chat/completions"
++DS_KEY = "fake-ds-dedicated-key"
++RH_KEY = "fake-rh-key"
++PAYLOAD = {"model": "auto", "messages": [{"role": "user", "content": "write JSON"}],
++           "max_tokens": 1000}
++USAGE = {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60,
++         "prompt_cache_hit_tokens": 20, "prompt_cache_miss_tokens": 30}
++RESULT = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
++          "usage": USAGE}
++
++
++@pytest.fixture(autouse=True)
++def isolated(monkeypatch, local_test_boundary):
++    # conftest checks the local test DB name/host and forbids HTTP transports.
++    from app.main import app
++    for field, value in dict(model_pool_route="canary", deepseek_pool_user_ids=(USER,),
++                             model_pool_models=("mock/rh",), model_pool_api_keys=(RH_KEY,),
++                             model_pool_base_url=RH_URL.removesuffix("/chat/completions"),
++                             deepseek_pool_api_key=DS_KEY, deepseek_pool_concurrency=1).items():
++        monkeypatch.setitem(vars(settings), field, value)
++    Base.metadata.drop_all(engine)
++    Base.metadata.create_all(engine)
++    with SessionLocal.begin() as db:
++        for uid in (USER, CONTROL):
++            db.add(User(id=uid, email=f"{uid}@example.com", password_hash="unused",
++                        status="active", role="admin", source=1))
++            db.flush()
++            db.add(WalletAccount(user_id=uid, available=Decimal(100), reserved=0, consumed=0))
++
++    async def forbidden(*args, **kwargs):
++        pytest.fail("Unexpected model submission")
++    monkeypatch.setattr(transport, "post_once", forbidden)
++    return TestClient(app)
++
++
++def fake_upstream(monkeypatch, status=200, body=RESULT):
++    calls = []
++
++    async def post(url, *, headers, json, **kwargs):
++        calls.append((url, headers, json))
++        if status == "timeout":
++            raise httpx.ReadTimeout("mock timeout")
++        if status != 200:
++            return httpx.Response(status, json={"error": {"code": "mock"}},
++                                  headers={"Retry-After": "67"} if status == 429 else {})
++        return httpx.Response(200, json=body)
++
++    monkeypatch.setattr(transport, "post_once", post)
++    return calls
++
++
++def headers(uid=USER, key="ds-replay"):
++    token, _ = create_access_token(uid, "admin", 0)
++    return {"Authorization": "Bearer " + token, "Idempotency-Key": key,
++            "X-OCV-Model-Error-Protocol": "2"}
++
++
++def status(client, uid=USER):
++    return client.post("/api/v1/model-pool/status", headers=headers(uid)).json()["data"]
++
++
++def assert_ledger(amount, uid=USER):
++    with SessionLocal() as db:
++        account = db.get(WalletAccount, uid)
++        job = db.scalars(select(ModelPoolJob).where(ModelPoolJob.user_id == uid)).one()
++        assert account.available == 100 - amount and account.reserved == 0
++        assert account.consumed == job.consumed_credits == amount
++        assert job.released_credits + job.consumed_credits == job.reserved_credits > 0
++        assert job.status == ("completed" if amount else "failed")
++        types = db.scalars(select(WalletLedger.entry_type).where(WalletLedger.reference_id == job.id)).all()
++        expected = ["reserve_model_pool", "release_model_pool"]
++        if amount:
++            expected.append("consume_model_pool")
++        assert sorted(types) == sorted(expected)
++
++
++def test_canary_wire_format_billing_and_replay_after_rollback(isolated, monkeypatch):
++    state = status(isolated)
++    assert state["provider"] == "deepseek" and state["resolved_model"] == "deepseek-flash"
++    assert state["available"] and state["models"] == ["deepseek-flash"]
++    assert status(isolated, CONTROL)["models"] == ["mock/rh"]
++    calls = fake_upstream(monkeypatch)
++    payload = dict(PAYLOAD, extra_body={"response_format": {"type": "json_object"}},
++                   thinking={"type": "enabled"}, stream=True, provider="rh",
++                   tools=[{"type": "web_search"}])
++    first = isolated.post(CHAT, headers=headers(), json=payload)
++    assert first.status_code == 200, first.text
++    assert first.json() == RESULT and DS_KEY not in first.text
++    [(url, sent, wire)] = calls
++    assert url == DS_URL and sent["Authorization"] == "Bearer " + DS_KEY
++    assert "Idempotency-Key" not in sent
++    assert wire == dict(PAYLOAD, model="deepseek-flash", stream=False, thinking={"type": "disabled"},
++                        response_format={"type": "json_object"})
++    monkeypatch.setitem(vars(settings), "model_pool_route", "rh")
++    assert isolated.post(CHAT, headers=headers(), json=payload).json() == RESULT
++    changed = dict(payload, max_tokens=999)
++    assert isolated.post(CHAT, headers=headers(), json=changed).status_code == 409
++    assert len(calls) == 1
++    with SessionLocal() as db:
++        job = db.scalars(select(ModelPoolJob)).one()
++        assert job.reserved_credits == reserve_deepseek(wire)
++        meta = job.upstream_usage
++        assert meta["provider"] == "deepseek" and meta["model"] == "deepseek-flash"
++        assert meta["markup_percent"] == 5 and DS_KEY not in str(meta)
++        sent_at = datetime.fromisoformat(meta["sent_at"])
++        assert sent_at.utcoffset() is not None
++    assert_ledger(charge_deepseek(USAGE, sent_at))
++
++
++@pytest.mark.parametrize("error", [401, 402, 429, 502, 504, "timeout", "no_cache", "truncated"])
++def test_bad_result_releases_once_without_cross_provider_retry(isolated, monkeypatch, error):
++    if error == "no_cache":
++        calls = fake_upstream(monkeypatch, body=dict(RESULT, usage={"prompt_tokens": 50,
++                                                                    "completion_tokens": 10}))
++    elif error == "truncated":
++        calls = fake_upstream(monkeypatch, body=dict(RESULT, choices=[
++            dict(RESULT["choices"][0], finish_reason="length")]))
++    else:
++        calls = fake_upstream(monkeypatch, status=error)
++    first = isolated.post(CHAT, headers=headers(), json=PAYLOAD)
++    assert first.status_code in (409, 422, 429), first.text
++    monkeypatch.setitem(vars(settings), "model_pool_route", "rh")
++    replay = isolated.post(CHAT, headers=headers(), json=PAYLOAD)
++    assert replay.status_code == first.status_code and replay.json()["code"] == first.json()["code"]
++    assert [call[0] for call in calls] == [DS_URL]
++    assert_ledger(0)
++
++
++@pytest.mark.parametrize("reason", ["length", "content_filter"])
++def test_one_short_output_cannot_take_the_whole_pool_down(isolated, monkeypatch, reason):
++    monkeypatch.setitem(vars(settings), "model_pool_route", "deepseek")
++    calls = fake_upstream(monkeypatch, body=dict(RESULT, choices=[
++        {"finish_reason": reason, "message": {"content": ""}}]))
++    failed = isolated.post(CHAT, headers=headers(), json=dict(PAYLOAD, max_tokens=1))
++    assert failed.status_code == 422 and failed.json()["details"]["finish_reason"] == reason
++    assert len(calls) == 1
++    assert_ledger(0)
++    assert status(isolated, CONTROL)["available"]
++    ok = fake_upstream(monkeypatch)
++    assert isolated.post(CHAT, headers=headers(CONTROL), json=PAYLOAD).status_code == 200
++    assert len(ok) == 1 and ok[0][0] == DS_URL
++
++
++def test_legacy_json_flag_does_not_override_segmentation_array(isolated, monkeypatch):
++    calls = fake_upstream(monkeypatch)
++    payload = dict(PAYLOAD, extra_body={"response_format": {"type": "json_object"}},
++                   messages=[{"role": "system", "content": "只输出严格 JSON 数组，不要 Markdown。"},
++                             {"role": "user", "content": "一段文字"}])
++    assert isolated.post(CHAT, headers=headers(), json=payload).status_code == 200
++    assert "response_format" not in calls[0][2]
++    assert isolated.post("/api/v1/storyboard/plan-stage", headers=headers(),
++                         json={"input": "test", "stage": 1}).status_code == 200
++    assert calls[1][2]["max_tokens"] == 16000
++
++
++@pytest.mark.parametrize("broken,healthy,bad_url,good_url", [
++    (USER, CONTROL, DS_URL, RH_URL), (CONTROL, USER, RH_URL, DS_URL),
++])
++def test_circuit_and_cooldown_are_provider_scoped(
++    isolated, monkeypatch, broken, healthy, bad_url, good_url,
++):
++    bad = fake_upstream(monkeypatch, status=429)
++    first = isolated.post(CHAT, headers=headers(broken), json=PAYLOAD)
++    assert first.status_code == 429 and int(first.headers["Retry-After"]) >= 60
++    assert status(isolated, broken)["circuit_state"] == "open"
++    assert status(isolated, healthy)["available"]
++    blocked = isolated.post(CHAT, headers=headers(broken, "separate-order"), json=PAYLOAD)
++    assert blocked.json()["code"] == "MODEL_UPSTREAM_CIRCUIT_OPEN"
++    assert [call[0] for call in bad] == [bad_url]
++    good = fake_upstream(monkeypatch)
++    assert isolated.post(CHAT, headers=headers(healthy), json=PAYLOAD).status_code == 200
++    assert [call[0] for call in good] == [good_url]
++    assert status(isolated, broken)["circuit_state"] == "open"
++    with SessionLocal() as db:
++        wallet = db.get(WalletAccount, broken)
++        assert wallet.available == 100 and wallet.reserved == wallet.consumed == 0
++
++
++def test_active_legacy_slot_does_not_occupy_deepseek_slot(isolated, monkeypatch):
++    monkeypatch.setitem(vars(settings), "model_pool_per_account_concurrency", 1)
++    with SessionLocal.begin() as db:
++        db.add(ModelPoolJob(id=new_id("llm"), user_id=CONTROL, idempotency_key="before-migration",
++                            status="running", request_hash="a" * 64, account_slot=0,
++                            reserved_credits=0, response_json={"_model_dispatch": {"active": True}}))
++    assert not status(isolated, CONTROL)["available"]
++    assert status(isolated)["available"]
++    calls = fake_upstream(monkeypatch)
++    assert isolated.post(CHAT, headers=headers(), json=PAYLOAD).status_code == 200
++    assert [call[0] for call in calls] == [DS_URL]
++
++
++@pytest.mark.parametrize("path", ["expiry", "replay"])
++@pytest.mark.parametrize("original", ["deepseek_pool", "legacy_rh"])
++def test_recovery_uses_original_route_and_timestamp_not_current_rollout(monkeypatch, original, path):
++    direct = original == "deepseek_pool"
++    monkeypatch.setitem(vars(settings), "model_pool_route", "rh" if direct else "deepseek")
++    sent = "2026-12-18T10:30:00+08:00"
++    marker = {"result": RESULT, "attempts": 1, "active": False, "slots": [0]}
++    if direct:
++        marker.update(provider=original, sent_at=sent)
++    job_id = new_id("llm")
++    with SessionLocal.begin() as db:
++        db.add(ModelPoolJob(id=job_id, user_id=USER, idempotency_key=job_id,
++                            status="running", request_hash="b" * 64, reserved_credits=Decimal(1),
++                            created_at=utcnow() - timedelta(seconds=100),
++                            response_json={"_model_dispatch": marker}))
++        db.flush()
++        reserve_model_pool_credits(db, user_id=USER, job_id=job_id, credits=Decimal(1))
++    if path == "expiry":
++        with SessionLocal.begin() as db:
++            assert expire_model_jobs(db) == 1
++            assert expire_model_jobs(db) == 0
++    for _ in range(2):
++        with SessionLocal() as db:
++            assert existing_model_result(db, db.get(ModelPoolJob, job_id)) == RESULT
++    amount = charge_deepseek(USAGE, datetime.fromisoformat(sent)) if direct else model_pool_reserve_credits(50, 10)
++    assert_ledger(amount)
++
++
++def worker_call(kind, uid):
++    from app.dynamic_projects import DynamicProject
++    from app.dynamic_providers import Providers
++    from app.video_providers import VideoStoryboardProvider
++    parent = new_id("parent")
++    with SessionLocal.begin() as db:
++        if kind == "video":
++            db.add(VideoJob(id=parent, user_id=uid, client_job_id=parent,
++                            request_hash="b" * 64, request_json={}, status="running"))
++        else:
++            db.add(DynamicProject(id=parent, user_id=uid, client_id=parent,
++                                  request_hash="c" * 64, status="running", state={},
++                                  lease_token="test-lease"))
++    if kind == "dynamic":
++        return lambda: Providers(uid, parent, "test-lease").complete(PAYLOAD["messages"], "ds-stage")
++
++    def video():
++        provider = VideoStoryboardProvider(user_id=uid, job_id=parent)
++        child = provider.submit(messages=PAYLOAD["messages"],
++                                action_token=f"video:{parent}:storyboard:storyboard_submit")
++        return provider.poll(provider_id=child)
++    return video
++
++
++@pytest.mark.parametrize("uid,url,key", [(USER, DS_URL, DS_KEY), (CONTROL, RH_URL, RH_KEY)])
++@pytest.mark.parametrize("kind", ["video", "dynamic"])
++def test_worker_canary_replay_and_parent_billing(monkeypatch, uid, url, key, kind):
++    calls = fake_upstream(monkeypatch)
++    run = worker_call(kind, uid)
++    result = run()
++    if kind == "video":
++        assert result["result"] == RESULT and result["actual_credits"] == 0
++    else:
++        assert result == RESULT
++    monkeypatch.setitem(vars(settings), "model_pool_route", "rh" if uid == USER else "deepseek")
++    assert run() == result
++    [(sent_url, sent_headers, wire)] = calls
++    assert sent_url == url and sent_headers["Authorization"] == "Bearer " + key
++    assert wire["model"] == ("deepseek-flash" if uid == USER else "mock/rh")
++    if uid == USER:
++        assert wire["thinking"] == {"type": "disabled"}
++        assert wire["max_tokens"] == 16000
++    with SessionLocal() as db:
++        job = db.scalars(select(ModelPoolJob)).one()
++        assert job.status == "completed" and job.reserved_credits == job.consumed_credits == 0
++        assert db.scalar(select(WalletLedger)) is None
++
++
++@pytest.mark.parametrize("kind", ["video", "dynamic"])
++@pytest.mark.parametrize("failure", [401, 402, 502])
++def test_worker_failure_does_not_fall_back_to_rh_or_repeat(monkeypatch, kind, failure):
++    calls = fake_upstream(monkeypatch, status=failure)
++    run = worker_call(kind, USER)
++    with pytest.raises(ModelPoolError):
++        run()
++    monkeypatch.setitem(vars(settings), "model_pool_route", "rh")
++    if kind == "video":
++        assert run()["status"] == "failed"
++    else:
++        with pytest.raises(ModelPoolError):
++            run()
++    assert [call[0] for call in calls] == [DS_URL]
++    with SessionLocal() as db:
++        job = db.scalars(select(ModelPoolJob)).one()
++        assert job.status == "failed" and job.reserved_credits == job.consumed_credits == 0
++        assert db.scalar(select(WalletLedger)) is None

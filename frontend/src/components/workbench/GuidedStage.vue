@@ -45,6 +45,11 @@ defineExpose({ visible })
           <button class="primary-btn" type="button" :disabled="ws.studioBusy || ws.guidedSubtitleSaving || ttsRunning" @click="ws.enterDynamicStoryboard">确认配音与字幕，进入自动分镜 →</button>
         </template>
         <button v-else-if="ws.guidedStage === 'audio_review'" class="primary-btn" type="button" :disabled="ws.guidedAdvancing || ws.guidedSubtitleSaving || ttsRunning" @click="ws.advanceGuidedWorkflow('confirm_audio')">{{ ws.guidedAdvancing ? '正在确认…' : '确认配音与字幕 →' }}</button>
+        <template v-else-if="ws.guidedCanPreviewPrompts">
+          <button class="primary-btn" type="button" :disabled="ws.guidedAdvancing || ws.guidedCancelling" @click="ws.advanceGuidedWorkflow('preview_prompts')">先看提示词 →</button>
+          <button class="ghost-btn" type="button" :disabled="ws.guidedAdvancing || ws.guidedCancelling" @click="ws.advanceGuidedWorkflow('start_visual')">直接生成图片</button>
+        </template>
+        <button v-else-if="ws.guidedStage === 'prompt_review'" class="primary-btn" type="button" @click="ws.studioTab='画面与字幕'">查看并修改提示词 →</button>
         <button v-else-if="ws.guidedStage === 'visual_setup'" class="primary-btn" type="button" :disabled="ws.guidedAdvancing" @click="ws.advanceGuidedWorkflow('start_visual')">{{ ws.guidedAdvancing ? '正在启动…' : '确认设置并开始作图 →' }}</button>
         <button v-else-if="ws.guidedStage === 'visual_review'" class="primary-btn" type="button" :disabled="ws.guidedAdvancing || ws.visualEditor.has_active_image_tasks || ttsRunning" @click="ws.advanceGuidedWorkflow('confirm_visual')">{{ ws.guidedAdvancing ? '正在确认…' : '确认画面与时序 →' }}</button>
         <button v-else-if="ws.guidedStage === 'render_setup'" class="primary-btn" type="button" :disabled="ws.guidedAdvancing || (ws.form.bgm_enabled && !ws.form.bgm_tracks.length)" @click="ws.advanceGuidedWorkflow('start_render')">{{ ws.guidedAdvancing ? '正在启动…' : '开始最终渲染 →' }}</button>

@@ -480,7 +480,7 @@
     <LanguageModelPresets v-if="studioKind!=='subtitle'" :disabled="studioBusy" :cloud-pool="form.use_cloud_image_pool"/>
       <div class="creation-side-actions">
     <div v-if="studioKind==='video'" class="create-footer dynamic-create-footer">
-      <label v-if="!form.dynamic_video"><input v-model="form.step_mode" type="checkbox" :disabled="studioBusy" @change="rememberStepMode"/>逐步确认<small>{{form.step_mode?'已开启：配音完成先停下，确认后才出图；画面完成再确认导出':'已关闭：配音、出图、导出连续执行'}}；仅影响本次新任务，续跑沿用原任务模式</small></label>
+      <label v-if="!form.dynamic_video"><input v-model="form.step_mode" type="checkbox" :disabled="studioBusy" @change="rememberStepMode"/>逐步确认<small>{{form.step_mode?'已开启：先确认配音，出图前可先看并修改提示词，验图后再导出':'已关闭：配音、出图、导出连续执行'}}；仅影响本次新任务，续跑沿用原任务模式</small></label>
       <label v-else class="one-click-video-option"><input v-model="form.dynamic_auto_advance" type="checkbox"/><span><b>一键出视频</b><small>仍使用完整分步流程；阶段成功后由 OCV 自动确认并继续，异常时停下等待处理。</small></span></label>
       <button class="primary" :disabled="studioBusy||studioHasRunning||!canSubmitGeneration" @click="launch">{{studioBusy?'正在提交…':form._rerun_source_project?'重新运行 →':form.dynamic_video?(form.dynamic_auto_advance?'一键开始制作 →':'生成配音与字幕 →'):'开始生成 →'}}</button>
     </div>
@@ -507,7 +507,14 @@
     <template v-else-if="studioTab==='文案'"><div class="studio-original-script"><h2>本次任务文案</h2><p class="muted">原始文案用于核对。发音修正请在“配音”里操作，显示文字请在“画面与字幕”里修改。</p><textarea :value="studioJob?.request?.script||''" readonly rows="14"/></div></template>
     <template v-else-if="studioTab==='素材'"><p class="muted">当前任务已创建，替换素材请新建字幕识别任务。</p><button @click="newProject('subtitle')">新建字幕任务</button></template>
     <template v-else-if="studioTab==='配音'"><AudioWorkbench v-if="!studioTtsQueueNotice || studioAudio || ttsEditor.available" /></template>
-    <template v-else-if="studioTab==='画面与字幕'"><VisualWorkbench /></template>
+    <template v-else-if="studioTab==='画面与字幕'">
+      <GuidedPromptReview v-if="guidedStage==='prompt_review' && studioJob?.status==='waiting_confirmation'"
+        :job-id="studioJob.id" :user-id="session.user?.id" :advance="advanceGuidedWorkflow"
+        :busy="guidedAdvancing || guidedCancelling || studioBusy || ttsEditor.task?.status==='running'" :message="guidedStageMessage">
+        <button type="button" class="ghost-btn" :disabled="guidedAdvancing || guidedCancelling" @click="cancelStudioGuidedWorkflow">取消本次分步任务</button>
+      </GuidedPromptReview>
+      <VisualWorkbench v-else />
+    </template>
     <template v-else-if="studioTab==='字幕'">
      <audio v-if="studioAudio" :src="studioAudio" controls/>
      <p class="muted">校对后可导出新的 SRT，原始识别文件保留。</p>
@@ -600,6 +607,11 @@
               <button v-else-if="guidedStage === 'audio_review'" class="primary-btn guided-primary-action" type="button" :disabled="guidedAdvancing || guidedSubtitleSaving || ttsEditor.task?.status === 'running'" @click="advanceGuidedWorkflow('confirm_audio')">
                 {{ guidedAdvancing ? '正在确认…' : '确认配音与字幕' }}
               </button>
+              <template v-else-if="guidedCanPreviewPrompts">
+                <button class="ghost-btn" type="button" :disabled="guidedAdvancing || guidedCancelling" @click="advanceGuidedWorkflow('start_visual')">直接生成图片</button>
+                <button class="primary-btn guided-primary-action" type="button" :disabled="guidedAdvancing || guidedCancelling" @click="advanceGuidedWorkflow('preview_prompts')">先看提示词 →</button>
+              </template>
+              <button v-else-if="guidedStage === 'prompt_review'" class="primary-btn guided-primary-action" type="button" @click="studioTab='画面与字幕'">查看并修改提示词 →</button>
               <button v-else-if="guidedStage === 'visual_setup'" class="primary-btn guided-primary-action" type="button" :disabled="guidedAdvancing" @click="advanceGuidedWorkflow('start_visual')">
                 {{ guidedAdvancing ? '正在启动…' : '确认设置并开始作图' }}
               </button>
@@ -1640,6 +1652,7 @@ import LanguageModelPresets from './components/LanguageModelPresets.vue'
 import {ref,reactive,computed,watch,nextTick,onMounted,onUnmounted,provide} from 'vue'
 import AudioWorkbench from './components/workbench/AudioWorkbench.vue'
 import VisualWorkbench from './components/workbench/VisualWorkbench.vue'
+import GuidedPromptReview from './components/GuidedPromptReview.vue'
 import LanguageServicePanel from './components/services/LanguageServicePanel.vue'
 import ImageServicePanel from './components/services/ImageServicePanel.vue'
 import VideoServicePanel from './components/services/VideoServicePanel.vue'
@@ -1661,7 +1674,7 @@ import DynamicTextModeSelector from './components/DynamicTextModeSelector.vue'
 import ResizableShotWorkspace from './components/ResizableShotWorkspace.vue'
 import WorkspacePanels from './components/WorkspacePanels.vue'
 import { dynamicTextModeLabel } from './dynamicTextMode'
-export default { components: { AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, IcanChannelHint, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
+export default { components: { GuidedPromptReview, AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, IcanChannelHint, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
 
 // 任务时间：列表里显示相对时间，悬停显示完整时间。后端时间戳为秒。
 function formatJobTime(seconds, full = false) {

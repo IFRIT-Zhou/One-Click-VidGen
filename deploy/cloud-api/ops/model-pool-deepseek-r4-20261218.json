@@ -1,0 +1,67 @@
+{
+  "base": "R4 20261218",
+  "sha256": "dc36a385ad6849637210aa66ae2731a2043d488ba5954780267b1269194ff140",
+  "roundtrip": true,
+  "files": [
+    {
+      "path": "app/adapters/model_pool.py",
+      "before": "f748ab05cb096b33611888076c234f1e9f6671fd8a3087d3bdd46d18a3341351",
+      "after": "738d94321f4b9840f5afa10fbb91fb2943e140a7fd4672a1afbe328e986bf6d5"
+    },
+    {
+      "path": "app/config.py",
+      "before": "58d4267a4b8ffeeda91ee2533acea71ce965c13aafef77546c818213fed544b6",
+      "after": "fd8871b96bd3b1964a62040ee286c7122e5c2bf5e9734bfb42c6b43172628c9a"
+    },
+    {
+      "path": "app/model_routes.py",
+      "before": null,
+      "after": "6270d976aba592c9e0dc06a8d26e50eddbb90fcf1f6bdc8030b704bd55c2af74"
+    },
+    {
+      "path": "app/deepseek_cost.py",
+      "before": null,
+      "after": "7303fc0ca4f9569604974ff304d0834c9d6bdeb18142f5153879902e37cc051b"
+    },
+    {
+      "path": "app/api.py",
+      "before": "04b61e42218da3620cbdc74363eaa77f7e2def91b201a135637f4dda37242039",
+      "after": "ba76e2dbd0a3b4f4358c0a1c7564b1b3c59cb405b62bfff125d006220dd57bf9"
+    },
+    {
+      "path": "app/model_pool_dispatch.py",
+      "before": "1ae03e842508343c519ce91bb50bbc65274d5f0a5f8339dcb2d1007a213c2d21",
+      "after": "af00f5a1533aae6f45eb07deaacd7573a172a526b477342f5c29ddb08c9a6eb0"
+    },
+    {
+      "path": "app/services.py",
+      "before": "89ea23c00604a4f9de1bcb257fe787731bd713c8618b323a068a4ea05f54d58b",
+      "after": "4bb6671dcff1c00ec326d46c73d875a4f078eb8d2753fdf08420ea003416dcb0"
+    },
+    {
+      "path": "app/video_providers.py",
+      "before": "cf005d73f41ad8ce2d8b14c40a498f6eae01a1b72953840734eaef76bc01e063",
+      "after": "c094a676ed623cc3d562ddade60e68325374191d03c56f310b0da270b54036c6"
+    },
+    {
+      "path": "app/dynamic_providers.py",
+      "before": "2002161824db1f58aa1f81b4d7b61cefa2ebc8f67c561c874795e8f264e53a79",
+      "after": "39d34d0332511345f814458754a2df2db8a16574ba3eeedc90cd0c661cfb3b58"
+    },
+    {
+      "path": "app/generation_recovery.py",
+      "before": "7efbabbea3d6d6ed2fbe200d4d673bfb01c94c0552159dadc6b8ac6da1bb7d0d",
+      "after": "89ba2a5bbb0a85d1fd6b6be45101c35eb47737d18e48590f33ea675ec12a7e06"
+    },
+    {
+      "path": "tests/test_deepseek_cost.py",
+      "before": null,
+      "after": "aed11e8fe9fbe900a8dc0ab35af7b12312e6d46d190223d952c962012f0d5d42"
+    },
+    {
+      "path": "tests/test_deepseek_route.py",
+      "before": null,
+      "after": "938deaa4bb20f1d447ffdf96e5aa8c79f8934485ba0230d8ec7265ac12c0a76f"
+    }
+  ]
+}

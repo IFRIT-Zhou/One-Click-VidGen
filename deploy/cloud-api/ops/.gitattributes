@@ -1,0 +1,2 @@
+# The R4 snapshot has mixed endings. Keep its validated patch byte-identical.
+model-pool-deepseek-r4-20261218.patch -text -whitespace

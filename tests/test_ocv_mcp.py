@@ -1,5 +1,6 @@
 """No production project changes or paid calls. Run with runtime/ocv_mcp Python."""
 import asyncio
+import base64
 import copy
 import json
 import os
@@ -49,6 +50,12 @@ class FakeBackend:
     def call(self, method, path, **kwargs):
         if path == '/api/session':
             return {'user': {'id': self.user} if self.user else None, 'auth_mode': 'local'}
+        if path == '/api/agent/tools/seams/check':
+            assert method == 'POST' and kwargs['json']['cuts_s'] == [2.5]
+            report = {'seams': [{'cut_s': 2.5, 'note': '疑似单帧闪黑'}]}
+            if kwargs['json'].get('sheet'):
+                report['sheet'] = 'f' * 32 + '.jpg'
+            return report
         if path == '/api/codex-bridge/info':
             if not self.enabled:
                 raise ApiError(404, 'disabled')
@@ -176,6 +183,8 @@ class McpAdapterTests(unittest.TestCase):
     def test_entry_points_use_live_contracts_without_probing_or_generating(self):
         entries = self.adapter.status()['entry_points']
         self.assertEqual(entries['video']['check'], 'ocv_agent_video_options')
+        self.assertEqual(entries['music'], {'check': 'ocv_uploads', 'analyze': 'ocv_agent_music_analyze'})
+        self.assertEqual(entries['seams'], {'check': 'ocv_uploads', 'analyze': 'ocv_agent_seam_check'})
         self.assertTrue(entries['video']['accepts_audio_path'])
         self.assertEqual(entries['reuse']['check'], 'ocv_agent_assets')
         for item in entries.values():
@@ -195,8 +204,10 @@ class McpAdapterTests(unittest.TestCase):
         paths = self.backend.schema['paths']
         del paths['/api/image-studio/options']
         del paths['/api/agent/tools/video']['post']
+        del paths['/api/agent/tools/music/analyze']
         entries = self.adapter.status()['entry_points']
         self.assertNotIn('image', entries)
+        self.assertNotIn('music', entries)
         self.assertEqual(entries['video'], {'check': 'ocv_agent_video_options', 'create_enabled': False})
         self.assertTrue(entries['voice']['create_enabled'])
 
@@ -1032,6 +1043,19 @@ class McpAdapterTests(unittest.TestCase):
         part=self.adapter.result(packed['result_id'],'/shots/0/prompt')
         self.assertEqual(len(part['text']),18000)
 
+    def test_music_paging_preserves_quiet_beats_and_the_entire_energy_curve(self):
+        self.adapter.status()
+        raw = {'events': [{'time_s': i / 5, 'strength': (i % 11) / 10} for i in range(800)],
+               'energy_dbfs': [-i / 10 for i in range(320)], 'energy_step_s': .5}
+        packed = self.adapter.compact(self.adapter.authenticate(self.backend), raw)
+        for field in ('events', 'energy_dbfs'):
+            rows, offset = [], 0
+            while offset is not None:
+                page = self.adapter.result(packed['result_id'], '/' + field, offset, 50)
+                rows.extend(page['items'])
+                offset = page['next_offset']
+            self.assertEqual(rows, raw[field])
+
     def test_large_results_paged_and_user_scoped(self):
         self.adapter.status()
         owner = self.adapter.authenticate(self.backend)
@@ -1073,10 +1097,19 @@ class StdioProtocolTests(unittest.TestCase):
         from mcp.client.stdio import stdio_client
         schema = application_schema()
         backend = FakeBackend(schema)
+        sheet_bytes = subprocess.check_output([str(ROOT / 'runtime/python/python.exe'), '-c',
+            "import sys; from PIL import Image; Image.new('RGB', (32, 18)).save(sys.stdout.buffer, 'JPEG')"])
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args): pass
-            def do_GET(self): self.respond('GET')
+            def do_GET(self):
+                if self.path != '/api/agent/tools/seams/sheets/' + 'f' * 32 + '.jpg':
+                    return self.respond('GET')
+                self.send_response(200)
+                self.send_header('Content-Type', 'image/jpeg')
+                self.send_header('Content-Length', str(len(sheet_bytes)))
+                self.end_headers()
+                self.wfile.write(sheet_bytes)
             def do_POST(self): self.respond('POST')
             def respond(self, method):
                 size = int(self.headers.get('Content-Length', '0'))
@@ -1165,6 +1198,21 @@ class StdioProtocolTests(unittest.TestCase):
                             self.assertFalse(connection.isError)
                             self.assertEqual(connection.structuredContent['ai_guide']['tool'], 'ocv_guide')
                             self.assertTrue(connection.structuredContent['service_readiness']['configured']['images'])
+                            seam = await session.call_tool('ocv_read', {'operation': 'ocv_agent_seam_check',
+                                'arguments': {'body': {'video_id': 'clip.mp4', 'cuts_s': [2.5]}}})
+                            self.assertFalse(seam.isError, seam.content)
+                            self.assertEqual(len(seam.content), 1)
+                            self.assertEqual(json.loads(seam.content[0].text), seam.structuredContent)
+                            self.assertIn('疑似单帧闪黑', seam.content[0].text)
+                            visual = await session.call_tool('ocv_read', {'operation': 'ocv_agent_seam_check',
+                                'arguments': {'body': {'video_id': 'clip.mp4', 'cuts_s': [2.5], 'sheet': True}}})
+                            sheet = visual.structuredContent['data']['sheet']
+                            fetched = await session.call_tool('ocv_read', {'operation': 'ocv_agent_seam_sheet',
+                                'arguments': {'path': {'name': sheet}}})
+                            preview = await session.call_tool('ocv_preview_asset',
+                                {'asset_id': fetched.structuredContent['asset']['asset_id']})
+                            self.assertEqual(preview.content[0].mimeType, 'image/jpeg')
+                            self.assertEqual(base64.b64decode(preview.content[0].data), sheet_bytes)
                             skipped = await session.call_tool('ocv_open_settings', {'service': 'images'})
                             self.assertEqual(skipped.structuredContent['reason'], 'configured')
                             invalid = await session.call_tool('ocv_open_settings', {'service': 'images', 'url': 'https://example.invalid'})

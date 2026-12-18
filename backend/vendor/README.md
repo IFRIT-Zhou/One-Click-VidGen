@@ -1,6 +1,8 @@
 # 离线兼容依赖
 
-本目录仅用于已有便携版没有安装相应依赖时的回退加载，不改变运行环境。
+本目录用于便携版的离线兼容依赖和修复资源。
+
+`ocv_ca/certifi.bundle` 是 OCV 便携 Python 所带 certifi 2025.8.3 的原始 `cacert.pem`，许可见同目录 `LICENSE.certifi`。启动检查仅在该证书缺失或无法解析时恢复文件，不替换可用的自定义证书。更新副本时请同步核对 `tools/portable_preflight.py` 中的 SHA-256。
 
 `pypinyin/` 为 pypinyin 0.55.0 官方发布包的未修改纯 Python 源码和词典数据，遵循 MIT License。许可证保留在 `pypinyin-0.55.0.dist-info/licenses/LICENSE.txt`，上游元数据亦保留。
 

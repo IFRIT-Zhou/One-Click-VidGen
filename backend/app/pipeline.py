@@ -28,9 +28,10 @@ from .db import (
     record_media_asset,
     upsert_generation_job,
 )
+from . import poster_review
 from .html_generator import generate_visual_html
 from .semantic_timeline import generate_fine_grained_timeline
-from .gemini_client import GeminiError, GeminiOutputTruncated, gemini_configured, generate_gemini_text, parse_json_response
+from .gemini_client import GeminiError, GeminiOutputTruncated, gemini_configured, generate_gemini_text, is_model_pool_route, parse_json_response
 from .cloud_client import cloud_client_for
 from .cloud_tts import CloudTtsQueueFull
 from .structural_blanks import parse_structural_blanks
@@ -84,6 +85,7 @@ STEP_WORKFLOW_STAGES = {
     "audio_review",
     "visual_setup",
     "visual_running",
+    "prompt_review",
     "visual_review",
     "render_setup",
     "render_running",
@@ -628,6 +630,8 @@ class JobStore:
 
     def resume(self, job: Job) -> dict[str, Any]:
         with self._lock:
+            if job.request.get('_step_mode_stage') == 'prompt_review':
+                raise ValueError('请先核对提示词并确认生成图片')
             if job.status in {"queued", "running"}:
                 return job.snapshot()
             previous_status = job.status
@@ -710,6 +714,8 @@ class JobStore:
         transitions = {
             ("audio_review", "confirm_audio"): ("visual_setup", False, "配音与字幕已确认，请设置画面参数"),
             ("visual_setup", "start_visual"): ("visual_running", True, "等待开始分镜与图片生成"),
+            ("visual_setup", "preview_prompts"): ("visual_running", True, "正在规划分镜与提示词，暂不生成图片"),
+            ("prompt_review", "confirm_prompts"): ("visual_running", True, "已确认提示词，等待生成图片"),
             ("visual_review", "confirm_visual"): ("render_setup", False, "画面与时序已确认，请设置 BGM 与成片版本"),
             ("render_setup", "start_render"): ("render_running", True, "等待开始最终渲染"),
         }
@@ -717,6 +723,12 @@ class JobStore:
         if transition is None:
             raise ValueError(f"当前阶段 {stage or '未知'} 不能执行 {action}")
         next_stage, should_run, message = transition
+        if action == "preview_prompts":
+            job.request["_step_prompt_phase"] = "planning"
+        elif action == "confirm_prompts":
+            if job.request.get("_step_prompt_phase") != "planning" or not job.request.get("_step_prompt_revision"):
+                raise ValueError("提示词尚未准备好，请完成规划后再确认")
+            job.request["_step_prompt_phase"] = "approved"
         job.request["_step_mode_stage"] = next_stage
         with self._lock:
             self._cancel_events[job.id] = threading.Event()
@@ -2228,6 +2240,7 @@ def split_scenes_by_topic_with_llm(
             user_prompt=user_prompt,
             temperature=0.15,
             response_mime_type="application/json",
+            json_root="array" if is_model_pool_route() else None,
         )
         raw = parse_json_response(response)
     except (GeminiError, json.JSONDecodeError, TypeError, ValueError):
@@ -2439,7 +2452,7 @@ def pause_for_step_confirmation(job: Job, store: JobStore, stage: str, message: 
         request=request,
         status="waiting_confirmation",
         step=f"await_{stage}",
-        progress=46 if stage in {"audio", "audio_review"} else 85,
+        progress={"audio": 46, "audio_review": 46, "prompt_review": 55}.get(stage, 85),
         message=message,
         error=None,
     )
@@ -2448,6 +2461,13 @@ def pause_for_step_confirmation(job: Job, store: JobStore, stage: str, message: 
         store.update(job, request=job.request)
     store.log(job, f"分步模式：{message}")
     raise GenerationPaused(message)
+
+
+def _pause_for_prompts(job, store, parts):
+    rows = poster_review.items(parts)
+    audio = validate_step_audio_snapshot(job)['fingerprint']
+    job.request['_step_prompt_revision'] = poster_review.save(job, parts, audio)
+    pause_for_step_confirmation(job, store, "prompt_review", f"已规划 {len(rows)} 张图片，确认提示词后才会出图")
 
 
 def render_semantic_visual_video(
@@ -2460,14 +2480,24 @@ def render_semantic_visual_video(
     story_plan_is_global: bool = True,
     apply_bgm: bool = True,
     defer_render: bool = False,
-) -> None:
+    approved_part: dict | None = None,
+) -> dict | None:
     store.raise_if_cancelled(job)
+    phase = request.get('_step_prompt_phase') if is_step_workflow_v2(request) else None
+    if phase not in {None, 'planning', 'approved'} or (phase == 'approved') != (approved_part is not None):
+        raise ValueError('未找到已确认的分镜方案，已停止提交图片')
     director_strategy = str(request.get("director_strategy") or "stable")
     # Agent 1 must see the original subtitle timeline before Module 3 adds
     # visual summaries.  Its semantic units become the fixed membership that
     # Agent 2 later receives; Python still guards only hard duration limits.
     raw_scenes = load_scene_timeline()
-    if story_plan_path is None:
+    if approved_part:
+        if approved_part['scene_hash'] != poster_review.fingerprint(raw_scenes):
+            raise ValueError('字幕时间轴与已确认的提示词不匹配，未提交图片')
+        story_plan = approved_part['story']
+        _write_json_atomic(story_plan_path, story_plan)
+        _write_json_atomic(WORKSPACE_DIR / '3_visual_template' / 'fine_grained_timeline.json', approved_part['fine'])
+    elif story_plan_path is None:
         story_plan_path = WORKSPACE_DIR / "3_visual_template" / "story_plan.json"
         story_plan = load_or_create_story_plan(
             raw_scenes,
@@ -2505,6 +2535,8 @@ def render_semantic_visual_video(
     store.update(job, step="visual", progress=max(job.progress, 55), message=STEPS[4][1])
 
     visual_backend = str(request.get("visual_backend") or "poster").lower()
+    if phase and visual_backend not in {"poster", "online-poster", "runninghub"}:
+        raise ValueError("当前画面模式无法使用分镜提示词预览")
     if visual_backend in {"html", "gpt", "html-gpt"}:
         html_path, provider = generate_visual_html(
             api_key=request.get("api_key") or None,
@@ -2605,6 +2637,15 @@ def render_semantic_visual_video(
         poster_env["VISUAL_CHECKPOINT_DIR"] = str(
             (JOBS_DIR / job.id / "artifacts" / "visual_runtime" / checkpoint_label).resolve()
         )
+        checkpoint = Path(poster_env['VISUAL_CHECKPOINT_DIR'])
+        poster_env['OCV_POSTER_PROMPT_PHASE'] = phase or ''
+        poster_env['OCV_POSTER_APPROVAL_PATH'] = ''
+        if approved_part:
+            if checkpoint_label != approved_part['label']:
+                raise ValueError('画面分段与已确认的提示词不匹配，未提交图片')
+            approval = checkpoint / 'approved_prompts.json'
+            _write_json_atomic(approval, approved_part['plan'])
+            poster_env['OCV_POSTER_APPROVAL_PATH'] = str(approval)
         if resume:
             poster_env["VOICE_OVER_VIDEO_RESUME"] = "1"
         visual_prompt_system = str(request.get("visual_prompt_system") or "").strip()
@@ -2669,6 +2710,11 @@ def render_semantic_visual_video(
         raise ValueError(f"不支持的视觉后端: {visual_backend}")
 
     store.raise_if_cancelled(job)
+    if phase == 'planning':
+        part = poster_review.capture(checkpoint, raw_scenes, fine_path)
+        if defer_render:
+            return part
+        _pause_for_prompts(job, store, [part])
     if defer_render:
         return
     step_stage = str(request.get("_step_mode_stage") or "")
@@ -4436,7 +4482,30 @@ def log_boundary_refinement(job: Job, store: JobStore, story_plan: dict[str, Any
 def render_downstream(job: Job, store: JobStore, request: dict[str, Any], *, resume: bool = False) -> None:
     if is_step_workflow_v2(request):
         # This is the last guard before Agent planning and paid image work.
-        validate_step_audio_snapshot(job, require_revision=True)
+        audio = validate_step_audio_snapshot(job, require_revision=True)
+        if request.get('_step_prompt_phase') == 'approved':
+            # Never regenerate a plan, even the long-text split boundaries, after approval.
+            parts = poster_review.load(job, audio['fingerprint'])
+            scenes = load_scene_timeline()
+            if len(parts) == 1:
+                part = parts[0]
+                path = (long_split_checkpoint_dir(job) / 'story_plan.full.json'
+                        if part['label'] == 'story_plan.full'
+                        else WORKSPACE_DIR / '3_visual_template' / 'story_plan.json')
+                render_semantic_visual_video(job, store, request, resume=True,
+                                             story_plan_path=path, approved_part=part)
+                return
+            groups, offset = [], 0
+            for part in parts:
+                group = scenes[offset:offset + part['scene_count']]
+                if not group or poster_review.fingerprint(normalize_segment_scenes(group)[0]) != part['scene_hash']:
+                    raise ValueError("字幕与确认的分镜分段不匹配，未提交图片")
+                groups.append(group)
+                offset += len(group)
+            if not groups or offset != len(scenes):
+                raise ValueError("分镜方案未覆盖全文，未提交图片")
+            _render_split_groups(job, store, request, scenes, groups, None, True, parts)
+            return
     threshold = int(request.get("split_text_threshold") or 3000)
     auto_split = bool(request.get("auto_split_long_text", True))
     scenes = load_scene_timeline()
@@ -4553,6 +4622,15 @@ def render_downstream(job: Job, store: JobStore, request: dict[str, Any], *, res
         f"长文自动分段: {total_chars} 字，语义优先且单段不超过 {threshold} 字，"
         f"拆为 {len(groups)} 段（{' / '.join(str(length) for length in group_lengths)} 字）",
     )
+    _render_split_groups(job, store, request, scenes, groups, story_plan, resume)
+
+
+def _render_split_groups(job, store, request, scenes, groups, story_plan, resume, approved_parts=None):
+    source_dir = long_split_checkpoint_dir(job)
+    global_story_context = source_dir / "story_context.full.json"
+    global_story_plan = source_dir / "story_plan.full.json"
+    planning = is_step_workflow_v2(request) and request.get('_step_prompt_phase') == 'planning'
+    review_parts = []
     full_audio = source_dir / "final_output.full.wav"
     full_srt = source_dir / "final_short.full.srt"
     full_timeline = source_dir / "scene_timeline.full.json"
@@ -4577,9 +4655,9 @@ def render_downstream(job: Job, store: JobStore, request: dict[str, Any], *, res
             job,
             step="semantic",
             progress=progress,
-            message=f"长文分段渲染 {index}/{len(groups)}",
+            message=f"长文分段规划提示词 {index}/{len(groups)}" if planning else f"长文分段渲染 {index}/{len(groups)}",
         )
-        if resume:
+        if resume and not planning and not approved_parts:
             reusable = reusable_part_outputs(job, index, render_variant, expected_part_duration)
             if reusable:
                 _validated_outputs, validations = validate_saved_part(
@@ -4599,7 +4677,8 @@ def render_downstream(job: Job, store: JobStore, request: dict[str, Any], *, res
             update_long_split_part_state(job, split_state, index, "not_started", validations={})
         normalized, start, end = normalize_segment_scenes(group)
         segment_plan_path = source_dir / f"story_plan.part_{index:03d}.json"
-        segment_plan = project_global_agent1_plan_to_segment(
+        approved_part = approved_parts[index-1] if approved_parts else None
+        segment_plan = approved_part['story'] if approved_part else project_global_agent1_plan_to_segment(
             story_plan,
             scenes,
             group,
@@ -4628,7 +4707,7 @@ def render_downstream(job: Job, store: JobStore, request: dict[str, Any], *, res
         )
         store.log(job, f"开始渲染第 {index}/{len(groups)} 段: {start:.2f}s - {end:.2f}s")
         try:
-            render_semantic_visual_video(
+            reviewed = render_semantic_visual_video(
                 job,
                 store,
                 request,
@@ -4637,6 +4716,7 @@ def render_downstream(job: Job, store: JobStore, request: dict[str, Any], *, res
                 story_plan_is_global=segment_plan_is_global,
                 apply_bgm=False,
                 defer_render=is_step_workflow_v2(request) and str(request.get("_step_mode_stage") or "") == "visual_running",
+                approved_part=approved_part,
             )
         except Exception:
             # Module 4 may already be complete when module 5 fails.  Preserve
@@ -4667,6 +4747,11 @@ def render_downstream(job: Job, store: JobStore, request: dict[str, Any], *, res
             raise
         update_long_split_part_state(job, split_state, index, "agent_completed")
         store.log(job, f"分段状态 {index}/{len(groups)}：Agent 完成")
+        if planning:
+            if not reviewed:
+                raise ValueError(f"第 {index} 段没有生成提示词，未提交图片")
+            review_parts.append(reviewed)
+            continue
         visual_validation = validate_visual_coverage(
             WORKSPACE_DIR / "3_visual_template" / "scene_timeline.json",
             WORKSPACE_DIR / "3_visual_template" / "poster_mapping.json",
@@ -4710,6 +4795,8 @@ def render_downstream(job: Job, store: JobStore, request: dict[str, Any], *, res
         shutil.copy2(global_story_context, WORKSPACE_DIR / "3_visual_template" / "story_context.json")
     if global_story_plan.is_file():
         shutil.copy2(global_story_plan, WORKSPACE_DIR / "3_visual_template" / "story_plan.json")
+    if planning:
+        _pause_for_prompts(job, store, review_parts)
     if is_step_workflow_v2(request) and str(request.get("_step_mode_stage") or "") == "visual_running":
         split_state["overall_status"] = "images_completed"
         save_long_split_state(job, split_state)

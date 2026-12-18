@@ -419,7 +419,7 @@ export function useStudio(w) {
       if(w.isGuidedWorkflowJob(data)){
         const stage=data.request?._step_mode_stage
         if(stage==='visual_setup')studioDrawer.value='作品风格'
-        if(stage==='visual_review')studioTab.value='画面与字幕'
+        if(stage==='visual_review'||stage==='prompt_review')studioTab.value='画面与字幕'
         if(stage==='render_setup')studioTab.value='导出'
       }
     }catch(e){studioError.value=e.message||'读取项目失败'}finally{
@@ -470,6 +470,7 @@ export function useStudio(w) {
     if(studioPage.value!=='editor'||studioJob.value?.id!==studioProjectId.value)return
     if(stage==='audio_review')studioTab.value='配音'
     if(stage==='visual_setup'){studioTab.value='文案';studioDrawer.value='作品风格'}
+    if(stage==='prompt_review'){studioTab.value='画面与字幕';if(studioDrawer.value==='作品风格')studioDrawer.value=''}
     if(stage==='visual_review')studioTab.value='画面与字幕'
     if(stage==='render_setup'){studioTab.value='导出';studioDrawer.value='背景音乐'}
     if(stage==='audio_review'&&studioJob.value?.request?.dynamic_video&&studioJob.value?.request?.dynamic_auto_advance&&!studioBusy.value)enterDynamicStoryboard()

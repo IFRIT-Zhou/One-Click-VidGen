@@ -1245,3 +1245,41 @@ def voices(request: Request):
         'component_note': 'component_ready 仅检查本机组件文件，null 表示无法核实。未测试显卡、具体音色或外部服务；不可用时不要擅自改用付费渠道。',
         'upload_hint': '自己的参考音色先用 ocv_upload 上传（WAV/MP3/FLAC），把上传回执里的 id 写成 upload:<id>（不是原文件名）。',
     }
+
+
+# Local, read-only: reuse a BGM already in the signed-in user's editor uploads.
+_MUSIC_LOCK = threading.Lock()
+
+
+class MusicAnalysisRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True, allow_inf_nan=False)
+    audio_id: str = Field(max_length=150, pattern=r'^[a-zA-Z0-9_][a-zA-Z0-9._-]*\.[a-zA-Z0-9]+$',
+                          description='当前用户 ocv_upload 回执的 asset.id 或 ocv_uploads 中音频的 id，不接受路径或网址')
+    start_s: float = Field(default=0, ge=0, le=86400, description='从原音频第几秒开始分析')
+    duration_s: float = Field(default=60, ge=0.25, le=300, description='分析秒数，到文件结尾即止。较长音乐请分段分析')
+    fps: float = Field(default=30, ge=1, le=120, description='目标剪辑帧率，决定重音对应的帧号')
+
+
+@router.post('/music/analyze')
+def music_analyze(data: MusicAnalysisRequest, request: Request):
+    from .editor import EDITOR_DIR, media_kind, upload_path
+    from .music_analysis import analyze_music
+
+    user = _user(request)
+    if media_kind(Path(data.audio_id)) != 'audio':
+        raise HTTPException(422, '请选择已上传的背景音乐文件，不要传视频、图片或字幕。')
+    try:
+        root = EDITOR_DIR.resolve() / f'user_{user}' / 'uploads'
+        source = upload_path(user, data.audio_id, create=False)
+        if source != root / data.audio_id or not source.is_file() or source.stat().st_nlink != 1:
+            raise FileNotFoundError
+    except (OSError, RuntimeError):
+        raise HTTPException(404, '找不到该音频，请从当前账号的已上传素材中选择背景音乐。') from None
+    if not _MUSIC_LOCK.acquire(blocking=False):
+        raise HTTPException(429, '本机正在分析另一段音乐，请稍后再试。')
+    try:
+        return analyze_music(source, start_s=data.start_s, duration_s=data.duration_s, fps=data.fps)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    finally:
+        _MUSIC_LOCK.release()

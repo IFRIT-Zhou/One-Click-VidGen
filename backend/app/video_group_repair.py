@@ -6,7 +6,7 @@ import re
 import uuid
 from typing import Any, Callable
 
-from .gemini_client import GeminiError
+from .gemini_client import GeminiError, ModelPoolRequestError
 from .video_director_contracts import SEMANTIC_CONTRACT
 from .video_medical_director import is_medical, medical_group_contract
 from .video_duration_limits import generation_duration, max_video_duration
@@ -287,6 +287,9 @@ narration_groups 是配音语义线索而非强制切镜位置：默认尊重完
                 try:
                     response = ask(system, payload)
                     candidate = _validate_children(response, window_scenes, dynamic=True, max_duration=max_duration)
+                except ModelPoolRequestError:
+                    # Use the existing safe partition fallback, not a second paid call.
+                    break
                 except (GeminiError, ValueError, TypeError) as exc:
                     payload['validation_errors'] = [str(exc)]
                     if isinstance(response, dict):

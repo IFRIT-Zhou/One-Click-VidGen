@@ -9,6 +9,7 @@ from typing import Any, Callable
 from .presenter_mode import presenter_contract
 
 from .gemini_client import generate_gemini_text, language_model, parse_json_response
+from .language_routing import pool_planner_model
 from .video_director_contracts import (COUNT_FEASIBILITY, MOTION_CONTRACT, SEMANTIC_CONTRACT, SINGLE_REFERENCE_GUIDE,
                                      SPEECH_ATTRIBUTION_CONTRACT, SPEECH_HANDOFF_CONTRACT, VISUAL_CONTRACT,
                                      enforce_no_auto_subtitles)
@@ -33,7 +34,10 @@ Ask = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 def _deepseek_planner():
     # Exact model family, not protocol: Gemini also uses compatible endpoints.
-    return language_model().lower().split('/')[-1].startswith('deepseek-')
+    model = language_model()
+    if model == 'auto':
+        model = pool_planner_model()
+    return model.lower().split('/')[-1].startswith('deepseek-')
 
 
 _STAGE_DISPLAY_RULE = """

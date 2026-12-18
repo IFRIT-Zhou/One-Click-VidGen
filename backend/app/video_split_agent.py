@@ -1,6 +1,6 @@
 """Agent 1C: bounded split coordination, separate from routine Agent 1B."""
 import copy
-from .gemini_client import GeminiError
+from .gemini_client import GeminiError, ModelPoolRequestError
 from .video_group_repair import (legal_ranges, safe_partitions, _validate_children,
                                  _fallback_row, _decorate_children)
 from .video_medical_director import medical_group_contract
@@ -78,6 +78,9 @@ split_assignment:{role:"core|support|continuation",focus:"...",inherit:"...",dif
         try:
             response = ask(system, payload)
             candidate = _validate_assignments(_validate_children(response, scenes, True, maximum), window)
+            break
+        except ModelPoolRequestError:
+            # No model output to correct; keep the existing legal-boundary fallback.
             break
         except (GeminiError, ValueError, TypeError) as exc:
             payload['validation_errors'] = [str(exc)]

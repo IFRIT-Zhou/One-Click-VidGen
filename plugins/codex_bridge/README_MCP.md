@@ -6,7 +6,9 @@ OCV 可做完整视频，也可以只为你的剪辑提供一段配音、一张�
 
 ## 给新对话中的 AI
 
-先调用 `ocv_guide(topic="start")`，再用 `ocv_connection` 查权限。`entry_points` 只反映本次连接的操作契约与权限，用相应的 `check` 查询实际选项。按需读 [AI 操作说明书](AI_GUIDE.md)：独立素材 `assets`，选镜、组合及验收 `creation`，项目 `workflows`，续作 `recovery`。更新说明书后重新连接 MCP；不必每次粘贴全文。
+先调用 `ocv_guide(topic="start")`，再用 `ocv_connection` 查权限。`entry_points` 只反映本次连接的操作契约与权限，用相应的 `check` 查询实际选项。按需读 [AI 操作说明书](AI_GUIDE.md)：独立素材 `assets`，选镜、组合及验收 `creation`，动效节奏和接缝检查 `motion`，项目 `workflows`，续作 `recovery`。更新说明书后重新连接 MCP；不必每次粘贴全文。
+
+**用 DeepSeek 等模型也可以。** 关键是客户端能连接 OCV 的本机 MCP 或网址入口，并把工具调用和结果交给模型。只在 OCV 的「语言模型」里填 Key 不会为外部聊天窗口开通工具。试试让 AI「只读检查这两个切点，用文字列出需要复看的时间，不上传、不生成」。先用已有视频素材或已导出项目；纯文本客户端无需读取图片，直接看测量结果。动作与画面是否自然仍要看成片。
 
 同一说明也作为 `ocv://guide/start` 等 MCP 资源提供；不展示资源的客户端直接调用 `ocv_guide` 即可。旧 `ocv://guide/workflow` 保留兼容。只收到说明书而没有连接工具的 AI 不能直接操作 OCV。
 

@@ -57,6 +57,10 @@ def _task_summary(payload):
               'cancel_requested', 'resume_available', 'resume_kind', 'total', 'offset', 'limit',
               'missing_ids', 'tela_queue')
     summary = {k: payload[k] for k in fields if k in payload}
+    if 'energy_dbfs' in payload and isinstance(payload.get('events'), list):
+        summary.update({k: payload[k] for k in ('start_s', 'duration_s', 'fps', 'frame_count', 'tempo',
+                                               'energy_step_s') if k in payload})
+        summary['event_count'] = len(payload['events'])
     result = payload.get('result')
     if isinstance(result, dict) and result.get('uri'):
         output = ('file', 'uri', 'asset_id', 'http_download', 'duration', 'duration_delta',
@@ -657,6 +661,10 @@ class Adapter:
                     entry['create'] = create
                     if key == 'video':
                         entry['accepts_audio_path'] = 'audio_path' in bound[create][1]['properties']
+        if 'ocv_uploads' in bound and 'ocv_agent_music_analyze' in bound:
+            entries['music'] = {'check': 'ocv_uploads', 'analyze': 'ocv_agent_music_analyze'}
+        if 'ocv_uploads' in bound and 'ocv_agent_seam_check' in bound:
+            entries['seams'] = {'check': 'ocv_uploads', 'analyze': 'ocv_agent_seam_check'}
         return entries
 
     def status(self):

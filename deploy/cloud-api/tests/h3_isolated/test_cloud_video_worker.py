@@ -76,6 +76,29 @@ class WorkerTests(fixture.ApiTests):
             self.assertEqual(record.attempt_token, submit["attempt_token"])
             self.assertTrue(fixture.api.storage_path(record.result_path).is_file())
 
+    def test_voice_is_forwarded_only_to_verified_node(self):
+        import wave, io, os
+        from unittest.mock import patch
+        buf=io.BytesIO()
+        with wave.open(buf,'wb') as wav:
+            wav.setparams((1,2,48000,0,'NONE','not compressed'))
+            wav.writeframes(bytes(96000))
+        with patch.dict(os.environ,CLOUD_VIDEO_REFERENCE_AUDIO_ENABLED='1'):
+            asset=fixture.client.post(fixture.PREFIX+'/assets',headers=self.headers,data={'kind':'audio'},files={'file':('x.wav',buf.getvalue(),'audio/wav')}).json()['asset_id']
+            for verified in (False,True):
+                quote=self.quote(reference_audio_asset_id=asset).json()
+                job=fixture.client.post(fixture.PREFIX+'/jobs',headers=self.headers,json={'quote_id':quote['quote_id']}).json()
+                node=Node()
+                call=node.call
+                node.call=lambda action,**kw: ({'busy':False,'reference_audio_v1':verified} if action=='status' else call(action,**kw))
+                self.assertTrue(self.queue(node).run_one())
+                submits=[k for a,k in node.calls if a=='submit']
+                self.assertEqual(len(submits),int(verified))
+                if verified:
+                    self.assertEqual(base64.b64decode(submits[0]['audio_b64']),buf.getvalue())
+                else:
+                    self.assertEqual(fixture.client.get(fixture.PREFIX+'/jobs/'+job['job_id'],headers=self.headers).json()['status'],'failed')
+
     def test_worker_passes_client_duration_and_frames_to_node_unchanged(self):
         quote=self.quote(duration_seconds=14).json()
         job=fixture.client.post(fixture.PREFIX+'/jobs',headers=self.headers,json={'quote_id':quote['quote_id']})

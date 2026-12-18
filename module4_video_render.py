@@ -33,7 +33,7 @@ import requests
 from backend.app.config import load_project_env
 from backend.app import image_request_control as image_control
 from backend.app.cloud_image_receipts import CloudImagePaused, ImageReceipt, digest as image_digest
-from backend.app.gemini_client import GeminiError, gemini_configured, generate_gemini_text, parse_json_response
+from backend.app.gemini_client import GeminiError, ModelPoolRequestError, gemini_configured, generate_gemini_text, parse_json_response
 from story_agents import (
     STORY_PLAN_PATH,
     load_or_create_story_plan,
@@ -213,6 +213,10 @@ def _sync_visual_checkpoint(*, asset: Path | None = None) -> None:
             target_dir = checkpoint / "assets"
             target_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(asset, target_dir / asset.name)
+        if os.getenv("OCV_POSTER_PROMPT_PHASE", "").strip():
+            # Reviewed parts checkpoint each generated file explicitly, never
+            # adopt a scene image left by another part in the shared workspace.
+            return
         # These paid assets are generated before ordinary poster workers run.
         for reference in ASSETS_DIR.glob("scene_ref_*.jpg"):
             if reference.is_file() and reference.stat().st_size > 0:
@@ -250,7 +254,16 @@ def _restore_visual_checkpoint() -> bool:
     return restored
 
 
-def _recover_missing_scene_references(mapping, provider_configs):
+def _scene_reference_macro(scene_id, prompt, reference_paths):
+    return {
+        "macro_scene_id": "scene_ref_" + scene_id,
+        "image_prompt": prompt + "\n纯场景资产，无人物、人体局部、人影或人形倒影。",
+        "character_ids": [], "reference_image_ids": [],
+        "reference_image_paths": reference_paths, "reference_binding_version": 1,
+    }
+
+
+def _recover_missing_scene_references(mapping, provider_configs, *, approved=False):
     """Repair legacy checkpoints without changing shots or completed posters."""
     recovered = {}
     pool = None
@@ -274,16 +287,24 @@ def _recover_missing_scene_references(mapping, provider_configs):
             # A restored or moved package may still contain the original file.
             candidate = ASSETS_DIR / Path(old_path).name
             if not old_path or not candidate.is_file() or candidate.stat().st_size == 0:
-                print(f"断点续跑：旧任务场景参考 {scene_id} 已缺失，将按原提示词补生成一张参考图（产生图片费用），保留已完成海报。", flush=True)
+                if approved:
+                    print(f"已确认提示词：开始生成场景参考图 {scene_id}。", flush=True)
+                else:
+                    print(f"断点续跑：旧任务场景参考 {scene_id} 已缺失，将按原提示词补生成一张参考图（产生图片费用），保留已完成海报。", flush=True)
                 if pool is None:
                     pool = RunningHubAccountPool(provider_configs, per_key_concurrency=1)
-                candidate = _render_poster_with_retry({
-                    "macro_scene_id": "scene_ref_" + scene_id,
-                    "image_prompt": prompt + "\n纯场景资产，无人物、人体局部、人影或人形倒影。",
-                    "character_ids": [], "reference_image_ids": [],
-                    "reference_image_paths": reference.get('reference_image_paths', []), 'reference_binding_version': 1,
-                }, pool)
+                candidate = _render_poster_with_retry(
+                    _scene_reference_macro(scene_id, prompt, reference.get('reference_image_paths', [])), pool)
             recovered[key] = str(candidate.resolve())
+            if approved and old_path != recovered[key]:
+                # Moderation may have changed the output filename. Persist every
+                # binding before paying for the next room, not after the batch.
+                for sibling in mapping:
+                    bound = sibling.get("scene_reference")
+                    if isinstance(bound, dict) and bound.get("scene_id") == scene_id:
+                        bound["path"] = recovered[key]
+                        sibling["reference_image_paths"][bound["input_number"] - 1] = recovered[key]
+                _atomic_write_json(POSTER_MAPPING_PATH, mapping)
             _sync_visual_checkpoint(asset=candidate)
         paths[number - 1] = recovered[key]
         item["reference_image_paths"] = paths
@@ -2001,6 +2022,10 @@ def _plan_mapping_batch(
                         }
             print(f"Gemini {batch_label} 已规划 {len(mapping)} 张海报。", flush=True)
             return mapping
+        except ModelPoolRequestError:
+            # Transport failure is not a bad storyboard. A fresh paid request
+            # or smaller batches cannot safely repair an unconfirmed outcome.
+            raise
         except (GeminiError, ValueError, TypeError, json.JSONDecodeError, RuntimeError) as exc:
             last_error = exc
             if attempt < max_attempts:
@@ -2035,6 +2060,8 @@ def _plan_mapping_groups_resilient(
             story_context,
             required_groups=batch_groups,
         )
+    except ModelPoolRequestError:
+        raise
     except RuntimeError:
         if len(batch_groups) <= 1:
             raise
@@ -3709,6 +3736,15 @@ def _render_poster_with_retry(
     with image_control.scope(cancel_event=macro.get('_cancel_event'),
                              label=str(macro.get('progress_label') or macro['macro_scene_id'])):
         image_control.check()
+        if os.getenv("OCV_POSTER_PROMPT_PHASE", "").strip() == "approved" and macro.get("asset_filename"):
+            # A completed poster may have a different filename after a provider
+            # moderation retry. Use the actual checkpointed file before submitting.
+            name = str(macro["asset_filename"])
+            checkpoint = _visual_checkpoint_dir()
+            if (checkpoint and Path(name).name == name and name.startswith(macro["macro_scene_id"] + "_")
+                    and (checkpoint / "assets" / name).is_file()
+                    and (ASSETS_DIR / name).is_file() and (ASSETS_DIR / name).stat().st_size):
+                return ASSETS_DIR / name
         return _render_poster_attempts(macro, account_pool)
 
 
@@ -4147,6 +4183,68 @@ def _bind_material_references_once(mapping):
         raise
 
 
+def _review_structure(item):
+    """Compare bindings without editable text or server-produced render results."""
+    if not isinstance(item, dict) or not isinstance(item.get("image_prompt"), str) or not item["image_prompt"].strip():
+        raise ValueError("分步任务存在空白或不可读的画面提示词，未提交图片。")
+    row = {k: v for k, v in item.items() if k not in {
+        "image_prompt", "asset_filename", "fallback_reason", "fallback_from_macro_scene_id"}}
+    if "scene_reference" in row:
+        ref = row["scene_reference"]
+        if (not isinstance(ref, dict) or not isinstance(ref.get("prompt"), str) or not ref["prompt"].strip()
+                or not re.fullmatch(r"location_[a-zA-Z0-9_]+", str(ref.get("scene_id") or ""))):
+            raise ValueError("场景参考提示词或编号无效，未提交图片。")
+        slot = ref.get("input_number")
+        paths = list(row.get("reference_image_paths") or [])
+        if type(slot) is not int or not 1 <= slot <= len(paths) or not ref.get("path") or paths[slot-1] != ref["path"]:
+            raise ValueError("场景参考图编号与路径不一致，未提交图片。")
+        # An edited room prompt changes its generated filename, never its slot.
+        paths[slot-1] = None
+        row["reference_image_paths"] = paths
+        row["scene_reference"] = {k: v for k, v in ref.items() if k not in {"path", "prompt"}}
+    return row
+
+
+def _apply_prompt_approval(checkpoint, mapping, plan, scene_key, story_key):
+    """Only copy reviewed text, never paths, slide ids or provider arguments."""
+    approval_path = os.getenv("OCV_POSTER_APPROVAL_PATH", "").strip()
+    if not approval_path:
+        raise ValueError("缺少本次提示词确认记录，未提交图片。")
+    approval = json.loads(Path(approval_path).read_text(encoding="utf-8"))
+    for source in (plan, approval):
+        if (not isinstance(source, dict) or not scene_key or not story_key
+                or source.get("scene_source_fingerprint") != scene_key
+                or source.get("story_source_fingerprint") != story_key
+                or not isinstance(source.get("mapping"), list) or len(source["mapping"]) != len(mapping)):
+            raise ValueError("确认的提示词与当前文案或分镜不匹配，未提交图片。")
+    digest = hashlib.sha256(json.dumps(approval["mapping"], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    if plan.get("approval_digest") not in (None, digest):
+        raise ValueError("此段已按其他提示词开始出图，请核对原任务，未重复提交。")
+    room_prompts = {}
+    for item, planned, edited in zip(mapping, plan["mapping"], approval["mapping"], strict=True):
+        if not (_review_structure(item) == _review_structure(planned) == _review_structure(edited)):
+            raise ValueError("确认的镜头顺序、字幕或参考素材与规划不一致，未提交图片。")
+        item["image_prompt"] = edited["image_prompt"].strip()
+        if "scene_reference" not in item:
+            continue
+        ref = item["scene_reference"]
+        scene_id = ref["scene_id"]
+        prompt = edited["scene_reference"]["prompt"].strip()
+        if room_prompts.setdefault(scene_id, prompt) != prompt:
+            raise ValueError("同一场景有多份不同的提示词，未提交图片。")
+        # Reuse paid references from this part only, never from another job's
+        # shared workspace. Recompute the prospective filename after edits.
+        candidate = _poster_output_path(_scene_reference_macro(scene_id, prompt, ref.get("reference_image_paths", [])))
+        saved = checkpoint / "assets" / Path(ref["path"]).name
+        if ref["prompt"] == prompt and saved.is_file() and saved.stat().st_size:
+            candidate = ASSETS_DIR / saved.name
+        if candidate.is_file() and not (checkpoint / "assets" / candidate.name).is_file():
+            raise ValueError("共享目录中有不属于本段的场景图，未提交图片。")
+        ref.update(prompt=prompt, path=str(candidate.resolve()))
+        item["reference_image_paths"][ref["input_number"]-1] = ref["path"]
+    return digest
+
+
 def run_online_poster_engine() -> None:
     print("[模块 4] 在线海报与页面生成启动", flush=True)
     if not TIMELINE_PATH.is_file():
@@ -4158,35 +4256,59 @@ def run_online_poster_engine() -> None:
     if any(not isinstance(scene, dict) or not required_fields.issubset(scene) for scene in scenes):
         raise ValueError("模块 3 剧本缺少模块 4 所需字段")
 
-    provider_configs = _provider_configs()
+    phase = os.getenv("OCV_POSTER_PROMPT_PHASE", "").strip()
+    if phase not in {"", "planning", "approved"} or (
+            os.getenv("OCV_POSTER_APPROVAL_PATH", "").strip() and phase != "approved"):
+        raise ValueError("未知的分步出图阶段，未提交图片。")
+    planning, approved = phase == "planning", phase == "approved"
+    checkpoint = _visual_checkpoint_dir()
+    if phase and checkpoint is None:
+        raise ValueError("分步出图缺少独立检查点，未提交图片。")
+    if approved and not all((checkpoint / path.name).is_file()
+                            and (checkpoint / path.name).stat().st_size
+                            for path in (STORY_PLAN_PATH, POSTER_MAPPING_PATH, VISUAL_PROMPT_PLAN_PATH)):
+        raise ValueError("已确认的分镜检查点不完整，未提交图片。")
+    provider_configs = [] if phase else _provider_configs()
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
-    resume = os.getenv("VOICE_OVER_VIDEO_RESUME", "").strip().lower() in {"1", "true", "yes"}
+    resume = approved or os.getenv("VOICE_OVER_VIDEO_RESUME", "").strip().lower() in {"1", "true", "yes"}
     if resume and _restore_visual_checkpoint():
         print("断点续跑：已恢复本任务的分镜规划与已完成海报检查点。", flush=True)
     content_mode = normalize_content_mode(os.getenv("CONTENT_MODE"))
     director_strategy = normalize_director_strategy(os.getenv("DIRECTOR_STRATEGY"))
     configured_story_path = Path(os.getenv("STORY_AGENT_PLAN_PATH", str(STORY_PLAN_PATH))).resolve()
     global_story_plan = os.getenv("STORY_AGENT_PLAN_IS_GLOBAL", "").strip().lower() in {"1", "true", "yes"}
-    story_plan = load_or_create_story_plan(
-        scenes,
-        resume=resume,
-        path=configured_story_path,
-        allow_source_mismatch=global_story_plan,
-        content_mode=content_mode,
-        director_strategy=director_strategy,
-        require_ai_success=os.getenv("REQUIRE_AI_AGENT_SUCCESS", "").strip().lower()
-        in {"1", "true", "yes", "on"},
-    )
-    if configured_story_path != STORY_PLAN_PATH.resolve():
+    if approved:
+        # Never ask Agent 1 to silently regenerate a reviewed plan.
+        story_plan = json.loads((checkpoint / STORY_PLAN_PATH.name).read_text(encoding="utf-8"))
+        if not isinstance(story_plan, dict) or not story_plan.get("source_fingerprint"):
+            raise ValueError("本段故事规划缺失或无效，未提交图片。")
+    else:
+        story_plan = load_or_create_story_plan(
+            scenes,
+            resume=resume,
+            path=configured_story_path,
+            allow_source_mismatch=global_story_plan,
+            content_mode=content_mode,
+            director_strategy=director_strategy,
+            require_ai_success=os.getenv("REQUIRE_AI_AGENT_SUCCESS", "").strip().lower()
+            in {"1", "true", "yes", "on"},
+        )
+    if planning or configured_story_path != STORY_PLAN_PATH.resolve():
         STORY_PLAN_PATH.write_text(json.dumps(story_plan, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"Agent 1：已保存本段使用的全文上下文快照: {STORY_PLAN_PATH}", flush=True)
     reuse_existing_mapping = resume and POSTER_MAPPING_PATH.is_file()
+    if planning and not (checkpoint / POSTER_MAPPING_PATH.name).is_file():
+        reuse_existing_mapping = False
     if reuse_existing_mapping:
         if VISUAL_PROMPT_PLAN_PATH.is_file():
             try:
                 previous_plan = json.loads(VISUAL_PROMPT_PLAN_PATH.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
                 raise ValueError("断点续跑发现 visual_prompt_plan.json 损坏，拒绝盲目复用旧画面") from exc
+            if not isinstance(previous_plan, dict):
+                raise ValueError("断点续跑发现分镜提示词记录无效，已停止以免错图。")
+            if planning and previous_plan.get("approval_digest"):
+                raise ValueError("该分镜方案已经确认，请通过原任务续跑，未重复生成。")
             previous_scene_fingerprint = (
                 previous_plan.get("scene_source_fingerprint")
                 if isinstance(previous_plan, dict)
@@ -4208,11 +4330,15 @@ def run_online_poster_engine() -> None:
             if previous_plan.get('story_source_fingerprint') != story_plan.get('source_fingerprint'):
                 raise ValueError('断点续跑发现故事规划来源与旧海报不一致，已停止以防混用其他文案；原素材保留，请核对后重新规划画面')
             if not prompt_agent_is_current:
+                if approved:
+                    raise ValueError("已确认的分镜版本不匹配，未重新规划或出图。")
                 reuse_existing_mapping = False
                 print("断点续跑：检测到旧版人物连续性规划，将重新生成提示词并只重画受影响图片。", flush=True)
         else:
             reuse_existing_mapping = False
             print("断点续跑：缺少可校验的 Agent 2 规划，将重新生成提示词。", flush=True)
+    if approved and not reuse_existing_mapping:
+        raise ValueError("无法复用已确认的分镜，未重新规划或出图。")
     if reuse_existing_mapping:
         mapping = json.loads(POSTER_MAPPING_PATH.read_text(encoding="utf-8"))
         if not isinstance(mapping, list) or not mapping:
@@ -4245,24 +4371,27 @@ def run_online_poster_engine() -> None:
             ) if os.getenv("OCV_SCENE_REFERENCES_ENABLED", "1") == "1" else {"scenes": []}
             reference_paths = {}
             if scene_plan["scenes"]:
-                # Freeze the plan before the very first paid scene reference.
-                _sync_visual_checkpoint()
-                print(f"场景参考：发现 {len(scene_plan['scenes'])} 个重复真实场景，将先生成无人参考图（产生额外图片费用，续跑复用）。", flush=True)
-                scene_pool = RunningHubAccountPool(provider_configs, per_key_concurrency=1)
+                if planning:
+                    print(f"场景参考：{len(scene_plan['scenes'])} 张无人参考图等待提示词确认，尚未出图。", flush=True)
+                else:
+                    # Freeze the plan before the very first paid scene reference.
+                    _sync_visual_checkpoint()
+                    print(f"场景参考：发现 {len(scene_plan['scenes'])} 个重复真实场景，将先生成无人参考图（产生额外图片费用，续跑复用）。", flush=True)
+                    scene_pool = RunningHubAccountPool(provider_configs, per_key_concurrency=1)
                 for entry in scene_plan["scenes"]:
                     ids = entry.get('reference_ids', [])
                     if not isinstance(ids, list) or len(ids) > 8 or any(not isinstance(i, str) or i not in scene_catalog for i in ids) or len(set(ids)) != len(ids):
                         raise ValueError('场景参考素材选择无效，请重新规划')
                     entry['reference_image_paths'] = [scene_catalog[i] for i in ids]
-                    reference_macro = {
-                        "macro_scene_id": "scene_ref_" + entry["scene_id"],
-                        "image_prompt": entry["reference_prompt"] + "\n纯场景资产，无人物、人体局部、人影或人形倒影。",
-                        "character_ids": [], "reference_image_ids": [],
-                        "reference_image_paths": entry['reference_image_paths'], 'reference_binding_version': 1,
-                    }
+                    reference_macro = _scene_reference_macro(
+                        entry["scene_id"], entry["reference_prompt"], entry["reference_image_paths"])
+                    if planning:
+                        reference_paths[entry["scene_id"]] = _poster_output_path(reference_macro)
+                        continue
                     reference_paths[entry["scene_id"]] = _render_poster_with_retry(reference_macro, scene_pool)
                     _sync_visual_checkpoint(asset=reference_paths[entry["scene_id"]])
-                mapping = bind_scene_references(mapping, scene_plan, reference_paths, _reference_image_catalog())
+                mapping = bind_scene_references(mapping, scene_plan, reference_paths, _reference_image_catalog(),
+                                                planning=planning)
         else:
             from backend.app.reference_materials import bind_material_references
             mapping = _bind_material_references_with_diagnostics(mapping)
@@ -4272,7 +4401,7 @@ def run_online_poster_engine() -> None:
             encoding="utf-8",
         )
         print(f"最终画面提示词已保存: {POSTER_MAPPING_PATH}", flush=True)
-    if reuse_existing_mapping:
+    if reuse_existing_mapping and not phase:
         mapping = _recover_missing_scene_references(mapping, provider_configs)
     visual_prompt_plan = {
         "agent_version": VISUAL_PROMPT_AGENT_VERSION,
@@ -4287,6 +4416,16 @@ def run_online_poster_engine() -> None:
         ),
         "mapping": mapping,
     }
+    if approved:
+        visual_prompt_plan["approval_digest"] = _apply_prompt_approval(
+            checkpoint, mapping, previous_plan, visual_prompt_plan["scene_source_fingerprint"],
+            visual_prompt_plan["story_source_fingerprint"])
+        provider_configs = _provider_configs()
+        # Freeze edits before the first paid scene request, including on a retry.
+        _atomic_write_json(POSTER_MAPPING_PATH, mapping)
+        _atomic_write_json(VISUAL_PROMPT_PLAN_PATH, visual_prompt_plan)
+        _sync_visual_checkpoint()
+        mapping = _recover_missing_scene_references(mapping, provider_configs, approved=True)
     if not resume:
         backup_poster_mapping(VISUAL_PROMPT_PLAN_PATH)
     VISUAL_PROMPT_PLAN_PATH.write_text(
@@ -4295,6 +4434,9 @@ def run_online_poster_engine() -> None:
     )
     _sync_visual_checkpoint()
     print(f"Agent 2：可检查的分镜提示词计划已保存: {VISUAL_PROMPT_PLAN_PATH}", flush=True)
+    if planning:
+        print("画面提示词已保存，等待用户确认；尚未提交任何图片任务。", flush=True)
+        return
     scenes_by_id = {str(scene["slide_id"]): scene for scene in scenes}
     assets = render_posters_concurrently(mapping, provider_configs)
     poster_timeline: list[dict[str, Any]] = []

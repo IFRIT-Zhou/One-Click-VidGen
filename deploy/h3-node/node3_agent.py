@@ -355,6 +355,18 @@ def attach_reference_audio(graph, job_id, encoded, duration):
         raise ValueError('H3_REFERENCE_AUDIO_INVALID_WAV') from None
     if len(raw) > maximum:
         raise ValueError('H3_REFERENCE_AUDIO_TOO_LARGE')
+    filename = f'{job_id}.wav'
+    bind_voice(graph, filename)
+    (ROOT / 'input' / filename).write_bytes(raw)
+
+
+def bind_voice(graph, filename):
+    output = graph.get('149', {})
+    if output.get('class_type') == 'OcvTela832':
+        if filename != output['inputs']['job_id'] + '.wav':
+            raise ValueError('H3_REFERENCE_AUDIO_JOB_MISMATCH')
+        output['inputs']['narration'] = True
+        return
     conditioning = graph.get('181', {})
     inputs = conditioning.get('inputs', {})
     loader = 'ocv_reference_audio'
@@ -362,10 +374,25 @@ def attach_reference_audio(graph, job_id, encoded, duration):
     if (conditioning.get('class_type') != 'MiniMaxH3ReferenceToVideo'
             or not inputs.get('audio_vae') or loader in graph or port in inputs):
         raise ValueError('H3_REFERENCE_AUDIO_WORKFLOW_UNAVAILABLE')
-    filename = f'{job_id}.wav'
-    (ROOT / 'input' / filename).write_bytes(raw)
     graph[loader] = {'class_type': 'LoadAudio', 'inputs': {'audio': filename}}
     inputs[port] = [loader, 0]
+
+
+def job_graph(job_id, spec):
+    # The operator marks a node only after image and narration acceptance.
+    # No request flag, graph override or fallback after an attempted submit.
+    if (ROOT / 'tela832-verified').is_file():
+        return {'149': {'class_type': 'OcvTela832', 'inputs': {
+            'job_id': job_id, 'text': spec['prompt'], 'width': spec['width'],
+            'height': spec['height'], 'frames': spec['num_frames'],
+            'seed': spec['seed'], 'narration': False,
+        }}}
+    g=json.loads((ROOT/'profiles-linux.json').read_text())[0]['workflow']
+    g['137']['inputs']['image']=job_id+'.png';g['157']['inputs']['value']=spec['prompt']
+    g['131']['inputs']['expression']='round(a)';g['131']['inputs']['values.a']=spec['num_frames']
+    g['181']['inputs']['width']=spec['width'];g['181']['inputs']['height']=spec['height']
+    g['129']['inputs']['noise_seed']=spec['seed'];g['149']['inputs']['filename_prefix']='jobs/'+job_id
+    return g
 
 
 def dispatch(req):
@@ -376,6 +403,7 @@ def dispatch(req):
         live=running(H3)
         q=api('/queue') if live else {'queue_running':[],'queue_pending':[]}
         return {'tts_running':running(TTS),'h3_running':live,'ready':live,
+                'reference_audio_v1':(ROOT/'reference-audio-verified').is_file(),
                 'busy':bool(q['queue_running'] or q['queue_pending'] or unfinished())}
     if action=='stop_tts':
         stopped_tts()
@@ -436,16 +464,14 @@ def dispatch(req):
         spec=req['spec'];raw=base64.b64decode(req['image_b64'],validate=True)
         if len(raw)>64*1024*1024:raise ValueError('IMAGE_TOO_LARGE')
         image=req['job_id']+'.png'
-        g=json.loads((ROOT/'profiles-linux.json').read_text())[0]['workflow']
+        g=job_graph(req['job_id'],spec)
         if spec.get('reference_audio_asset_id') and 'audio_b64' not in req:
             raise ValueError('H3_REFERENCE_AUDIO_REQUIRED')
         if 'audio_b64' in req:
+            if not spec.get('reference_audio_asset_id'):
+                raise ValueError('H3_REFERENCE_AUDIO_UNEXPECTED')
             attach_reference_audio(g, req['job_id'], req['audio_b64'], seconds)
         (ROOT/'input'/image).write_bytes(raw)
-        g['137']['inputs']['image']=image;g['157']['inputs']['value']=spec['prompt']
-        g['131']['inputs']['expression']='round(a)';g['131']['inputs']['values.a']=spec['num_frames']
-        g['181']['inputs']['width']=spec['width'];g['181']['inputs']['height']=spec['height']
-        g['129']['inputs']['noise_seed']=spec['seed'];g['149']['inputs']['filename_prefix']='jobs/'+req['job_id']
         j={'job_id':req['job_id'],'attempt_token':req['attempt_token'],'prompt_id':str(uuid.uuid4()),'status':'submitting','submitted_at':time.time(),'spec':spec,'boot_id':boot_id()}
         p.parent.mkdir(exist_ok=True);atomic(p,j)
         try:

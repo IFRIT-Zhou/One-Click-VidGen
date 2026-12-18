@@ -1,9 +1,11 @@
 """AI onboarding stays discoverable, generic, bounded and tied to real operations."""
+import json
 import re
 import tempfile
 import unittest
 from pathlib import Path
 
+from plugins.codex_bridge.ocv_mcp.catalog import OPERATIONS
 from plugins.codex_bridge.ocv_mcp.contracts import MCP_TOOL_NAMES, OPERATION_NAMES
 from plugins.codex_bridge.ocv_mcp.guidance import BOOTSTRAP, GUIDE_PATH, TOPICS, discovery, read_guide
 
@@ -28,6 +30,39 @@ class AiGuideTests(unittest.TestCase):
     def test_document_names_only_real_operations_or_tools(self):
         names = set(re.findall(r'\bocv_[a-z]+(?:_[a-z]+)*\b', read_guide('all')['content']))
         self.assertFalse(names - (OPERATION_NAMES | MCP_TOOL_NAMES | {'ocv_bridge'}), names)
+
+    def test_motion_has_shared_quality_standards_and_compatible_chapter_index(self):
+        # Pre-motion MCP reads Markdown from disk and rejects any change in H2 topics.
+        old_topics = ['start', 'capabilities', 'creation', 'protocol', 'assets',
+                      'workflows', 'audio', 'references', 'recovery', 'bridge']
+        self.assertEqual(re.findall(r'^## ([a-z]+) · ', read_guide('all')['content'], re.M), old_topics)
+        for entry in (BOOTSTRAP, read_guide()['content'], read_guide('creation')['content']):
+            self.assertIn('motion', entry)
+            self.assertNotIn('cuts_s', entry)
+        motion = read_guide('motion')['content']
+        for entry in (BOOTSTRAP, read_guide()['content'], motion):
+            self.assertIn('同一套创作和验收标准', entry)
+        self.assertNotIn('你看不到动态画面', read_guide('workflows')['content'])
+        self.assertNotIn('max_events', read_guide('all')['content'])
+        for point in ('按需取舍', '讲解片', '混剪', '方向和速度', '纯文本', '未核实视觉衔接',
+                      '不自动剪辑', 'transition_s', 'project_id', 'ocv_agent_seam_sheet',
+                      '/energy_dbfs', 'next_offset', 'ocv_preview_asset', '抽帧', 'warnings'):
+            self.assertIn(point, motion)
+
+    def test_motion_examples_use_full_music_and_visual_seam_review(self):
+        motion = read_guide('motion')['content']
+        examples = re.findall(r'```json\n(.*?)\n```', motion, re.S)
+        calls = [json.loads(example) for example in examples]
+        self.assertEqual([c['operation'] for c in calls], ['ocv_agent_music_analyze', 'ocv_agent_seam_check'])
+        read_only = {op.name for op in OPERATIONS if op.access == 'read'}
+        for call in calls:
+            self.assertIn(call['operation'], read_only)
+            self.assertEqual(set(call['arguments']), {'body'})
+        self.assertIn('audio_id', calls[0]['arguments']['body'])
+        seam = calls[1]['arguments']['body']
+        self.assertIn('video_id', seam)
+        self.assertTrue(1 <= len(seam['cuts_s']) <= 8)
+        self.assertIs(seam['sheet'], True)
 
     def test_first_contact_and_creative_decisions_are_separate_from_project_setup(self):
         start = read_guide()['content']

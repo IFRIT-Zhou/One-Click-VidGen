@@ -12,6 +12,7 @@ from collections import ChainMap
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
+from uuid import uuid4
 
 import requests
 
@@ -351,6 +352,69 @@ class GeminiOutputTruncated(GeminiError):
     """The provider stopped because the completion token budget was exhausted."""
 
 
+class ModelPoolRequestError(GeminiError):
+    """A failed or unconfirmed cloud request, not a malformed storyboard."""
+
+    def __init__(self, message='云端语言模型请求结果尚未确认，请先核对记录，不要重复提交。',
+                 *, retry_after_seconds=None, outcome_unknown=True):
+        self.retry_after_seconds = retry_after_seconds
+        self.outcome_unknown = outcome_unknown
+        super().__init__(message)
+
+
+def _pool_request_error(response):
+    # Never forward a proxy body, request payload or account details to project logs.
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    details = data.get('details') if isinstance(data.get('details'), dict) else {}
+    code = str(data.get('code') or '')
+    status = response.status_code
+    wait = details.get('retry_after_seconds') or getattr(response, 'headers', {}).get('Retry-After')
+    wait = int(wait) if re.fullmatch(r'[1-9][0-9]{0,8}', str(wait)) else None
+    unknown = (details.get('outcome_unknown') is True
+               or code in {'MODEL_OUTCOME_UNKNOWN', 'MODEL_REQUEST_IN_PROGRESS'}
+               or (status == 409 or status >= 500) and 'outcome_unknown' not in details)
+    if unknown:
+        reason = '请求结果尚未确认，请先核对记录，不要重复提交'
+    elif status == 401:
+        reason = '登录状态已失效，请重新登录 OCV 云端账户'
+    elif status == 402:
+        reason = 'OCV 账户积分不足，请检查余额'
+    elif code in {'MODEL_ACCOUNT_AUTH_FAILED', 'MODEL_ACCOUNT_BALANCE_INSUFFICIENT'}:
+        reason = '号池上游账号暂不可用，请联系 OCV 管理员，无需修改个人 API Key'
+    elif code == 'MODEL_REQUEST_REJECTED' and details.get('finish_reason') == 'length':
+        reason = '本次规划超出模型输出长度限制，请缩短单段文案再试'
+    elif code == 'MODEL_REQUEST_REJECTED' and details.get('finish_reason') == 'content_filter':
+        reason = '本次内容未通过模型审核，请检查或调整文案'
+    elif details.get('retryable') is True or status == 429:
+        reason = '服务暂忙，' + (f'请至少等待 {wait} 秒后再试' if wait else '请稍后再试')
+    else:
+        reason = '请求未完成，请检查任务设置或联系 OCV 管理员'
+    return ModelPoolRequestError(f'云端语言模型{reason}（HTTP {status}）；未自动重试。',
+                                 retry_after_seconds=wait, outcome_unknown=unknown)
+
+
+def _post_model_pool(url, api_key, payload):
+    # R4 owns the retry budget. One logical completion, one client POST, one
+    # idempotency key. A transport timeout must not restart billing on a new key.
+    request_id = 'ocv-llm-' + uuid4().hex
+    try:
+        response = requests.post(
+            url, json=payload, timeout=_gemini_timeout(), allow_redirects=False,
+            headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {api_key}',
+                     'Idempotency-Key': request_id, 'X-Request-ID': request_id,
+                     'X-OCV-Model-Error-Protocol': '2'},
+        )
+    except requests.RequestException:
+        raise ModelPoolRequestError() from None
+    if not response.ok or getattr(response, 'is_redirect', False) is True:
+        raise _pool_request_error(response)
+    return response
+
+
 def gemini_configured() -> bool:
     return language_provider_configured()
 
@@ -407,6 +471,12 @@ def language_base_url(provider: str | None = None) -> str:
     if config.get("source") == "official":
         return str(config["default_base"]).rstrip("/")
     return _language_getenv(config["base_env"], config["default_base"]).strip().rstrip("/")
+
+
+def is_model_pool_route() -> bool:
+    """Match both task-local routes and the isolated poster worker's settings."""
+    return (_provider() == 'gemini' and language_model() == 'auto'
+            and language_base_url().endswith('/model-pool/v1'))
 
 
 def language_model_allowed(provider: str, model: str) -> bool:
@@ -605,6 +675,7 @@ def _generate_openai_compatible_text(
 
     errors: list[str] = []
     response: requests.Response | None = None
+    pool = is_model_pool_route()
     for model in _gemini_models(provider):
         payload: dict[str, Any] = {
             "model": model,
@@ -627,6 +698,9 @@ def _generate_openai_compatible_text(
 
         compatibility = provider == 'custom' and os.getenv('CUSTOM_LLM_REASONING_COMPAT', '1') == '1'
         url = f"{base_url}/chat/completions"
+        if pool:
+            response = _post_model_pool(url, api_key, payload)
+            break
         response = None
         for attempt in range(1, _gemini_retry_count() + 1):
             try:
@@ -681,12 +755,19 @@ def _generate_openai_compatible_text(
     if response is None or not response.ok:
         raise GeminiError(f"{config['label']} 调用失败: " + "；".join(errors[-6:]))
 
-    data = response.json()
+    try:
+        data = response.json()
+    except ValueError:
+        if pool:
+            raise ModelPoolRequestError() from None
+        raise
     try:
         choice = data["choices"][0]
         finish_reason = str(choice.get("finish_reason") or "").strip().lower()
         message = choice["message"]
-    except (KeyError, IndexError, TypeError) as exc:
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        if pool:
+            raise ModelPoolRequestError() from None
         raise GeminiError(f"无法解析 {config['label']} 响应: {data}") from exc
     if finish_reason == "length":
         usage = data.get("usage") if isinstance(data, dict) else None
@@ -697,6 +778,8 @@ def _generate_openai_compatible_text(
     if compatibility:
         text = _conclusion_only(text)
     if not text:
+        if pool:
+            raise ModelPoolRequestError()
         raise GeminiError(f"{config['label']} 未返回结论正文（可能只有思考内容）；未将思考链交给下游")
     return text
 

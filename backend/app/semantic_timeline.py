@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .gemini_client import GeminiError, generate_gemini_text, gemini_configured, parse_json_response
+from .gemini_client import GeminiError, generate_gemini_text, gemini_configured, is_model_pool_route, parse_json_response
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -109,6 +109,7 @@ def generate_fine_grained_timeline(story_plan: dict[str, Any] | None = None) -> 
                 user_prompt=user_prompt,
                 temperature=0.25,
                 response_mime_type="application/json",
+                json_root="array" if is_model_pool_route() else None,
             )
             gemini_items = parse_json_response(result)
             if isinstance(gemini_items, list) and len(gemini_items) == len(fine):

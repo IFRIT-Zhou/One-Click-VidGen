@@ -181,6 +181,13 @@ class H3Queue:
                 return True
             payload = {"spec": handle["spec"], "image_b64": base64.b64encode(data).decode("ascii")}
             if audio_id:
+                # Legacy test deployments require the operator's node acceptance marker.
+                if ("CLOUD_VIDEO_AUDIO_ENABLED" not in os.environ
+                        and os.getenv("CLOUD_VIDEO_REFERENCE_AUDIO_ENABLED") == "1"
+                        and self.node.call("status").get("reference_audio_v1") is not True):
+                    self._finish(handle, "failed", error_code="AUDIO_UNSUPPORTED",
+                                 error_message="节点未通过参考音频验收，未提交推理")
+                    return True
                 try:
                     if not audio_key:
                         raise ValueError

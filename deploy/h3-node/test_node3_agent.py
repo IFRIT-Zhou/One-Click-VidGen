@@ -261,6 +261,31 @@ class NodeSafetyTests(unittest.TestCase):
         self.assertEqual(json.loads(self.path.read_text())['prompt_id'],'server-returned')
         self.assertEqual(json.loads(self.path.read_text())['boot_id'],'fixture-boot')
 
+    def test_verified_node_submits_only_tela_with_the_validated_voice(self):
+        self.path.unlink()
+        (self.root/'tela832-verified').touch()
+        wav = io.BytesIO()
+        with wave.open(wav, 'wb') as stream:
+            stream.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
+            stream.writeframes(bytes(9600))
+        spec = dict(self.job['spec'], seed=2, duration_seconds=2, prompt='hello',
+                    reference_audio_asset_id='clip', engine='single')
+        request = dict(self.req, action='submit', spec=spec, image_b64='YQ==')
+        with patch.object(agent, 'guard_windows_h3'), patch.object(agent, 'idle_h3'), \
+                patch.object(agent, 'running', return_value=False), \
+                patch.object(agent, 'api', return_value={'prompt_id':'test'}) as submit:
+            with self.assertRaisesRegex(ValueError, 'AUDIO_REQUIRED'):
+                agent.dispatch(request)
+            submit.assert_not_called()
+            agent.dispatch(dict(request, audio_b64=base64.b64encode(wav.getvalue()).decode()))
+            submit.assert_called_once()
+            graph = submit.call_args.args[1]['prompt']
+            self.assertEqual(set(graph), {'149'})
+            self.assertEqual(graph['149']['class_type'], 'OcvTela832')
+            self.assertEqual(graph['149']['inputs'], dict(job_id=self.req['job_id'], text='hello',
+                width=640, height=384, frames=56, seed=2, narration=True))
+            self.assertEqual((self.root/'input'/(self.req['job_id']+'.wav')).read_bytes(), wav.getvalue())
+
     def test_missing_ledger_cancel_writes_tombstone_after_stop(self):
         self.path.unlink();states={agent.H3:True}
         def docker(*args):states[agent.H3]=False

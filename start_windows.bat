@@ -48,7 +48,7 @@ if not exist "!WATCHDOG_PYTHON!" (
 )
 
 echo Checking portable runtime paths...
-"%BACKEND_PYTHON%" "%ROOT_DIR%tools\portable_preflight.py"
+"%BACKEND_PYTHON%" "%ROOT_DIR%tools\portable_preflight.py" --startup
 if errorlevel 1 (
     echo [ERROR] Portable runtime path check failed. Please correct the reported configuration.
     pause

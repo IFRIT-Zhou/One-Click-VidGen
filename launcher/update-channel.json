@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.17.1",
-  "release_order": 2026121701,
-  "display_version": "2026.12.17.1 AI 助手、独立对口型与号池续跑保护",
+  "release_id": "2026.12.19.1",
+  "release_order": 2026121901,
+  "display_version": "2026.12.19.1 图文提示词预览、DeepSeek 号池与 AI 剪辑工具",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.17.1/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.19.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "号池图片续跑优先查原单，降低带参考图时重复扣费的风险。AI 助手新增按需打开设置、素材交接、单句补录、本地 Tela 独立对口型及排队进度。请在任务结束后更新并重启，AI 工具请重新连接。仍使用旧版内置 H3 的用户请先备好 Tela 组件包再升级，旧引擎将停用，模型可迁移；仅用云端、配音或视频 API 无需安装 Tela。",
-  "content_fingerprint": "2f82cfb03397f8b893399da208a0982c7f6baafd6cbd57a4dc951ac5967fc54e"
+  "notes": "图文分步模式可先查看并修改提示词，确认后再出图。云端语言号池已切换至 DeepSeek Flash，优化规划和异常提示，不改变个人 API。AI 工具新增音乐卡点分析和转场接缝检查；便携版启动时可修复缺失的 HTTPS 证书。请等任务结束后更新并重启 OCV，AI 工具请重新连接。仍使用旧版内置 H3 的用户请先备好 Tela 组件包，原模型可迁移；仅用云端、配音或视频 API 无需安装 Tela。",
+  "content_fingerprint": "20900e68bd30172b3e480fcc766c59d4989a95f355d456b75b8d405a605b0edd"
 }

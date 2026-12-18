@@ -23,6 +23,7 @@ from typing import Any
 from backend.app.gemini_client import (
     GeminiError,
     GeminiOutputTruncated,
+    ModelPoolRequestError,
     gemini_configured,
     generate_gemini_text,
     language_base_url,
@@ -55,6 +56,10 @@ class BoundaryRefinementError(ValueError):
 
 def _planning_failure(stage: str, reason: object) -> AgentPlanningFatalError:
     detail = str(reason or "未知错误").strip()
+    if isinstance(reason, ModelPoolRequestError):
+        return AgentPlanningFatalError(
+            f"{stage} 规划暂停，配音和字幕已保留，本步未提交出图。{detail}"
+        )
     if (re.search(r'HTTP 503\s+(?:upstream service busy|provider account pool is temporarily exhausted)\b', detail, re.I)
             and language_base_url().endswith('/model-pool/v1')):
         return AgentPlanningFatalError(

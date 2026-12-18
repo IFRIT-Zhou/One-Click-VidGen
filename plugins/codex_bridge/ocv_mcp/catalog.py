@@ -26,6 +26,9 @@ group('', '/api', '''
 runtime|GET|/runtime-state|read|读取 OCV 当前运行状态。
 agent_assets|GET|/agent/tools/video/assets/list|read|续作不需要项目，按当前用户查单项配音、图片工作室和独立视频。query.ids 以逗号分隔任务编号（最多 50，按传入顺序），或按 kind=tts/image/video/all、offset、limit（默认 20，最多 50）翻页。include_text=true 可取输入短摘要。完成后 result 有本地文件、尺寸或时长、受控 uri 和 http_download。视频另查队位与 recommended_trim（秒）。长回执按 summary.next_page 调 ocv_result。missing_ids 不等于未提交，不自动重投。
 agent_toolbox|GET|/agent/toolbox|read|本机可用的制作工具：FFmpeg/ffprobe 路径、OCV 自带 Python 及已装库（numpy、OpenCV、Pillow 等）、Node 与 Remotion、中文字体、显卡，以及 OCV 锚定动效渲染器的命令行用法。外部剪辑或叠加精确动画时用，非执行接口。
+agent_music_analyze|POST|/agent/tools/music/analyze|read|背景音乐卡点：body.audio_id 用本人的 ocv_upload 回执 asset.id 或 ocv_uploads 中音频的 id。可选 start_s、duration_s（默认 60、最多 300 秒）、fps。返回选段内全部重音候选 events（相对秒数 time_s、从 0 起的 frame、相对强度 strength、频段 band）、能量曲线和可为空的 tempo。长结果按 result_id 用 ocv_result 分页取 /events 和 /energy_dbfs。仅本地分析，不建项目、不计费、不改变配音和剪辑。
+agent_seam_check|POST|/agent/tools/seams/check|read|切点自检。body 传本人 video_id（ocv_uploads 的视频 id）和 cuts_s（视频内切点秒数，升序 1–8 个）；或传 project_id 检查动态项目已导出的正文，不含片头片尾，省略 cuts_s 自动取前 8 个。transition_s 可选 0–5 秒，0 为硬切。只读，返回文字测量和局部疑点，不判断内容。sheet=true 时另存拼图供核对。
+agent_seam_sheet|GET|/agent/tools/seams/sheets/{name}|read|下载带时间戳的接缝拼图（path.name 取 ocv_agent_seam_check 返回的 sheet）。不能直接播放视频时也可用下载回执的 asset.asset_id 调 ocv_preview_asset 看图。硬切中间一格是辅助叠图，不是视频帧。|download
 video_projects|GET|/agent/video-projects|read|轻量分页列出动态视频项目（新的在前）：id、名称、状态、revision、比例、镜头数、动态镜头数、时长、是否已导出；query.search 按名称或 ID 搜索，query.offset/limit（≤100）翻页。找项目优先用它，不要用 ocv_video_list（会返回全部项目的完整数据）。
 agent_budget|GET|/agent/budget|read|读取用户设定的 AI 预算：每天上限与累计上限（出图张数（总）、其中 Vibe 动效出图张数、付费动态视频镜头数、规划/改写任务数、整期制作期数），已用与剩余；null 表示不限。对 AI 通过 MCP 做的所有生成生效，不分项目。预算只能由用户在 OCV「AI 助手 → AI 预算」修改，超出时提交会被拒绝。
 agent_tts_voices|GET|/agent/tools/voices|read|独立配音、补旁白前查音色与引擎要求。IndexTTS-2.5/Drama 3 看 component_ready 核对本机组件（缺字段或 null 表示未知；本机不计费；Drama 3 参考音原话可填，缺省本机听写）。Qwen 个人 API 按字数计费，集群按号池积分计费（每开始的 200 字计一档，单价以服务端报价及结算为准，单次最多 20 块；音色另用 ocv_cloud_voices）。
@@ -58,7 +61,7 @@ agent_preset_get|GET|/agent-prompt-presets/{name}|read|读取指定 Agent 提示
 agent_preset_save|PUT|/agent-prompt-presets|edit|保存 Agent 提示词预设。
 director_profiles|GET|/director-profiles|read|读取导演和内容风格预设。
 subtitle_fonts|GET|/subtitle-fonts|read|读取可用字幕字体。
-upload|POST|/editor/uploads|edit|上传用户授权文件，返回 asset_id；只允许配置的上传目录。|upload
+upload|POST|/editor/uploads|edit|上传用户授权文件，返回 asset.id；只允许配置的上传范围。|upload
 uploads|GET|/editor/uploads|read|读取已上传素材。
 uploaded_file|GET|/editor/uploads/{filename}|read|下载当前用户已上传的素材用于检查。|download
 reference_analyze|POST|/editor/reference-analysis/{filename}|generate|调用视觉语言模型分析已上传参考图用途，可能收费。

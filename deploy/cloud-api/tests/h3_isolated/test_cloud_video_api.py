@@ -151,6 +151,31 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(0 <= job["spec"]["seed"] < 2**32)
         self.assertEqual(job["status"], "queued")
 
+    def test_voice_quota_ownership_kind_and_rollout_gate(self):
+        import wave
+        data = io.BytesIO()
+        with wave.open(data, 'wb') as out:
+            out.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
+            out.writeframes(bytes(96000))
+        def upload(raw, account):
+            return client.post(PREFIX+'/assets', headers={'Authorization':'Bearer '+account},
+                               data={'kind':'audio'}, files={'file':('voice.wav',raw,'audio/wav')})
+        with patch.dict(os.environ, CLOUD_VIDEO_REFERENCE_AUDIO_ENABLED='0'):
+            self.assertEqual(upload(data.getvalue(),'a').status_code,503)
+        with patch.dict(os.environ, CLOUD_VIDEO_REFERENCE_AUDIO_ENABLED='1'):
+            with patch.dict(os.environ, CLOUD_VIDEO_REFERENCE_AUDIO_TEST_USER_IDS='b'):
+                self.assertFalse(client.get(PREFIX+'/capabilities',headers=self.headers).json()['audio_supported'])
+                self.assertEqual(upload(data.getvalue(),'a').status_code,503)
+            self.assertEqual(upload(b'invalid','a').status_code,422)
+            voice=upload(data.getvalue(),'a').json()['asset_id']
+            foreign=upload(data.getvalue(),'b').json()['asset_id']
+            self.assertEqual(self.quote(reference_audio_asset_id=foreign).status_code,404)
+            self.assertEqual(self.quote(reference_image_asset_id=voice).status_code,404)
+            quote=self.quote(reference_audio_asset_id=voice).json()
+            self.assertEqual(quote['spec']['reference_audio_asset_id'],voice)
+        with patch.dict(os.environ, CLOUD_VIDEO_REFERENCE_AUDIO_ENABLED='0'):
+            self.assertEqual(client.post(PREFIX+'/jobs',headers=self.headers,json={'quote_id':quote['quote_id']}).status_code,503)
+
     def test_capabilities_declare_supported_2k_defaults_and_preserve_quote_pixels(self):
         caps=client.get(PREFIX + "/capabilities", headers=self.headers).json()
         self.assertEqual(caps['default_resolutions'],{

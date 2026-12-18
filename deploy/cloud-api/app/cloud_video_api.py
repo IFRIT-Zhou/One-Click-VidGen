@@ -234,13 +234,15 @@ def capabilities(user: CurrentUser):
             "default_resolutions": DEFAULT_RESOLUTIONS,
             "max_output_pixels": MAX_VIDEO_PIXELS,
             "duration_seconds": {"min": 2, "max": 14}, "duration_policy": "server",
-            "duration_limit_enforced": True, "audio_supported": audio_enabled(),
+            "duration_limit_enforced": True, "audio_supported": feature_enabled(user) and audio_enabled(user),
             "max_upload_bytes": MAX_UPLOAD, "frame_divisor": 17, "frame_remainder": 5,
             "frame_rule": {"divisor": 17, "remainder": 5}}
 
 
-def audio_enabled():
-    return os.environ.get("CLOUD_VIDEO_AUDIO_ENABLED", "0") == "1"
+def audio_enabled(user):
+    enabled = os.getenv("CLOUD_VIDEO_AUDIO_ENABLED", os.getenv("CLOUD_VIDEO_REFERENCE_AUDIO_ENABLED", "0"))
+    allow = {x.strip() for x in os.getenv("CLOUD_VIDEO_REFERENCE_AUDIO_TEST_USER_IDS", "").split(",") if x.strip()}
+    return enabled == "1" and (not allow or str(user.id) in allow)
 
 
 def reference_audio_frames(data):
@@ -262,7 +264,7 @@ def require_audio_asset(db, user, spec):
     identity = spec.get("reference_audio_asset_id")
     if not identity:
         return
-    if not audio_enabled():
+    if not audio_enabled(user):
         raise HTTPException(503, "集群 H3 参考音频暂不可用")
     asset = db.get(CloudVideoAsset, identity)
     if asset is None or asset.user_id != user.id or asset.kind != "audio" or aware(asset.expires_at) <= utcnow():
@@ -298,7 +300,7 @@ async def upload_asset(db: Db, user: CurrentUser, kind: Literal["image", "audio"
     limit = MAX_AUDIO_UPLOAD if kind == "audio" else MAX_UPLOAD
     chunks, total = [], 0
     try:
-        if kind == "audio" and not audio_enabled():
+        if kind == "audio" and not audio_enabled(user):
             raise HTTPException(503, "集群 H3 参考音频暂不可用")
         while chunk := await file.read(1024 * 1024):
             total += len(chunk)

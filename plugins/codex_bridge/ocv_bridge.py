@@ -21,7 +21,7 @@ def main(argv=None):
     for name in ('info', 'guide', 'schema', 'projects', 'drafts', 'audio-tasks'):
         sub.add_parser(name)
     sub.add_parser('ai-guide').add_argument('--topic', default='start',
-        choices=('start', 'capabilities', 'creation', 'protocol', 'assets', 'workflows', 'audio', 'references', 'recovery', 'bridge', 'all'))
+        choices=('start', 'capabilities', 'creation', 'protocol', 'assets', 'motion', 'workflows', 'audio', 'references', 'recovery', 'bridge', 'all'))
     for name in ('draft-save', 'upload'):
         sub.add_parser(name).add_argument('file')
     for name in ('draft-get', 'pack', 'scene-assets', 'generation-settings-get'):

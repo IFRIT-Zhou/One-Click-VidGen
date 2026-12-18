@@ -42,7 +42,7 @@ def tool(name, description, properties=None, required=None, *, read=True, destru
 STRING = {'type': 'string', 'minLength': 1, 'maxLength': 200}
 ARGUMENTS = {'type': 'object', 'description': '严格遵循 ocv_describe 的 input_schema。'}
 TOOLS = [
-    tool('ocv_guide', 'OCV 视频制作与独立素材：配音、出图、透明 PNG、图生视频、原声对口型，无需建项目。先读 start；缺接口、想用号池或集群读 capabilities，不要索取密钥；选镜和交片自检读 creation，单项调用读 assets。离线只读，正文在 content 文本。',
+    tool('ocv_guide', 'OCV 视频制作与独立素材：配音、出图、透明 PNG、图生视频、原声对口型，无需建项目。先读 start；缺接口、想用号池或集群读 capabilities，不要索取密钥；选镜和交片自检读 creation，单项调用读 assets，动效、卡点和转场接缝检查读 motion。离线只读，正文在 content 文本。',
          {'topic': {'type': 'string', 'enum': [*TOPICS, 'all'], 'default': 'start'}}),
     tool('ocv_connection', '只读检查连接、权限、入口与 service_readiness。不要在连接时弹窗或推介服务。已保存配置不证明接口有效，entry_points 不代表模型已就绪。先读 ocv_guide；ocv_running=false 时可用 ocv_start_app。'),
     tool('ocv_open_settings', '仅当本次确需个人 API、对应配置明确缺失且未登录云端时，调用此工具在 OCV 电脑的默认浏览器打开相应设置页，让用户自行填写。'
@@ -53,7 +53,7 @@ TOOLS = [
          'OCV 已在运行时什么也不做。不会停止、重启或替换正在运行的 OCV，也不会触发任何生成或收费。', read=False),
     tool('ocv_upload_preflight', '独立 MCP 工具，直接调用，不是 operation。只检查本地文件的上传授权、类型和大小，不上传也不创建计划。',
          {'local_path': {'type': 'string', 'minLength': 1, 'maxLength': 4096}}, ['local_path']),
-    tool('ocv_operations', '按 group 查操作：agent_tts_ 独立配音，image_studio_ 出图、抠图，agent_video_ 图生视频、人物对口型，agent_assets 找回素材；job_、visual_、video_ 用于项目。',
+    tool('ocv_operations', '按 group 查操作：agent_tts_ 独立配音，image_studio_ 出图、抠图，agent_video_ 图生视频、人物对口型，agent_music_ 音乐卡点分析，agent_seam_ 转场接缝检查，agent_assets 找回素材；job_、visual_、video_ 用于项目。',
          {'group': {'type': 'string', 'maxLength': 80}, 'offset': {'type': 'integer', 'minimum': 0},
           'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}),
     tool('ocv_describe', '取得 ocv_operations 列出操作的实时参数 JSON Schema、含义及权限。独立工具（如 ocv_upload_preflight）请直接调用，不传作 operation。', {'operation': STRING}, ['operation']),

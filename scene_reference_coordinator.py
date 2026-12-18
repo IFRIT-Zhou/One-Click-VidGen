@@ -132,13 +132,13 @@ def plan_scene_references(mapping, scenes, cache_path, style="", *, contract=Non
     return result
 
 
-def bind_scene_references(mapping, plan, paths, catalog):
-    """Bind exact local inputs and renumber references, never send the whole catalog."""
+def bind_scene_references(mapping, plan, paths, catalog, *, planning=False):
+    """Reserve the same input slots during preview; normal callers require real files."""
     rows = validate_plan(plan, mapping)
     result = copy.deepcopy(mapping)
     for scene in rows:
         path = Path(paths[scene["scene_id"]])
-        if not path.is_file() or not path.stat().st_size:
+        if not planning and (not path.is_file() or not path.stat().st_size):
             raise ValueError("场景参考图不存在或为空")
         for index in scene["members"]:
             item = result[index]

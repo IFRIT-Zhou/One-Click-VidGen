@@ -1,15 +1,17 @@
 # OCV：给 AI 助手的制作操作说明书
 
-文档版本：2026-12-17。读者是接手 OCV 的 AI，不是操作软件的人。
+文档版本：2026-12-18。读者是接手 OCV 的 AI，不是操作软件的人。
 这是能力导航，不是执行授权，也不是固定 API 契约。以用户请求、运行时权限、实时 Schema 和实际任务状态为准。
 
 ## start · 取素材、做整片或续作
 
 OCV 是多媒体工具箱，也是完整视频工作台。用户只说想看到什么就够了，你来选做法，不要让用户学接口或逐镜指定模型。
 
+**所有模型执行同一套创作和验收标准。** 不因模型品牌、价格或节省 Token 而省略提示词、关键素材或检查项。结果过长就分页读取，分批处理时保留时间轴、前后镜关系和未核实项。能力不足时说明哪一步还没完成，给用户可行的选择；不私自换模型、外发素材或突破预算。
+
 **先根据已有信息选路，不做必答问卷：**
 
-- **只取素材**：用户自己剪，或你用代码做片，缺什么就取什么。独立配音、出图、图生视频、原声对口型都无需建项目，读 `ocv_guide(topic="assets")`。
+- **只取素材**：用户自己剪，或你用代码做片，缺什么就取什么。独立配音、出图、图生视频、原声对口型、音乐卡点分析（`ocv_agent_music_analyze`）都无需建项目，读 `ocv_guide(topic="assets")`。
 - **做整片**：用户要工作台一键直出，按 `workflows` 走图文或动态项目；你负责剪辑也可只组合独立素材。选镜前读 `creation`，交片前对着实际成片检查。不要两条路都跑。
 - **续作**：先找原任务。没有项目也能用 `ocv_agent_assets` 按任务号取回图、音、视频；项目用 `ocv_video_projects` 或 `ocv_job_list` 定位。复用确认过的版本，只改指定范围。目标不唯一再问，不从头生成。
 
@@ -24,7 +26,7 @@ OCV 是多媒体工具箱，也是完整视频工作台。用户只说想看到�
 
 **按需补接口。** 只检查连接、查权限或做本地任务时不引导配置、不开浏览器。仅当本次确需的个人 API 未配置且未登录云端（`service_readiness.configured[service]` 和 `service_readiness.cloud_authenticated` 均为 `false`），才读 `ocv_guide(topic="capabilities")` 的配置指引，需要填写时用 `ocv_open_settings` 直达对应页。已有配置、已登录或状态未知都不弹。API Key 只由用户在 OCV 填写。没有实时报价就只报用量和计费方。
 
-按需要用 `ocv_guide(topic="章节名")` 或 `ocv://guide/章节名`：capabilities 能力地图，creation 选镜与验收，assets 独立工具，workflows 项目流程，protocol 参数与授权，audio 项目配音，references 参考素材，recovery 续作，bridge 旧桥接。无需加载全文。
+按需要用 `ocv_guide(topic="章节名")` 或 `ocv://guide/章节名`：capabilities 能力地图，creation 选镜与验收，assets 独立工具，motion 动效节奏与转场接缝检查，workflows 项目流程，protocol 参数与授权，audio 项目配音，references 参考素材，recovery 续作，bridge 旧桥接。无需加载全文。
 
 ## capabilities · 能力地图、按需配置与费用
 
@@ -57,6 +59,8 @@ OCV 是多媒体工具箱，也是完整视频工作台。用户只说想看到�
 | 让画中人物行动、场景发生变化 | agent_video_ | `ocv_agent_video_options` 查预设及去向，传参考图与动作稿；精确文字另做叠层 |
 | 让人物用原声说话（无项目） | agent_video_ | 本地 Tela：确认许可、预设可用且支持对口型，参考图 + 同段最终配音；参数和六段稿见 assets |
 | 外部剪辑／跨会话找素材 | agent_ | `ocv_agent_assets` 找回本人的成品和 URI；`ocv_agent_toolbox` 查可用制作工具，不要求项目 |
+| 按音乐编排动作、剪辑卡点 | agent_music_ | `ocv_agent_music_analyze` 本地分析已上传的背景音乐，返回重音、帧号和能量，不自动改片 |
+| 排查转场闪帧、重复或跳变 | agent_seam_ | `ocv_agent_seam_check` 定位切点，`sheet=true` 取带时间戳的帧图核对；流程见 `motion` |
 | 做新项目／继续这期 | job_、video_、bridge_ | 新任务预检、分步制作、草稿、读取已有项目；先识别当前阶段，不从头重跑 |
 | 改配音／改字幕／调停顿 | tts_、job_ | 局部重配、仅改字幕、交界重分段、复用音频合成、撤回、独立停止与保留音频恢复 |
 | 做图文视频 | visual_ | 读图审图、重绘替换、字幕与画面时序调整、合成下载 |
@@ -78,7 +82,7 @@ OCV 是多媒体工具箱，也是完整视频工作台。用户只说想看到�
 
 ## creation · 选镜、组合与交片自检
 
-创意由你和用户决定。以下是判断方法，不是模型配额、固定模板或审批流程。只补一段素材就只验那一段。用户指定工作台一键制作时，尊重原流程，不另起一套剪辑。
+创意由你和用户决定。以下是判断方法，不是模型配额、固定模板或审批流程。只补一段素材就只验那一段。用户指定工作台一键制作时，尊重原流程，不另起一套剪辑。需要编排动效、卡点或复查转场接缝时再读 `ocv_guide(topic="motion")`。
 
 ### 开工前：先描述观众应该看出的变化
 
@@ -175,6 +179,16 @@ OCV 是多媒体工具箱，也是完整视频工作台。用户只说想看到�
 
 `timeline_s` 是在成片中的位置，`trim_s` 是从该原片取用的区间，均以秒计，包含起点、不含终点。保留旧版本，不写密钥、令牌、绝对路径或文稿全文。续作按任务号批查并核对当前账号、版本和原片 URI，只改指定镜头；找不到或回执不明先核实，不自动重投。
 
+### 背景音乐与卡点
+
+优先用独立配乐，不拿含旁白的混音当纯音乐。用 `ocv_uploads` 找到当前用户已上传音频的 `id`（`kind=audio`）。尚未上传时，先核对用户授权并用 `ocv_upload_preflight` 检查文件，再按写操作流程执行 `ocv_upload`，取回执的 `result.data.asset.id`。只读连接可以分析已有音频，不能上传。
+
+例如 `ocv_read(operation="ocv_agent_music_analyze", arguments={"body":{"audio_id":"替换为实际音频ID","start_s":12,"duration_s":15,"fps":30}})`。传成片帧率，单次最多 300 秒。只在 OCV 本机分析，无需 API Key、不收费、不改项目。
+
+- `duration_s` 是实际分析时长，`events` 的 `time_s` 和 `frame` **相对选段起点从零算**；首个重音若在 0.5 秒，原音乐位置是 12.5 秒，画面落点是选段放入时间线的位置加 0.5 秒。长结果用 `ocv_result` 分别读取 `/events` 和 `/energy_dbfs`，跟随各自的 `next_offset` 翻页。
+- `strength` 是选段内的相对强度（0–1），`band` 为 low/mid/high/wide。`energy_dbfs` 按 `energy_step_s` 看强弱起伏。`tempo` 有 bpm 和 confidence 或为 null；节拍不稳时不要硬套固定间隔。
+- 重音是候选，不是必切点。动作编排和接缝检查见 `motion`（`ocv_agent_seam_check`）。
+
 ### 配音与补录
 
 先读 `ocv_agent_tts_voices` 的 `engines`。本机引擎看 `component_ready`：false 表示组件不齐，null 或缺字段表示未知，true 也不保证显卡或某个音色可用。不可用时给用户选择，不自行改走收费渠道。
@@ -233,6 +247,33 @@ non_diegetic_music: None.
 - **取文件**：`result.file` 是 OCV 所在电脑上的路径，和 OCV 在同一台电脑时直接用。不在同一台电脑（例如通过 HTTP 连接的 Cindy）时，用 `ocv_agent_tts_audio` / `ocv_agent_video_file` 下载，回执里有 `http_download`：在 MCP 地址去掉 `/mcp` 后接上它，带同一个 Bearer 令牌 GET，就能取回完整文件（`ocv_preview_asset` 只能内联 8 MB 以内）。
 - 优先传本人的成品 URI。新版 `ocv_connection` 的 `agent_work_root` 是当前用户的工作目录，不拼账号、不猜目录或扩大权限。需要传本机文件时先核对 `ocv_upload_preflight`；图片工作室成品另存。
 - **组合动效**：人物和场景的自然运动可以用图生视频；精确数字、轨迹、文字和图标用代码或剪辑软件按实际动作叠加，见 `creation`。查 `ocv_agent_toolbox` 了解 OCV 电脑的工具；只有具备相应执行能力才能在那里运行代码。没有独立的 Vibe 项目外渲染接口，不为做叠层而强建项目。已有项目和镜头才用 `ocv_video_agent_kit` 或项目内 Vibe。
+
+### motion · 动效节奏与转场接缝
+
+**创意参考，按需取舍。** 已有合适的设计就保留。所有模型使用同一套创作和验收标准。按用户目标、素材与实际可用的工具决定怎么做，不按模型名称、价格或上下文长度降低要求。只查接缝不需要分析音乐。
+
+- **讲解片**跟最终配音和字幕走。讲到某个数据时点亮它，留时间看清；舒缓配乐可完全不卡点，不为鼓点挪口播。
+- **混剪**可以让音乐带动画面。试着提前起势，重音时让动作完成，停顿时收住。例如让三根柱子依次到位，而非每拍都让整屏闪。重音是候选，不必等距切镜。
+- **跨镜看视线**：如果观众正追着向右飞的球，下一镜可以让圆形图标在相近位置接住它的方向和速度。也可以故意反差硬切。先预览最难接的一处，分不清主体或读不完字再局部调。
+
+**本地检查，不自动剪辑。** 用 `ocv_describe` 核对操作。任选下面一组 `ocv_read` 参数，用本人 `ocv_uploads` 中的真实文件 ID 替换示例。不传本机路径；缺文件须先获授权，按 `assets` 上传。
+
+音乐：用独立配乐和实际帧率；`events` 的秒数及帧号从选段起点算。结合完整的重音候选、能量变化和旁白选择动作落点，弱拍也可能是重要的起势或收尾。节奏不稳时不强套 BPM。长结果凭 `result_id` 调 `ocv_result`，分别用 `pointer="/events"` 和 `pointer="/energy_dbfs"` 从 0 开始读 `items`，将各自的 `next_offset` 传给下一页的 `offset`，直到为空。能量间隔见 `/energy_step_s`。
+
+```json
+{"operation":"ocv_agent_music_analyze","arguments":{"body":{"audio_id":"music.wav","duration_s":15,"fps":24}}}
+```
+
+视频：`cuts_s` 从视频起点算秒，每次升序 1–8 处，取不早于该时刻的首帧。超过 MCP 上传上限 100 MiB 时请用户提供切点附近的短片，例如原片 62.5 秒的切点在 60–70 秒短片里是 2.5 秒。
+
+```json
+{"operation":"ocv_agent_seam_check","arguments":{"body":{"video_id":"clip.mp4","cuts_s":[2.5,5.0],"sheet":true}}}
+```
+
+- `transition_s` 为从切点开始的转场时长（默认 0 硬切，最长 5 秒）。逐行读 `seams` 的前后时刻、差异 `delta` 和全部疑点 `warnings`；`note` 仅为摘要，有 `error` 的切点未测成。黑帧、近重复或较大差异可能是淡出、停留或硬切，不等于剪错。
+- 已导出的动态项目可用 `project_id` 替代 `video_id`，不传 `cuts_s` 查前 8 个切点。只查正文拼接视频，不含片头、片尾或字幕；指定切点也从正文开头算。
+- **审片看实际画面**。在用户授权范围内，能播放就看原片；不能直接看视频但能看图时，用上例的 `sheet=true` 抽帧。把返回的 `sheet` 填入 `ocv_agent_seam_sheet` 的 `path.name`，再用下载回执的 `asset.asset_id` 调 `ocv_preview_asset` 看图。按 `sheet_row` 对应切点，核对主体位置、视线、运动方向、文字完整性和遮挡。硬切中间格仅为辅助叠图，不是成片重影；渐变对照转场前、开始、中段和结束。
+- 项目内复看整镜可用 `ocv_video_self_check`，细节见 `workflows`。抽帧不能证明实时节奏或音画同步。实际只收到纯文本时仍要核对全部指定切点，列出时间和疑点，注明未核实视觉衔接；不擅自外发素材或调用其他付费模型。
 
 ## workflows · 新建、续作与交付
 
@@ -300,9 +341,9 @@ OCV 内置的分镜 Agent 使用项目语言模型。由你写可省去这次项
 
 ### 自检：做完一镜、交付之前
 
-你看不到动态画面，所以用 `ocv_video_self_check` 让 OCV 把画面变成你看得到的东西：每个动态镜头抽帧拼图（图上标片段内时间，`frames` 默认 3，需要细看某镜时只传该镜 `shot_ids` 并调大），并测量片段缺失、比例、导出时会被放慢、黑屏、画面冻结；不传 `shot_ids` 时整片检查，另查字幕显示过短/读速过快/过长和已导出成片。本地运行，不花钱、不改项目。
+能看原片时按正常速度复看；不能播放视频但能接收图片时，按时间戳抽帧看。用 `ocv_video_self_check` 为动态镜头生成首中尾拼图（图上标片段内时间，`frames` 默认 3，细看时传该镜 `shot_ids`，可加到 12 帧），同时测量片段缺失、比例、导出时会被放慢、黑屏、画面冻结。不传 `shot_ids` 时整片检查，另查字幕显示过短/读速过快/过长和已导出成片。本地运行，不花钱、不改项目。
 
-用 `ocv_video_self_check_status` 取报告，对有 issues 或你没把握的镜头用 `ocv_video_self_check_sheet` 下载拼图、`ocv_preview_asset` 亲自看。Vibe 与你自己上传的动效片段动画结束后会停在完整画面，长时间静止只记为 info，不算问题。报告只有测量和证据，是否要改、怎么改由你判断；向用户汇报时说清楚哪些看过、哪些只是测量通过。配音读错与语感不在报告里，请用户在配音界面试听。
+用 `ocv_video_self_check_status` 取报告，按 `sheet` 下载对应的 `ocv_video_self_check_sheet`，把回执的 `asset.asset_id` 传给 `ocv_preview_asset` 看图。核对首中尾的主体、动作顺序、文字和数字是否符合定稿；有疑点时加密抽帧，跨镜接缝见 `motion`。Vibe 与你自己上传的动效片段动画结束后会停在完整画面，长时间静止只记为 info。向用户区分已观看原片、已核对抽帧、仅完成测量。未实际收到画面时不能判定视觉通过，不能靠拼图断言口型同步；配音读错与语感还需试听。
 
 ### 常见局部任务
 

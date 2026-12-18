@@ -25,6 +25,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from portable_preflight import validate_ca_payload
 from release_integrity import fingerprint, unmanaged_rmbg_file, validate_launcher_integrity_files, restricted_optional_file
 
 
@@ -133,6 +134,7 @@ def verify_archive(archive: Path, expected_fingerprint: str) -> None:
         roots = [path for path in target.iterdir() if path.is_dir()]
         if len(roots) != 1:
             raise RuntimeError("更新包应只包含一个顶层目录")
+        validate_ca_payload(roots[0])
         actual, missing = fingerprint(roots[0])
         if missing:
             raise RuntimeError("更新包缺少关键文件：" + ", ".join(missing))

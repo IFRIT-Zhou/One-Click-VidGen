@@ -9,8 +9,10 @@ import sys
 from pathlib import Path
 
 if __package__:
+    from .portable_preflight import validate_ca_payload
     from .release_integrity import fingerprint
 else:
+    from portable_preflight import validate_ca_payload
     from release_integrity import fingerprint
 
 
@@ -21,8 +23,13 @@ REQUIRED_FILES = (
     "backend/app/tela_sources.json",
     "backend/app/model_sources.json",
     "frontend/src/components/TelaMigration.vue",
+    "frontend/src/components/GuidedPromptReview.vue",
+    "backend/app/poster_review.py",
     "backend/app/agent_tools.py",
     "backend/app/agent_video_tool.py",
+    "backend/app/music_analysis.py",
+    "backend/app/seam_review.py",
+    "backend/app/seam_project.py",
     "backend/app/voice_presets/manifest.json",
     "plugins/codex_bridge/ocv_mcp/server.py",
     "tools/setup_ocv_mcp.ps1",
@@ -92,6 +99,10 @@ def main() -> int:
     for relative in REQUIRED_FILES:
         if not (root / Path(relative)).is_file():
             errors.append(f"缺少必需文件：{relative}")
+    try:
+        validate_ca_payload(root)
+    except (OSError, ValueError) as exc:
+        errors.append(f"离线证书修复资源不完整：{exc}")
     if args.with_tela:
         if __package__:
             from .create_portable_archive import tela_payload, h3_notices

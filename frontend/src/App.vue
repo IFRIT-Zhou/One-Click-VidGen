@@ -495,6 +495,10 @@
               <button v-else-if="guidedStage === 'audio_review'" class="primary-btn guided-primary-action" type="button" :disabled="guidedAdvancing || guidedSubtitleSaving || ttsEditor.task?.status === 'running'" @click="advanceGuidedWorkflow('confirm_audio')">
                 {{ guidedAdvancing ? '正在确认…' : '确认配音与字幕' }}
               </button>
+              <template v-else-if="guidedCanPreviewPrompts">
+                <button class="ghost-btn" type="button" :disabled="guidedAdvancing || guidedCancelling" @click="advanceGuidedWorkflow('start_visual')">直接生成图片</button>
+                <button class="primary-btn guided-primary-action" type="button" :disabled="guidedAdvancing || guidedCancelling" @click="advanceGuidedWorkflow('preview_prompts')">先看提示词 →</button>
+              </template>
               <button v-else-if="guidedStage === 'visual_setup'" class="primary-btn guided-primary-action" type="button" :disabled="guidedAdvancing" @click="advanceGuidedWorkflow('start_visual')">
                 {{ guidedAdvancing ? '正在启动…' : '确认设置并开始作图' }}
               </button>
@@ -510,6 +514,9 @@
             </div>
           </div>
           <GuidedServiceRoutes v-if="guidedStage === 'visual_setup'" :form="form" :authenticated="cloudSession.authenticated" :busy="guidedAdvancing" @change="Object.assign(form, $event)" />
+          <GuidedPromptReview v-if="guidedStage==='prompt_review' && activeJob?.status==='waiting_confirmation'"
+            :job-id="activeJob.id" :user-id="session.user?.id" :advance="advanceGuidedWorkflow"
+            :busy="guidedAdvancing || guidedCancelling || ttsEditor.task?.status==='running'" />
           <div v-if="guidedStageMessage" class="guided-stage-message" :class="{ error: guidedStageError }">{{ guidedStageMessage }}</div>
           <div v-if="guidedStage === 'visual_setup'" class="guided-cost-estimate">
             <span>本阶段预估</span>
@@ -2737,6 +2744,7 @@ import ModelInstallGuide from './components/ModelInstallGuide.vue'
 import DynamicTextModeSelector from './components/DynamicTextModeSelector.vue'
 import ShotPlanningLimit from './components/ShotPlanningLimit.vue'
 import GuidedServiceRoutes from './components/GuidedServiceRoutes.vue'
+import GuidedPromptReview from './components/GuidedPromptReview.vue'
 import { clusterTtsQueueNotice } from './ttsEditorState.js'
 export default {
   computed: { activeTtsQueueNotice() { return clusterTtsQueueNotice(this.activeJob) } },
@@ -2746,5 +2754,5 @@ export default {
       catch (error) { window.alert(error.message || '暂时无法重试，请查看任务日志。') }
     },
   },
-  components: { Announcements, IcanChannelHint, GuidedServiceRoutes, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, DynamicTextModeSelector, ReferenceMaterials }, setup: useWorkspace }
+  components: { Announcements, IcanChannelHint, GuidedServiceRoutes, GuidedPromptReview, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, DynamicTextModeSelector, ReferenceMaterials }, setup: useWorkspace }
 </script>

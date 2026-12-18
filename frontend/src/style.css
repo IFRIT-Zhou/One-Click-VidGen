@@ -3031,6 +3031,7 @@ input:focus, select:focus, textarea:focus { border-color: rgba(124, 219, 255, 0.
 .guided-mode.guided-stage-visual_setup .create-audio-column,
 .guided-mode.guided-stage-visual_setup .bgm-full-row,
 .guided-mode.guided-stage-visual_running #create,
+.guided-mode.guided-stage-prompt_review #create,
 .guided-mode.guided-stage-visual_review #create,
 .guided-mode.guided-stage-render_running #create,
 .guided-mode.guided-stage-completed #create { display: none; }

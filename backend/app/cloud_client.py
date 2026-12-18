@@ -359,6 +359,21 @@ class CloudClient:
                     status_code=503,
                     code="CLOUD_CONNECTION_ERROR",
                 ) from exc
+            except OSError as exc:
+                # Requests raises a plain OSError before connecting if the CA path is missing.
+                if not str(exc).startswith("Could not find a suitable TLS CA certificate bundle"):
+                    raise
+                override = next((key for key in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE") if os.getenv(key)), None)
+                if override:
+                    raise CloudApiError(
+                        f"本机指定的 HTTPS 证书路径无效。请检查 {override} 设置，OCV 不会覆盖自定义证书。",
+                        status_code=503, code="CLOUD_CA_BUNDLE_MISSING",
+                    ) from exc
+                raise CloudApiError(
+                    "本机 HTTPS 证书文件缺失或路径无效。请在 Launcher 点击「运行环境体检」尝试自动修复，"
+                    "再重试。若仍失败，请把检查结果发给维护者。",
+                    status_code=503, code="CLOUD_CA_BUNDLE_MISSING",
+                ) from exc
             if response.status_code in {408, 429, 502, 503, 504} and retryable and attempt < self.config.retry_count:
                 retry_after = response.headers.get("Retry-After", "")
                 response.close()
@@ -521,9 +536,9 @@ class CloudClient:
         path = "/image-pool/account-status" + ("?provider=ican" if provider == "ican" else "")
         return self._json_request("POST", path, json={})
 
-    def model_pool_status(self) -> dict[str, Any]:
+    def model_pool_status(self, *, timeout: tuple[float, float] | None = None) -> dict[str, Any]:
         """Verify that the deployed cloud-api exposes the text-model proxy."""
-        return self._json_request("POST", "/model-pool/status", json={})
+        return self._json_request("POST", "/model-pool/status", json={}, timeout=timeout)
 
     def adopt_image_pool_runtime(self, payload: dict[str, Any]) -> None:
         """Adopt tokens refreshed by the isolated module-4 worker process."""
