@@ -9,18 +9,24 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
+import stat
 import subprocess
 import threading
 import time
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Body, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.concurrency import run_in_threadpool
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from .auth import local_auth_enabled, require_user
 
@@ -50,14 +56,17 @@ def _startup():
 router = APIRouter(prefix='/api/ocv-mcp-endpoint', on_startup=[_startup])
 
 
-class Settings(BaseModel):
+class _SavedSettings(BaseModel):
+    """Keep saved paths visible for revocation even when a drive is offline."""
     model_config = ConfigDict(extra='forbid')
     auto_start: bool = False
     port: int = Field(default=8021, ge=1024, le=65535)
     allow_generation: bool = False
-    # Folders the AI may upload from (reference images, audio). Each must be a specific, existing folder.
     upload_roots: list[str] = Field(default_factory=list, max_length=8)
 
+
+class Settings(_SavedSettings):
+    # Validate folders when saving. MCP independently checks each grant at use time.
     @field_validator('upload_roots')
     @classmethod
     def _roots(cls, values):
@@ -109,8 +118,8 @@ def _settings() -> dict:
         if not isinstance(data, dict):  # null / [] / a bare value: fall back to safe defaults
             return Settings().model_dump()
         data.pop('start_at_login', None)  # retired option
-        return Settings.model_validate(data).model_dump()
-    except (OSError, ValueError):
+        return _SavedSettings.model_validate(data, strict=True).model_dump()
+    except (OSError, ValueError, RecursionError):
         return Settings().model_dump()
 
 
@@ -155,8 +164,10 @@ def _entries() -> list[dict]:
         except psutil.Error:
             continue
         if _ours(proc):
+            cmd = proc.cmdline()
             rows[conn.laddr.port] = {'port': conn.laddr.port, 'pid': conn.pid,
-                                     'allow_generation': '--allow-generation' in proc.cmdline()}
+                                     'allow_generation': '--allow-generation' in cmd,
+                                     'live_uploads': '--use-app-uploads' in cmd}
     return [rows[p] for p in sorted(rows)]
 
 
@@ -182,9 +193,9 @@ def _start(settings: dict) -> int:
             '--http-token-file', str(TOKEN), '--state-dir', str(MCP_DIR / f'http-state-{port}'), '--exit-with-ocv']
     if settings['allow_generation']:
         args.append('--allow-generation')
-    for root in settings.get('upload_roots') or []:
-        if Path(root).is_dir():
-            args += ['--allow-upload-root', root]
+    # Do not pin saved folders as CLI grants: a running HTTP entry must see revocations.
+    # Generation is still an explicit startup permission, not changed by a folder save.
+    args.append('--use-app-uploads')
     log = open(MCP_DIR / f'entry-{port}.log', 'ab')  # noqa: SIM115 - handed to the child
     flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
     try:  # The entry watches OCV and closes itself when OCV stops (--exit-with-ocv).
@@ -226,6 +237,213 @@ def _guard(request: Request):
     if not local_auth_enabled():
         raise HTTPException(409, '账号模式下不提供 MCP 入口：入口会以本机用户身份操作 OCV，只能在本机免登录模式使用。')
     return user
+
+
+# User-selected copies only. The optional MCP runtime is a separate environment;
+# keep these suffixes in sync with ocv_mcp.adapter.UPLOAD_EXTENSIONS.
+_IMPORT_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.wav', '.mp3', '.m4a', '.aac',
+                      '.flac', '.ogg', '.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v',
+                      '.srt', '.ass', '.vtt'}
+_IMPORT_LIMIT = 100 * 1024 * 1024
+_IMPORT_URI = 'ocv://imports/'
+_import_lock = threading.Lock()
+
+
+def _import_owner(request: Request, response: Response) -> str:
+    user = _guard(request)
+    # local_request_boundary rejects non-local origins. A cross-origin HTML form
+    # cannot set this header, including a form posted by another localhost app.
+    if request.method == 'POST' and request.headers.get('x-ocv-import') != '1':
+        raise HTTPException(403, '请从本机 AI 助手页面操作。')
+    owner = str(user['id'])
+    if not re.fullmatch('[0-9]+', owner):
+        raise HTTPException(403, '无法确认当前用户。')
+    response.headers['Cache-Control'] = 'no-store'
+    return owner
+
+
+@contextmanager
+def _import_folder(owner: str, *, create=False):
+    # Only the desktop backend writes this store. Serialize publish/dedup/revoke
+    # independently of MCP process management, never while receiving the request.
+    with _import_lock:
+        try:
+            base = MCP_DIR / 'imports'
+            for folder in (MCP_DIR, base, base / owner):
+                if folder.resolve() != folder:
+                    raise OSError
+                if create:
+                    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if folder.exists():
+                    info = folder.lstat()
+                    if (not stat.S_ISDIR(info.st_mode)
+                            or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                        raise OSError
+            yield base / owner
+        except (OSError, RuntimeError):
+            raise HTTPException(409, '无法访问本机素材副本，请检查存储空间及文件占用情况。') from None
+
+
+def _import_suffix(name):
+    if (not isinstance(name, str) or not 1 <= len(name) <= 255
+            or re.search(r'[<>:"/\\|?*\x00-\x1f\x7f\ud800-\udfff]', name)):
+        return None
+    suffix = Path(name).suffix.lower()
+    return suffix if suffix in _IMPORT_EXTENSIONS else None
+
+
+def _copy_size(path: Path) -> int:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError
+    return info.st_size
+
+
+def _import_records(folder: Path):
+    for metadata in folder.glob('*.json'):
+        if not re.fullmatch('[0-9a-f]{32}', metadata.stem):
+            continue
+        try:
+            if not 0 < _copy_size(metadata) <= 4096:
+                continue
+            record = json.loads(metadata.read_text(encoding='utf-8'))
+            suffix = _import_suffix(record['name'])
+            if (not suffix or not re.fullmatch('[0-9a-f]{64}', record['sha256'])
+                    or type(record['bytes']) is not int or not 0 < record['bytes'] <= _IMPORT_LIMIT):
+                continue
+            media = metadata.with_suffix(suffix)
+            item = {'name': record['name'], 'uri': _IMPORT_URI + metadata.stem, 'bytes': record['bytes']}
+            try:
+                stale = _copy_size(media) != record['bytes']
+            except FileNotFoundError:
+                stale = True
+            if stale:
+                item['stale'] = True  # keep the grant visible so it can be revoked
+            yield item, media, record['sha256']
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            continue  # Neither a broken pair nor unrelated files confer access.
+
+
+def _import_digest(source, destination=None):
+    digest = hashlib.sha256()
+    size = 0
+    while chunk := source.read(1024 * 1024):
+        size += len(chunk)
+        if size > _IMPORT_LIMIT:
+            raise HTTPException(413, '单个素材不能超过 100 MiB。')
+        digest.update(chunk)
+        if destination is not None:
+            destination.write(chunk)
+    if not size:
+        raise HTTPException(400, '不能导入空文件。')
+    return digest.hexdigest(), size
+
+
+def _save_import(owner, file):
+    suffix = _import_suffix(file.filename)
+    if not suffix:
+        raise HTTPException(400, '请选择支持的图片、音频、视频或字幕文件。')
+    with _import_folder(owner, create=True) as folder:
+        ident = secrets.token_hex(16)
+        media = folder / (ident + suffix)
+        metadata = media.with_suffix('.json')
+        pending = media.with_suffix('.tmp')
+        if os.path.lexists(metadata) or os.path.lexists(pending):
+            raise OSError
+        # The JSON sidecar is the commit marker, published last in one rename.
+        output = media.open('xb')
+        published = False
+        try:
+            with output:
+                digest, size = _import_digest(file.file, output)
+            for item, existing, sha in _import_records(folder):
+                if not item.get('stale') and sha == digest and existing.suffix == suffix:
+                    with existing.open('rb') as previous:
+                        if _import_digest(previous) == (digest, size):
+                            return item
+            record = {'name': file.filename, 'bytes': size, 'sha256': digest}
+            with pending.open('x', encoding='utf-8') as handle:
+                json.dump(record, handle, ensure_ascii=False)
+            pending.replace(metadata)
+            published = True
+            return {'name': file.filename, 'uri': _IMPORT_URI + ident, 'bytes': size}
+        finally:
+            if not published:
+                media.unlink(missing_ok=True)
+                pending.unlink(missing_ok=True)
+
+
+class _ImportTooLarge(MultiPartException):
+    pass
+
+
+async def _import_stream(request: Request):
+    # Bound the multipart spool even without Content-Length. Starlette's
+    # max_part_size is for non-file fields; the exact file cap is checked on copy.
+    remaining = _IMPORT_LIMIT + 64 * 1024
+    async for chunk in request.stream():
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise _ImportTooLarge('单个素材不能超过 100 MiB。')
+        yield chunk
+
+
+@router.post('/imports', include_in_schema=False)
+async def add_import(request: Request, response: Response):
+    owner = _import_owner(request, response)
+    if request.headers.get('content-type', '').partition(';')[0].lower() != 'multipart/form-data':
+        raise HTTPException(400, '请一次选择一个素材文件。')
+    try:
+        form = await MultiPartParser(request.headers, _import_stream(request), max_files=1, max_fields=0).parse()
+    except _ImportTooLarge as exc:
+        raise HTTPException(413, exc.message) from None
+    except (MultiPartException, OSError, ValueError, TypeError):
+        raise HTTPException(400, '读取素材失败，请一次选择一个素材文件。') from None
+    try:
+        file = form.get('file')
+        if not file:
+            raise HTTPException(400, '请一次选择一个素材文件。')
+        return await run_in_threadpool(_save_import, owner, file)
+    finally:
+        await form.close()
+
+
+@router.get('/imports', include_in_schema=False)
+def list_imports(request: Request, response: Response):
+    with _import_folder(_import_owner(request, response)) as folder:
+        return {'items': [item for item, _, _ in _import_records(folder)]}
+
+
+@router.post('/imports/revoke', include_in_schema=False)
+def revoke_import(request: Request, response: Response, data: object = Body(None)):
+    owner = _import_owner(request, response)
+    uri = data['uri'] if isinstance(data, dict) and set(data) == {'uri'} else None
+    if not isinstance(uri, str) or not re.fullmatch(_IMPORT_URI + '[0-9a-f]{32}', uri):
+        raise HTTPException(400, '无效的素材引用。')
+    with _import_folder(owner) as folder:
+        result = {'items': []}
+        removed = False
+        for item, media, digest in _import_records(folder):
+            if item['uri'] != uri:
+                result['items'].append(item)
+                continue
+            unchanged = False
+            if not item.get('stale'):
+                with media.open('rb') as handle:
+                    unchanged = _import_digest(handle) == (digest, item['bytes'])
+            # Revoke a stale reference too, without deleting replacement bytes.
+            if unchanged:
+                media.unlink()
+            elif item.get('stale'):
+                result['warning'] = '引用已撤销。副本已丢失或大小有变，未删除其他文件。'
+            else:
+                result['warning'] = '引用已撤销。副本内容有变，已保留变更后的文件。'
+            media.with_suffix('.json').unlink()
+            removed = True
+        if not removed:
+            raise HTTPException(404, '找不到当前用户的素材副本。')
+        return result
 
 
 def _readiness_flag(read):

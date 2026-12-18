@@ -59,8 +59,51 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(data["events"], [])
         self.assertEqual(data["energy_dbfs"], [-100.] * 7)
         self.assertIsNone(data["tempo"])
+        edits = music.analyze_music(self.path, target_s=5.2)["edit_suggestions"]
+        self.assertEqual((edits["status"], edits["candidates"]), ("no_match", []))
         with self.assertRaises(ValueError):
             music.analyze_music(self.path, start_s=6)
+
+    def test_single_splice_preserves_ends_and_counts_overlap_once(self):
+        self.track(65, [(.25 + .5 * i, 110 if i % 4 == 0 else 440, .8) for i in range(130)])
+        original = music.analyze_music(self.path, duration_s=65)
+        self.assertNotIn("edit_suggestions", original)
+        for target in (93, 103, 37.01):
+            with self.subTest(target=target):
+                data = music.analyze_music(self.path, duration_s=65, target_s=target)
+                edits = data.pop("edit_suggestions")
+                self.assertEqual(data, original)
+                self.assertEqual(edits["status"], "audition")
+                self.assertTrue(edits["reaches_file_end"])
+                self.assertIn("试听", edits["note"])
+                self.assertTrue(1 <= len(edits["candidates"]) <= 3)
+                for item in edits["candidates"]:
+                    a, b = item["segments"]
+                    fade = item["crossfade_s"]
+                    self.assertEqual((a["start_s"], b["end_s"]), (0, 65))
+                    self.assertTrue(0 < fade < min(a["end_s"], 65 - b["start_s"]))
+                    self.assertTrue(0 < b["start_s"] < 65 and a["end_s"] < 65)
+                    self.assertAlmostEqual(item["join_s"], a["end_s"] - fade)
+                    self.assertAlmostEqual(a["end_s"] + 65 - b["start_s"] - fade, target)
+                json.dumps(edits, allow_nan=False)
+
+    def test_edit_uses_only_selected_audio_not_a_presumed_file_end(self):
+        self.track(20, [(.25 + .5 * i, 110, .8) for i in range(40)])
+        opts = dict(start_s=3.25, duration_s=12, fps=1)
+        data = music.analyze_music(self.path, target_s=16, **opts)
+        edits = data.pop("edit_suggestions")
+        self.assertEqual(data, music.analyze_music(self.path, **opts))
+        self.assertFalse(edits["reaches_file_end"])
+        self.assertEqual(edits["candidates"][0]["segments"][1]["end_s"], 12)
+        full = music.analyze_music(self.path, target_s=20)["edit_suggestions"]
+        self.assertTrue(full["reaches_file_end"])
+        self.assertEqual((full["status"], full["candidates"]), ("already_fits", []))
+
+    def test_matching_timing_alone_is_not_enough(self):
+        self.track(16, [(.25 + .5 * i, 110 if i < 16 else 1400, .8) for i in range(32)])
+        for target in (24, 8, 18.25, 40):
+            edits = music.analyze_music(self.path, target_s=target)["edit_suggestions"]
+            self.assertEqual((edits["status"], edits["candidates"]), ("no_match", []))
 
     def test_a_steady_note_is_not_a_hit_at_the_cut(self):
         for suffix in (".wav", ".mp3"):
@@ -82,7 +125,8 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(len(result["events"]), 3)
 
     def test_invalid_input(self):
-        for opts in (dict(fps=float("nan")), dict(start_s=-1), dict(duration_s=301)):
+        for opts in (dict(fps=float("nan")), dict(start_s=-1), dict(duration_s=301),
+                     dict(target_s=float("nan")), dict(target_s=0), dict(target_s=601)):
             with self.assertRaises(ValueError):
                 music.analyze_music(self.path, **opts)
         self.path.write_bytes(b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nother.ts\n")

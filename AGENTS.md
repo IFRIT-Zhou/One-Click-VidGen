@@ -4,18 +4,26 @@ OCV is a local Windows workbench that turns a script into a narrated explainer v
 script → TTS voice-over and subtitles → storyboard (static images / motion shots) → image & video generation → export.
 AI agents operate it through a local **MCP server** (stdio). Humans review and approve paid steps.
 
+For “install and make a video”, verify the actual execution PC first (including phone-controlled
+WorkBuddy tasks). A checkout, launcher, or exported MP4 is not proof that this conversation used OCV.
+If OCV is required but unavailable, report the blocker and reconnect before producing; do not silently
+substitute a script or another generator. Preserve the user's script, clarify on-camera vs voice-over,
+and use supplied music or an approved music service, not code composition. Identify OCV's actual
+contribution by task ID or result reference, separately from external edits.
+
 ## Set up (do this, do not skip)
 
 1. Get OCV running: the Windows portable package (Releases page) already contains Python, Node and FFmpeg.
    From source, follow README.md.
-2. Manual use only needs the Launcher. For AI access, run once from the OCV root folder:
+2. Manual use only needs the Launcher. For AI access on Windows, if the connector is missing,
+   run once from the portable OCV root folder (requires the bundled `runtime/python/python.exe`):
 
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File tools\setup_ocv_mcp.ps1
    ```
 
    The last step **registers OCV automatically** with the AI tools found on this computer
-   (Claude Code, Codex, Cursor, Claude Desktop): it adds one MCP server named `ocv`, keeps an existing `ocv`
+   (WorkBuddy, Claude Code, Codex, Cursor, Claude Desktop): it adds one MCP server named `ocv`, keeps an existing `ocv`
    entry unchanged and backs up every file it edits. Pass `-NoRegister` to skip.
 3. Re-register any time (e.g. after installing another AI tool):
 
@@ -25,7 +33,8 @@ AI agents operate it through a local **MCP server** (stdio). Humans review and a
 
    `--dry-run` shows what would change without editing anything.
 4. **Tell the user to open a new conversation** (or restart the AI tool): clients load MCP servers only when a
-   session starts. Then call `ocv_connection` to verify.
+   session starts. Call `ocv_guide(topic="start")` then `ocv_connection` and verify `connected=true`
+   in that conversation. WorkBuddy manual setup: see [README_MCP.md](plugins/codex_bridge/README_MCP.md#workbuddy).
 
 Clients that only accept an MCP URL (e.g. Cindy) cannot be registered automatically: the user copies the URL and
 token from OCV's「AI 助手」page. See plugins/codex_bridge/README_HTTP.md.

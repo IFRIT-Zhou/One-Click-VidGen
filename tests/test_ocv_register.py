@@ -63,6 +63,54 @@ class RegisterTests(unittest.TestCase):
         self.assertEqual(data['other'], 1)
         self.assertIn('ocv', json.loads((desktop_dir / 'claude_desktop_config.json').read_text(encoding='utf-8'))['mcpServers'])
 
+    def test_workbuddy_user_scope_only_and_dry_run(self):
+        # A project's .workbuddy or the CodeBuddy IDE is not the WorkBuddy user profile.
+        (self.home / '.codebuddy').mkdir()
+        project = self.home / '示例 工作区'
+        (project / '.workbuddy').mkdir(parents=True)
+        self.assertEqual(self.status(reg.register_clients(project), 'WorkBuddy'), 'not_installed')
+        config = self.home / '.workbuddy' / 'mcp.json'
+        config.parent.mkdir()
+        self.assertEqual(self.status(reg.register_clients(project, dry_run=True), 'WorkBuddy'), 'would_register')
+        self.assertFalse(config.exists())
+        result = reg.register_clients(project)
+        self.assertEqual(self.status(result, 'WorkBuddy'), 'registered')
+        self.assertIn('ocv_connection', result['next_step'])
+        server = json.loads(config.read_text(encoding='utf-8'))['mcpServers']['ocv']
+        self.assertEqual(server, {'command': result['command'], 'args': [str(project / 'plugins/codex_bridge/mcp_server.py'), '--use-app-settings']})
+        self.assertEqual(list((project / '.workbuddy').iterdir()), [])
+        self.assertEqual(list((self.home / '.codebuddy').iterdir()), [])
+
+    def test_workbuddy_backup_merge_and_moved_install(self):
+        config = self.home / '.workbuddy' / 'mcp.json'
+        config.parent.mkdir()
+        original = b'{"mcpServers":{"other":{"command":"keep"}},"option":true}'
+        config.write_bytes(original)
+        args = ['--read-only']
+        result = reg.register_clients(self.home / 'OCV', extra_args=args)
+        row = next(item for item in result['clients'] if item['client'] == 'WorkBuddy')
+        self.assertEqual(Path(row['backup']).read_bytes(), original)
+        saved = config.read_bytes()
+        data = json.loads(saved)
+        self.assertEqual(data['mcpServers']['other'], {'command': 'keep'})
+        self.assertTrue(data['option'])
+        self.assertIn('--read-only', data['mcpServers']['ocv']['args'])
+        self.assertEqual(self.status(reg.register_clients(self.home / 'OCV', extra_args=args), 'WorkBuddy'), 'already_registered')
+        moved = reg.register_clients(self.home / 'new', extra_args=args)
+        self.assertTrue(next(item for item in moved['clients'] if item['client'] == 'WorkBuddy')['unverified'])
+        self.assertNotIn('已登记到', moved['next_step'])
+        self.assertEqual(config.read_bytes(), saved)
+        self.assertEqual(len(list(config.parent.glob('*.ocv-backup-*'))), 1)
+
+    def test_workbuddy_unknown_file_or_custom_entry_never_replaced(self):
+        config = self.home / '.workbuddy' / 'mcp.json'
+        config.parent.mkdir()
+        for raw, status in [('{"mcpServers":[]}', 'skipped'), ('{ /* note */ }', 'skipped'),
+                            ('{"mcpServers":{"ocv":{"url":"http://localhost/"}}}', 'already_registered')]:
+            config.write_text(raw, encoding='utf-8')
+            self.assertEqual(self.status(reg.register_clients(), 'WorkBuddy'), status)
+            self.assertEqual(config.read_text(encoding='utf-8'), raw)
+
     def test_broken_json_is_not_overwritten(self):
         (self.home / '.cursor').mkdir()
         cursor = self.home / '.cursor' / 'mcp.json'

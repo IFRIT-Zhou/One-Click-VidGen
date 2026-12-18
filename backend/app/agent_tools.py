@@ -18,21 +18,23 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
 import time
 import uuid
 import wave
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .auth import require_user
@@ -90,7 +92,7 @@ class TtsRequest(BaseModel):
         description='indextts25/drama3 用本机显卡（不花钱）；qwen 用阿里云（个人 API，计费）；cluster 用 OCV 集群（号池积分，单次最多 20 句）')
     tts_voice_id: str = Field(default='', max_length=180,
                               description='indextts25/drama3 的参考音色：OCV 推荐音色 ocv:…（见 ocv_agent_tts_voices，不填用默认的男中音解说）、'
-                                          '示例音色 voice_01.wav…，或上传回执里的 id 写成 upload:<id>')
+                                          '示例音色 voice_01.wav…，或 ocv_upload 回执的 result.data.asset.id 写成 upload:<id>')
     drama3_reference_text: str = Field(default='', max_length=2000,
                                        description='drama3：参考音频里说的原话（不超过 1500 字节）。不填时 OCV 用本机语音识别自动听写并记住')
     qwen_voice: str = Field(default='', max_length=80, description='qwen 的系统音色名，默认 Elias')
@@ -100,7 +102,7 @@ class TtsRequest(BaseModel):
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
     volume: float = Field(default=1.0, ge=0.1, le=2.0)
     pitch: int = Field(default=0, ge=-12, le=12)
-    emotion: str = Field(default='', max_length=200, description='情绪描述（本机与集群引擎支持）')
+    emotion: str = Field(default='', max_length=200, description='IndexTTS-2.5 使用八维情绪名，集群按渠道支持；Drama 3 不支持情绪向量')
     emotion_weight: float = Field(default=0.65, ge=0, le=1)
     sentence_pause: float = Field(default=0.25, ge=0, le=2, description='句与句之间插入的静音秒数')
 
@@ -110,6 +112,9 @@ class RetakeSentence(BaseModel):
     index: int = Field(ge=1, le=MAX_SENTENCES, strict=True)
     text: str | None = Field(default=None, min_length=1, max_length=MAX_TEXT,
                              description='替换这句的文字（含标点），省略时重录原句')
+    emotion: Literal['happy', 'angry', 'sad', 'afraid', 'disgusted', 'melancholic', 'surprised', 'calm'] | None = Field(
+        default=None, description='仅本机 IndexTTS-2.5：用原音色、原话为单句试另一种情绪，不与改稿合用')
+    emotion_weight: float | None = Field(default=None, ge=0, le=1, description='可随 emotion 指定强度，否则沿用原任务强度')
 
 
 class ResumeRequest(BaseModel):
@@ -127,6 +132,10 @@ class ResumeRequest(BaseModel):
             raise ValueError('补录时至少选择一句')
         if self.retake_sentences and (self.resend_unknown or self.start_generation):
             raise ValueError('本地补录不能同时请求付费重试')
+        for item in self.retake_sentences:
+            if item.emotion is not None or item.emotion_weight is not None:
+                if not item.emotion or item.text is not None or len(self.retake_sentences) != 1:
+                    raise ValueError('情绪试音须指定 emotion，一次只试一条原句，不改文字')
         if self.resend_unknown and self.start_generation:
             raise ValueError('resend_unknown（仅 Qwen）和 start_generation（仅集群）不能同时使用')
         return self
@@ -845,7 +854,9 @@ def _worker(folder: Path, user: int, task_id: str, task: dict, resend_unknown: b
                         _copy_sentence(source / 'audio.wav', work / f'sentence_{index:03d}.wav', old)
                 if _audio_digest(source / 'audio.wav') != plan['original_sha256']:
                     raise ValueError('补录来源音频有变，请核对原任务')
-            files = _synthesize_local(folder, user, task_id, data, chunks, task)
+            # A single take must not change the default delivery of later retakes.
+            delivery = data.model_copy(update=plan['delivery']) if plan.get('delivery') else data
+            files = _synthesize_local(folder, user, task_id, delivery, chunks, task)
             last = read_state(folder).get('last_chunk_at')
             write_state(folder, phase='assembling', resource='cpu', progress='正在拼接配音并计算字幕时间',
                         done_chunks=len(chunks), last_chunk_at=last or time.time())
@@ -947,6 +958,10 @@ def _launch(folder: Path, user: int, task_id: str, resend_unknown: bool = False)
     _start(folder, user, task_id, _claim(user, task_id), resend_unknown=resend_unknown)
 
 
+def _voice_upload_dir(user: int) -> Path:
+    return (WORK_ROOT.parent / 'editor').resolve() / f'user_{user}' / 'uploads'
+
+
 def _precheck(data: TtsRequest, user: int) -> dict | None:
     """Return the checked cluster identity before planning/queueing can race with a login change."""
     if data.engine == 'cluster':
@@ -978,7 +993,18 @@ def _precheck(data: TtsRequest, user: int) -> dict | None:
             if not ready():
                 raise ValueError('本机 Drama 3 组件未安装完整；可改用 indextts25 或其他引擎')
         from .indextts25_local import load_indextts25_config, resolve_voice_reference
-        resolve_voice_reference(load_indextts25_config(), data.tts_voice_id or default_voice(), user_id=user)
+        config = load_indextts25_config()
+        voice_id = (data.tts_voice_id or default_voice()).strip()
+        try:
+            voice = resolve_voice_reference(config, voice_id, user_id=user)
+            if voice_id.startswith('upload:'):
+                expected = _voice_upload_dir(user) / voice_id.removeprefix('upload:').strip()
+                if voice != expected or voice.stat().st_nlink != 1:
+                    raise FileNotFoundError
+        except (OSError, RuntimeError):
+            if voice_id.startswith('upload:'):
+                raise ValueError('找不到当前用户的上传音色，请核对上传回执里的 result.data.asset.id') from None
+            raise
 
 
 def _queued_progress(total):
@@ -1153,8 +1179,12 @@ def _retake(user: int, task_id: str, changes: list[RetakeSentence]) -> dict:
             'drama3_reference_text': state.get('drama3_reference_text_used') or source.drama3_reference_text})
     except (KeyError, ValueError) as exc:
         raise HTTPException(422, str(exc)[:500]) from exc
-    return _new_tts(source, user, selected=sorted(wanted),
-                    retake={'retake_of': task_id, 'original_sha256': result['audio_sha256']})
+    retake = {'retake_of': task_id, 'original_sha256': result['audio_sha256']}
+    if changes[0].emotion is not None:
+        if source.engine != 'indextts25':
+            raise HTTPException(422, '仅本机 IndexTTS-2.5 支持指定情绪；Drama 3 可用原声原话重新试录')
+        retake['delivery'] = changes[0].model_dump(include={'emotion', 'emotion_weight'}, exclude_none=True)
+    return _new_tts(source, user, selected=sorted(wanted), retake=retake)
 
 
 @router.post('/tts/{task_id}/resume')
@@ -1202,8 +1232,54 @@ def tts_resume(task_id: str, request: Request, data: ResumeRequest | None = None
     return {'task_id': task_id, 'status': 'running', 'resume_kind': kind, 'message': message}
 
 
+def _uploaded_voice_page(user: int, upload_id: str, offset: int, limit: int) -> dict:
+    """List actual files without editor.list_uploads' directory creation or database backfill."""
+    from . import db
+
+    suffixes = {'.wav', '.mp3', '.flac'}
+    wanted = upload_id.removeprefix('upload:')
+    if upload_id and (re.search(r'[/\\:\x00-\x1f]', wanted) or Path(wanted).suffix.lower() not in suffixes):
+        raise HTTPException(422, 'upload_id 请填上传回执中的音频 id（WAV/MP3/FLAC），不要填路径或网址。')
+    root = _voice_upload_dir(user)
+    found = []
+    if root.is_dir() and root.resolve() == root:
+        for path in root.iterdir():
+            if (wanted and path.name != wanted) or path.suffix.lower() not in suffixes:
+                continue
+            try:
+                info = path.lstat()
+            except OSError:  # removed during enumeration
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                found.append((info.st_mtime_ns, path.name))
+    # Editor upload ids have random prefixes; use them only to break timestamp ties.
+    found.sort(reverse=True)
+    page = [name for _, name in found[offset:offset + limit]]
+    names = {name: re.sub(r'^[0-9a-f]{10}_', '', name) for name in page}
+    if page and db.db_status()['ready']:
+        # The stored id is sanitized (e.g. a Chinese filename may become <uuid>_asset.wav).
+        # Use only the basename of original_name, matched by owner AND storage path.
+        try:
+            rows = db.list_media_assets(user_id=user, role='editor_upload')
+        except Exception:  # noqa: BLE001 - optional display metadata; keep receipt ids usable
+            rows = []
+        for row in rows:
+            path = PROJECT_ROOT / str(row.get('storage_path') or '')
+            if path.parent == root and path.name in names:
+                display = PureWindowsPath(str(row.get('original_name') or '')).name
+                if display and display != path.name:
+                    names[path.name] = display
+    items = [{'id': f'upload:{name}', 'name': names[name]} for name in page]
+    more = offset + limit < len(found)
+    return {'items': items, 'total': len(found), 'offset': offset, 'limit': limit,
+            'truncated': more, 'next_offset': offset + limit if more else None}
+
+
 @router.get('/voices')
-def voices(request: Request):
+def voices(request: Request,
+           upload_id: Annotated[str, Query(max_length=180, description='按本人 ocv_upload 回执的 result.data.asset.id 精确查找，可带 upload: 前缀')] = '',
+           offset: Annotated[int, Query(ge=0, description='上传音色从第几条开始取，从 0 起，最近上传的在前')] = 0,
+           limit: Annotated[int, Query(ge=1, le=50, description='本页最多返回多少条上传音色')] = 50):
     user = _user(request)
     from .indextts25_local import VOICE_IDS, load_indextts25_config, voice_presets
     from .drama3_local import ready as drama3_ready
@@ -1215,9 +1291,7 @@ def voices(request: Request):
         except (OSError, ValueError, RuntimeError):
             return None
 
-    uploads = WORK_ROOT.parent / 'editor' / f'user_{user}' / 'uploads'
-    uploaded = sorted(p.name for p in uploads.glob('*') if p.suffix.lower() in {'.wav', '.mp3', '.flac'}) \
-        if uploads.is_dir() else []
+    uploaded = _uploaded_voice_page(user, upload_id, offset, limit)
     presets = voice_presets()
     recommended = [{'id': v['id'], 'name': v.get('name', ''), 'gender': v.get('gender', ''),
                     'description': v.get('description', ''), 'default': v['id'] == presets['default']}
@@ -1228,10 +1302,10 @@ def voices(request: Request):
                            'cost': '本机显卡，不计费', 'voice_field': 'tts_voice_id',
                            'recommended': recommended, 'default': default_voice(),
                            'voices': list(VOICE_IDS), 'voices_note': 'voice_01–12 是模型自带示例，没有听感描述，优先用 recommended',
-                           'uploaded': [f'upload:{name}' for name in uploaded[-50:]]},
+                           'uploaded': [item['id'] for item in uploaded['items']], 'uploaded_page': uploaded},
             'drama3': {'component_ready': component_ready(drama3_ready),
                        'cost': '本机显卡，不计费（需已安装 Drama 3 组件）', 'voice_field': 'tts_voice_id',
-                       'voices': '与 indextts25 相同（推荐音色、示例音色与上传音色）',
+                       'voices': '与 indextts25 相同（推荐音色、示例音色与上传音色；上传音色见 engines.indextts25.uploaded_page）',
                        'reference_text': 'drama3_reference_text 填参考音频里说的原话；不填时 OCV 用本机语音识别自动听写，'
                                          '结果在状态的 drama3_reference_text_used 里，同一段音频只识别一次'},
             'qwen': {'cost': '阿里云个人 API，按字数计费', 'voice_field': 'qwen_voice', 'default': DEFAULT_VOICE,
@@ -1243,7 +1317,9 @@ def voices(request: Request):
                         'note': '音色列表用 ocv_cloud_voices 读取，并填写 cluster_voice_type'},
         },
         'component_note': 'component_ready 仅检查本机组件文件，null 表示无法核实。未测试显卡、具体音色或外部服务；不可用时不要擅自改用付费渠道。',
-        'upload_hint': '自己的参考音色先用 ocv_upload 上传（WAV/MP3/FLAC），把上传回执里的 id 写成 upload:<id>（不是原文件名）。',
+        'upload_hint': '自己的参考音色用 ocv_upload 上传（WAV/MP3/FLAC），把上传回执里的 id（result.data.asset.id）直接写成 '
+                       'tts_voice_id="upload:<id>"，无需出现在首页。可用 query.upload_id 精确核对，或按 uploaded_page.next_offset '
+                       '传 query.offset 翻页；同名音色以 items[].id 为准，不能用原文件名代替。',
     }
 
 
@@ -1258,27 +1334,127 @@ class MusicAnalysisRequest(BaseModel):
     start_s: float = Field(default=0, ge=0, le=86400, description='从原音频第几秒开始分析')
     duration_s: float = Field(default=60, ge=0.25, le=300, description='分析秒数，到文件结尾即止。较长音乐请分段分析')
     fps: float = Field(default=30, ge=1, le=120, description='目标剪辑帧率，决定重音对应的帧号')
+    target_s: float | None = Field(default=None, ge=0.25, le=600, description='可选：将本选段剪至几秒，仅建议单次回接或跳剪的试听点，不改音频')
+
+
+class AuditionRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True, allow_inf_nan=False)
+    task_id: str = Field(pattern=r'^tts_[0-9a-f]{16}$', description='本人的本机原配音任务')
+    candidates: list[str] = Field(min_length=1, max_length=2, description='直接从该原版补录同一句的候选任务号，按试听顺序')
+    index: int = Field(ge=1, le=MAX_SENTENCES, description='原句序号，从 1 开始')
+    context_s: float = Field(default=2, ge=0, le=5, description='目标句前后各保留的秒数，0 为单句')
+    music_id: str | None = Field(default=None, max_length=150, pattern=r'^[a-zA-Z0-9_][a-zA-Z0-9._-]*\.[a-zA-Z0-9]+$',
+                                 description='可选，本人已上传的配乐 id；各版从相同位置混入')
+    music_start_s: float = Field(default=0, ge=0, le=86400)
+
+
+def _audition_excerpt(user, task_id, options, baseline):
+    folder = _folder(user, task_id)
+    if folder.resolve() != WORK_ROOT.resolve() / str(user) / 'tools' / 'tts' / task_id:
+        raise ValueError
+    path = folder / 'audio.wav'
+    for item in (path, folder / 'state.json'):
+        if item.resolve(strict=True) != folder.resolve() / item.name or item.stat().st_nlink != 1:
+            raise ValueError
+    state = read_state(folder)
+    result = state['result']
+    rows = result['sentences']
+    if (state['task_id'] != task_id or state['status'] != 'completed' or state['engine'] not in LOCAL_ENGINES
+            or options.index > len(rows) or path.stat().st_size > 256 * 1024 * 1024
+            or result['audio_sha256'] != _audio_digest(path)):
+        raise ValueError
+    if baseline is not None and (
+        state.get('retake_of') != options.task_id or state['engine'] != baseline['engine']
+        or state.get('original_sha256') != baseline['result']['audio_sha256']
+        or [r['index'] for r in rows if r.get('retaken')] != [options.index]
+        or [r['text'] for r in rows] != [r['text'] for r in baseline['result']['sentences']]
+    ):
+        raise HTTPException(422, '请选择从同一原版直接补录、仅重录指定原句且未改文字的版本。')
+    row = rows[options.index - 1]
+    with wave.open(str(path), 'rb') as audio:
+        rate = audio.getframerate()
+        left, right = row['start_frame'], row['end_frame']
+        if (not 8000 <= rate <= 48000 or audio.getsampwidth() != 2 or audio.getnchannels() != 1
+                or not 0 <= left < right <= audio.getnframes() or row['index'] != options.index):
+            raise ValueError
+        pad = round(options.context_s * rate)
+        start, end = max(0, left - pad), min(audio.getnframes(), right + pad)
+        if end - start > 24 * rate:
+            raise HTTPException(422, '每版试听含上下文最多 24 秒，请减小 context_s 或直接下载整段。')
+        audio.setpos(start)
+        pcm = audio.readframes(end - start)
+        if len(pcm) != (end - start) * 2:
+            raise ValueError
+        return state, rate, pcm
+
+
+def _uploaded_music(user: int, audio_id: str):
+    from .editor import EDITOR_DIR, media_kind, upload_path
+    if media_kind(Path(audio_id)) != 'audio':
+        raise HTTPException(422, '请选择已上传的背景音乐文件，不要传视频、图片或字幕。')
+    try:
+        root = EDITOR_DIR.resolve() / f'user_{user}' / 'uploads'
+        source = upload_path(user, audio_id, create=False)
+        if source != root / audio_id or not source.is_file() or source.stat().st_nlink != 1:
+            raise FileNotFoundError
+        return source
+    except (OSError, RuntimeError):
+        raise HTTPException(404, '找不到该音频，请从当前账号的已上传素材中选择背景音乐。') from None
+
+
+@router.post('/tts/audition', response_class=Response)
+def tts_audition(data: AuditionRequest, request: Request):
+    """Render a listening copy only. Never call a voice engine or promote a take."""
+    import numpy as np
+    from .music_analysis import _decode, _RATE
+
+    ids = [data.task_id, *data.candidates]
+    if len(set(ids)) != len(ids) or any(not _TASK_ID.fullmatch(i) for i in ids):
+        raise HTTPException(422, '请选择不同的本机任务号。')
+    user = _user(request)
+    original, clips = None, []
+    try:
+        for task in ids:
+            state, rate, pcm = _audition_excerpt(user, task, data, original)
+            if original is None:
+                original, sample_rate = state, rate
+            elif rate != sample_rate:
+                raise ValueError
+            clips.append(np.frombuffer(pcm, dtype='<i2'))
+    except (KeyError, IndexError, TypeError, OSError, RuntimeError, ValueError, EOFError, wave.Error):
+        raise HTTPException(422, '请核对本人已完成的本机配音、句子序号、音频文件及逐句采样点。') from None
+    music = None
+    if data.music_id:
+        source = _uploaded_music(user, data.music_id)
+        length = max(map(len, clips))
+        try:
+            background = _decode(source, data.music_start_s, length / sample_rate)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if len(background) + 1 < length * _RATE / sample_rate:
+            raise HTTPException(422, '配乐剩余时长不足，请调整音乐起点。')
+        music = np.interp(np.arange(length) * _RATE / sample_rate, np.arange(len(background)), background)
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as out:
+        out.setparams((1, 2, sample_rate, 0, 'NONE', 'not compressed'))
+        for i, clip in enumerate(clips):
+            if i:
+                out.writeframes(b'\0\0' * round(.75 * sample_rate))
+            if music is not None:
+                clip = np.clip(.83 * clip + 4096 * music[:len(clip)], -32768, 32767).astype('<i2')
+            out.writeframes(clip.tobytes())
+    return Response(content=buf.getvalue(), media_type='audio/wav', headers={'Cache-Control': 'no-store'})
 
 
 @router.post('/music/analyze')
 def music_analyze(data: MusicAnalysisRequest, request: Request):
-    from .editor import EDITOR_DIR, media_kind, upload_path
     from .music_analysis import analyze_music
-
-    user = _user(request)
-    if media_kind(Path(data.audio_id)) != 'audio':
-        raise HTTPException(422, '请选择已上传的背景音乐文件，不要传视频、图片或字幕。')
-    try:
-        root = EDITOR_DIR.resolve() / f'user_{user}' / 'uploads'
-        source = upload_path(user, data.audio_id, create=False)
-        if source != root / data.audio_id or not source.is_file() or source.stat().st_nlink != 1:
-            raise FileNotFoundError
-    except (OSError, RuntimeError):
-        raise HTTPException(404, '找不到该音频，请从当前账号的已上传素材中选择背景音乐。') from None
+    source = _uploaded_music(_user(request), data.audio_id)
     if not _MUSIC_LOCK.acquire(blocking=False):
         raise HTTPException(429, '本机正在分析另一段音乐，请稍后再试。')
     try:
-        return analyze_music(source, start_s=data.start_s, duration_s=data.duration_s, fps=data.fps)
+        return analyze_music(source, start_s=data.start_s, duration_s=data.duration_s, fps=data.fps,
+                             target_s=data.target_s)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     finally:

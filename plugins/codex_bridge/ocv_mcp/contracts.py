@@ -94,7 +94,7 @@ def bind(document):
                     unavailable.append(op.name)
                     continue
                 properties['audio_path'] = {'type': 'string', 'minLength': 1,
-                    'description': '仅本地 Tela 对口型：配音绝对路径或本人 ocv://assets/ URI，1–14 秒。与 local_path 同级，省略 form.duration。'}
+                    'description': '仅本地 Tela 对口型：配音绝对路径或本人 ocv://assets/、ocv://imports/ URI，1–14 秒。与 local_path 同级，省略 form.duration。'}
             binary = [k for k, v in form.get('properties', {}).items() if v.get('format') == 'binary']
             if binary != ['file']:
                 unavailable.append(op.name)
@@ -108,7 +108,7 @@ def bind(document):
                     required.append('form')
             properties['local_path'] = {'type': 'string', 'minLength': 1,
                                         'description': 'OCV 所在电脑上、授权上传目录中的文件绝对路径；'
-                                                       '或之前通过 MCP 下载得到的素材 uri（ocv://assets/<asset_id>，只限本人）。'}
+                                                       '或本人在 AI 助手里选择的 ocv://imports/ 引用、之前通过 MCP 下载得到的素材 uri（ocv://assets/<asset_id>，只限本人）。'}
             required.append('local_path')
         elif content:
             if 'application/json' not in content:

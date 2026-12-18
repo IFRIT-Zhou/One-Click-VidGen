@@ -27,6 +27,29 @@ class AiGuideTests(unittest.TestCase):
         self.assertIn('ocv_guide', BOOTSTRAP)
         self.assertIn('文档版本：' + discovery()['guide_version'], document['content'])
 
+    def test_directing_is_discoverable_without_assuming_copywriting_or_a_project(self):
+        start = read_guide()['content']
+        self.assertLess(start.index('选镜'), start.index('只取素材'))
+        for entry in (BOOTSTRAP, start, read_guide('assets')['content']):
+            self.assertIn('creation', entry)
+            self.assertRegex(entry, r'不代写|不主动拟|不主动写改')
+        assets = read_guide('assets')['content']
+        for term in ('最新生成不等于已采用', '不用 Vibe 或代码编曲', 'ocv_agent_tts_audition',
+                     'uploaded_page.next_offset', 'query.upload_id', 'edit_suggestions', 'target_s'):
+            self.assertIn(term, assets)
+        for term in ('ocv://imports/', 'live_uploads', '本机导入不代表同意发往外部'):
+            self.assertIn(term, read_guide('references')['content'])
+
+    def test_installation_is_not_production_and_talking_heads_are_not_slide_shows(self):
+        for entry in (BOOTSTRAP, read_guide()['content']):
+            for term in ('连通不等于制作', '任务号', '出镜', '画外音', '不擅改成配图轮播',
+                         '不用 Vibe 或代码编曲', '专业音乐服务'):
+                self.assertIn(term, entry)
+        creation = read_guide('creation')['content']
+        for term in ('要不要看见本人', '实拍', '原声', '不强加人物', '样片', '重音和停顿', '听者的反应', '字幕排版'):
+            self.assertIn(term, creation)
+        self.assertIn('允许用代码做剪辑、卡点和混音', read_guide('assets')['content'])
+
     def test_document_names_only_real_operations_or_tools(self):
         names = set(re.findall(r'\bocv_[a-z]+(?:_[a-z]+)*\b', read_guide('all')['content']))
         self.assertFalse(names - (OPERATION_NAMES | MCP_TOOL_NAMES | {'ocv_bridge'}), names)

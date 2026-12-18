@@ -3,8 +3,11 @@
 - uploads from OCV's AI work folder are trusted only inside the signed-in user's own folder;
 - downloads larger than the 8 MB inline preview can be fetched in full over HTTP, own assets only."""
 from pathlib import Path
+import hashlib
+import json
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'plugins/codex_bridge'))
@@ -12,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from starlette.testclient import TestClient  # noqa: E402
 
 from ocv_mcp.adapter import Adapter  # noqa: E402
-from ocv_mcp.server import create_http_app, create_server  # noqa: E402
+from ocv_mcp.server import app_settings, create_http_app, create_server  # noqa: E402
 from test_ocv_mcp import FakeBackend, application_schema  # noqa: E402
 
 TOKEN = 't' * 48
@@ -36,6 +39,105 @@ class ToolFileTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'\x89PNG' + b'0' * size)
         return path
+
+    def test_app_folders_change_without_reconnect_and_do_not_pin_old_grants(self):
+        root = self.folder.resolve()
+        config = root / 'workspace/settings/ocv_mcp_endpoint.json'
+        config.parent.mkdir(parents=True)
+        picture = self.file('selected/frame.png').resolve()
+        cli = self.file('explicit/only.png').resolve()
+        adapter = Adapter(self.adapter.base_url, root / 'live', upload_files=[cli],
+                          app_uploads=lambda: app_settings(root)['upload_roots'],
+                          transport_factory=lambda: self.backend)
+        before = adapter.status()
+        self.assertTrue(before['live_uploads'])
+        self.assertFalse(adapter.upload_preflight(str(picture))['allowed'])
+        config.write_text(json.dumps({'upload_roots': [str(picture.parent)], 'allow_generation': True}))
+        self.assertTrue(adapter.upload_preflight(str(picture))['allowed'])
+        after = adapter.status()
+        self.assertNotEqual(before['upload_policy_fingerprint'], after['upload_policy_fingerprint'])
+        self.assertFalse(after['generation_enabled'])
+        plan = adapter.prepare('ocv_upload', {'local_path': str(picture)}, 'pending_picture')
+        for saved in ('{"upload_roots":[]}', '{'):
+            config.write_text(saved)
+            self.assertFalse(adapter.upload_preflight(str(picture))['allowed'])
+            self.assertTrue(adapter.upload_preflight(str(cli))['allowed'])
+            with self.assertRaisesRegex(ValueError, '授权'):
+                adapter.commit(plan['plan_id'])
+        self.assertFalse(self.backend.calls)
+        self.assertFalse(any(row[1] == '/api/agent/activity' for row in self.backend.bookkeeping))
+
+    def imported(self, stem, ext='.png'):
+        path = self.file('mcp/imports/1/' + stem + ext)
+        data = path.read_bytes()
+        path.with_suffix('.json').write_text(json.dumps({
+            'name': '原素材' + ext, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
+        }), encoding='utf8')
+        return 'ocv://imports/' + stem, path
+
+    def test_only_explicit_local_imports_no_listing_or_cross_login(self):
+        uri, file = self.imported('d' * 32)
+        self.adapter.import_root = self.folder / 'mcp/imports'
+        self.assertFalse(self.adapter.upload_preflight(uri)['allowed'])  # no app settings
+        self.adapter.app_uploads = lambda: [self.folder.resolve()]
+        self.adapter.import_root = self.adapter.import_root.resolve()
+        status = self.adapter.status()
+        self.assertTrue(status['accepts_import_uri'])
+        self.assertNotIn(uri, str(status))
+        self.assertTrue(self.adapter.upload_preflight(uri)['allowed'])
+        for bad in (str(file), uri + '.png', uri + '/../a', uri.upper()):
+            self.assertFalse(self.adapter.upload_preflight(bad)['allowed'])
+        self.backend.user = 2
+        self.assertFalse(self.adapter.upload_preflight(uri)['allowed'])
+        original = self.backend.call
+        self.backend.call = lambda m, p, **kw: (
+            {'auth_mode': 'account', 'user': {'id': 1}} if p == '/api/session' else original(m, p, **kw))
+        self.assertFalse(self.adapter.upload_preflight(uri)['allowed'])
+        self.assertFalse(self.adapter.status()['upload_roots'])
+
+    def test_import_pair_rechecked_at_commit_without_regeneration(self):
+        picture, _ = self.imported('1' * 32)
+        voice, path = self.imported('2' * 32, '.wav')
+        self.adapter.import_root = self.folder / 'mcp/imports'
+        self.adapter.app_uploads = lambda: []
+        self.adapter.allow_generation = True
+        args = {'local_path': picture, 'audio_path': voice,
+                'form': {'backend': 'comfyui', 'profile_id': 'ocv-h3-tela-42', 'prompt': 'h3'}}
+        plan = self.adapter.prepare('ocv_agent_video_create', args, 'import_both')
+        path.write_bytes(b'z' * path.stat().st_size)
+        with self.assertRaisesRegex(ValueError, '副本内容已变化'):
+            self.adapter.commit(plan['plan_id'], confirmed=True)
+        path.with_suffix('.json').unlink()
+        with self.assertRaisesRegex(ValueError, '撤销'):
+            self.adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertTrue(self.adapter.upload_preflight(picture)['allowed'])
+        self.assertFalse(self.adapter.upload_preflight(voice)['allowed'])
+        self.assertFalse(self.backend.calls)
+        self.assertFalse(any(row[1] == '/api/agent/activity' for row in self.backend.bookkeeping))
+
+    def test_revoked_after_reservation_is_local_failure_not_unknown(self):
+        picture, path = self.imported('3' * 32)
+        self.adapter.import_root = self.folder / 'mcp/imports'
+        self.adapter.app_uploads = lambda: []
+        self.adapter.allow_generation = True
+        args = {'local_path': picture, 'form': {'backend': 'api', 'prompt': 'test', 'duration': 5}}
+        plan = self.adapter.prepare('ocv_agent_video_create', args, 'late_revoke')
+        reserve = self.adapter.reserve
+        def revoke(*a):
+            result = reserve(*a)
+            path.with_suffix('.json').unlink()
+            return result
+        self.adapter.reserve = revoke
+        self.adapter.commit(plan['plan_id'], confirmed=True)
+        for _ in range(100):
+            if not self.adapter.receipt(plan['plan_id'])['adapter_request_running']:
+                break
+            time.sleep(.01)
+        self.assertFalse(self.backend.calls)
+        receipt = self.adapter.receipt(plan['plan_id'])
+        self.assertEqual(receipt['status'], 'failed')
+        self.assertIn('未发送文件', str(receipt))
+        self.assertEqual(self.backend.bookkeeping[-1][2]['status'], 'failed')
 
     def test_only_the_current_users_work_folder_is_trusted(self):
         status = self.adapter.status()
@@ -141,6 +243,22 @@ class ToolFileTests(unittest.TestCase):
         page = self.adapter.result(**batch['next_page'])
         self.assertEqual(page['items'][0]['task_id'], ids[len(batch['items'])])
 
+    def test_long_voice_list_keeps_paging_and_direct_lookup(self):
+        items = [{'id': 'voice.wav', 'name': 'test.wav'}]
+        page = dict(items=items, total=51, next_offset=1, truncated=True, offset=0, limit=1)
+        original = self.backend.call
+        def call(method, path, **kwargs):
+            if path == '/api/agent/tools/voices':
+                return {'engines': {'indextts25': {'uploaded_page': page}}, 'other': 'x' * 19000,
+                        'upload_hint': 'query.upload_id'}
+            return original(method, path, **kwargs)
+        self.backend.call = call
+        response = self.adapter.read('ocv_agent_tts_voices', {})
+        meta = response['summary']['uploaded_page']
+        self.assertEqual((meta['total'], meta['next_offset'], meta['truncated']), (51, 1, True))
+        self.assertEqual(response['summary']['upload_hint'], 'query.upload_id')
+        self.assertEqual(self.adapter.result(response['result_id'], meta['items_pointer'])['items'], items)
+
     def test_local_retake_requires_original_timing_and_valid_indices(self):
         adapter = Adapter('http://127.0.0.1:8010', self.folder / 'state', transport_factory=lambda: self.backend,
                           allow_generation=True)
@@ -157,7 +275,8 @@ class ToolFileTests(unittest.TestCase):
         plan = adapter.prepare('ocv_agent_tts_resume', args, 'new_retake')
         self.assertEqual(plan['ai_budget']['estimate'], {})
         self.assertIn('本机补录', plan['cost'])
-        for body in ({'retake_sentences': [{'index': 2}]}, {**args['body'], 'start_generation': True}):
+        for body in ({'retake_sentences': [{'index': 2}]}, {**args['body'], 'start_generation': True},
+                     {'retake_sentences': [{'index': 1, 'emotion': 'calm'}]}):
             with self.assertRaises(ValueError):
                 adapter.prepare('ocv_agent_tts_resume', {**args, 'body': body}, 'bad_retake')
         task['engine'] = 'cluster'

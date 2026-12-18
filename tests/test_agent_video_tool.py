@@ -85,11 +85,15 @@ class Base(unittest.TestCase):
             FakeProvider.webm, FakeProvider.mov = webm.read_bytes(), mov.read_bytes()
 
     def setUp(self):
+        from backend.app import image_studio
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / 'agent_work'
         self.user = 7
         for target, attr, value in ((video, 'WORK_ROOT', self.root),
+                                    (tools, 'WORK_ROOT', self.root),
+                                    (image_studio, 'ROOT', self.root.parent / 'image_studio'),
+                                    (comfy, 'ROOT', self.root.parent / 'comfyui'),
                                     (tools, 'require_user', lambda request: {'id': self.user})):
             p = patch.object(target, attr, value)
             p.start()
@@ -365,6 +369,8 @@ class TelaQueueTests(Base):
             self.entered.set()
             if not self.release.wait(15):
                 raise RuntimeError('test timeout')
+            if kw['should_stop']():
+                raise comfy.ComfyUIStopped('stopped during sampling')
             kw['output_path'].write_bytes(FakeProvider.clip)
         finally:
             self.gate.release()
@@ -407,6 +413,26 @@ class TelaQueueTests(Base):
         self.assertEqual(clip['result']['fps'], 25)
         self.assertEqual(clip['result']['frame_count'], 25)
         self.assertEqual(clip['result']['recommended_trim'], {'start': 0, 'end': 1})
+
+    def test_cancel_running_keeps_slot_until_stopped_and_appends_in_order(self):
+        with patch.object(comfy, 'run_video_profile', side_effect=self.render), \
+                patch.object(comfy, 'cancel_prompt') as cancel_external:
+            ids = [self.enqueue(0).json()['task_id']]
+            try:
+                self.assertTrue(self.entered.wait(3))
+                ids.append(self.enqueue(1).json()['task_id'])
+                self.assertEqual(self.stop(ids[0]).json()['status'], 'cancelling')
+                self.assertTrue(self.current(ids[0])['cancel_requested'])
+                ids.extend(self.enqueue(i).json()['task_id'] for i in (2, 3))
+                self.assertEqual([self.current(i)['queue_position'] for i in ids], [0, 1, 2, 3])
+                self.assertEqual(self.order, ids[:1])
+            finally:
+                self.release.set()
+                self.wait(ids[-1])
+            cancel_external.assert_not_called()
+        self.assertFalse(self.observed_overlap)
+        self.assertEqual(self.order, ids)
+        self.assertEqual([self.current(i)['status'] for i in ids], ['cancelled'] + 3 * ['completed'])
 
     def test_actual_stream_clock_and_trim_do_not_guess_frames(self):
         raw = {'avg_frame_rate': '24/1', 'duration': '6.583333', 'nb_frames': '158'}

@@ -16,7 +16,7 @@ OCV 可做完整视频，也可以只为你的剪辑提供一段配音、一张�
 
 ## 安装与连接
 
-**推荐方式（Claude Code、Codex、Cursor、Claude 桌面版等本机 AI 工具）**：`tools/setup_ocv_mcp.ps1` 最后会自动登记到本机检测到的这些 AI 工具（只新增名为 `ocv` 的一项，已有则保持不变，修改前备份原文件；不想登记时给安装脚本加 `-NoRegister`）。之后新装的 AI 工具，在 OCV「AI 助手」页面点「登记到本机 AI 工具」，或运行 `runtime\ocv_mcp\Scripts\python.exe plugins\codex_bridge\mcp_server.py --register`（加 `--dry-run` 只看不改）。也可以用页面上的复制按钮手动添加。登记后需重新打开对话。AI 用到 OCV 时自己运行连接程序（stdio），对话结束即关闭，不在后台常驻；OCV 没开时 AI 可调用 `ocv_start_app` 把它启动（隐藏窗口，与启动脚本相同，不会关闭或重启已运行的 OCV）。配置里的 `--use-app-settings` 让生成权限和上传文件夹沿用「AI 助手」页面的设置，与网址入口共用。
+**推荐方式（WorkBuddy、Claude Code、Codex、Cursor、Claude 桌面版等本机 AI 工具）**：`tools/setup_ocv_mcp.ps1` 最后会自动登记到本机检测到的这些 AI 工具（只新增名为 `ocv` 的一项，已有则保持不变，修改前备份原文件；不想登记时给安装脚本加 `-NoRegister`）。之后新装的 AI 工具，在 OCV「AI 助手」页面点「登记到本机 AI 工具」，或运行 `runtime\ocv_mcp\Scripts\python.exe plugins\codex_bridge\mcp_server.py --register`（加 `--dry-run` 只看不改）。也可以用页面上的复制按钮手动添加。登记后需重新打开对话。AI 用到 OCV 时自己运行连接程序（stdio），对话结束即关闭，不在后台常驻；OCV 没开时 AI 可调用 `ocv_start_app` 把它启动（隐藏窗口，与启动脚本相同，不会关闭或重启已运行的 OCV）。配置里的 `--use-app-settings` 让生成权限和上传文件夹沿用「AI 助手」页面的设置，与网址入口共用。
 
 **网址入口（Cindy 等只支持填网址的 AI）**：见 README_HTTP.md，入口需要先开着（可随 OCV 自动开启）。
 
@@ -29,14 +29,24 @@ OCV 可做完整视频，也可以只为你的剪辑提供一段配音、一张�
 在 OCV 根目录运行：
 
 ```powershell
-& .\tools\setup_ocv_mcp.ps1 -AllowGeneration
+& .\tools\setup_ocv_mcp.ps1
 ```
 
-安装使用独立的 `runtime/ocv_mcp` 环境，不改变 OCV 原有 Python 依赖。生成的 `runtime/ocv_mcp/client-config.json` 包含本机绝对路径，供支持本地 stdio MCP 的客户端导入。不同客户端配置界面可能不同；此脚本不会改它们的设置。
+上述命令用于带有便携 Python 的 Windows 整合包，使用独立的 `runtime/ocv_mcp` 环境。生成的 `runtime/ocv_mcp/client-config.json` 包含本机绝对路径，供支持本地 stdio MCP 的客户端导入。默认会登记到已检测到的工具；只想手动导入请加 `-NoRegister`。
 
-仅查看、不修改项目：安装时加 `-ReadOnly`。默认允许普通编辑，但生成和删除默认关闭；`-AllowGeneration` 开放生成提交，`-AllowDelete` 另行开放删除。客户端应保留工具审批，`confirmed=true` 只是程序检查，不能证明人类已授权。
+### WorkBuddy
 
-需要上传图片、音频、视频或字幕时，只授权专用素材目录（文案通过创建/编辑操作传入）：
+在实际执行任务的电脑上打开过 WorkBuddy 后再登记；手机遥控不需要给手机安装 OCV。登记只识别用户级 `~/.workbuddy/mcp.json` 所在目录，不改项目配置。出现路径不符、未检测到或配置无法解析时，用「AI 助手 → 本机直连 → 手动配置」复制 JSON，在电脑端「插件 → MCP 服务器 → 配置 MCP」中只合并 `mcpServers.ocv`，保留其他条目。确认启用后新开任务发检查指令。见 [WorkBuddy 官方说明](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/MCP-Guide)。
+
+只读检查不等于实际制作。用户要求 OCV 制作时，没连上先停下解决连接；不要擅自改为其他出图服务或脚本代做。交付时说明各环节来源，OCV 任务可用原任务号、结果引用与「AI 助手 → AI 操作记录」核对。只检查连接不会留下提交记录，操作记录也不表示生成成功。
+
+### 权限与素材
+
+仅查看、不修改项目：安装时加 `-ReadOnly`。默认允许普通编辑，生成沿用「AI 助手」设置，删除默认关闭；`-AllowGeneration` 显式开放生成提交，`-AllowDelete` 另行开放删除。客户端应保留工具审批，`confirmed=true` 只是程序检查，不能证明人类已授权。
+
+只分享几个文件时，在「AI 助手 → AI 权限」选择文件导入，把 `ocv://imports/…` 引用复制给 AI，无需开放整个文件夹。引用对应本机副本，用户撤销后不能继续用它上传；撤销不会删除原件或已上传的素材。导入不代表授权向外部服务发送。
+
+使用页面设置的新版连接，`ocv_connection` 的 `live_uploads` 和 `accepts_import_uri` 分别标识目录自动刷新和导入引用支持。保存文件夹后重新检查即可；改变生成权限或仍在使用旧连接时需要重连。手动用命令行固定授权时，只授权专用素材目录（文案通过创建/编辑操作传入）：
 
 ```powershell
 & .\tools\setup_ocv_mcp.ps1 -AllowGeneration -UploadRoots 'D:\OCV素材'

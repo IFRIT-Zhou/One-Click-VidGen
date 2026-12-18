@@ -8,12 +8,17 @@
 
 ## 给 AI 智能体 / For AI agents
 
+**如果用户说“安装 OCV 并用它做视频”**：先在执行任务的电脑上核实是否已有 OCV。普通用户优先用 Windows 整合包，源码仓库不含便携环境和模型。手机遥控 WorkBuddy 时，软件和连接都在那台电脑上。找到仓库、写好启动脚本、装好依赖都不代表能调用 OCV。
+
+在当前对话实际调用 `ocv_guide(topic="start")` 和 `ocv_connection`，确认 `connected=true` 再核对所需工具。没连通就说明卡在哪一步，先解决连接；未经同意不改用别的工具代做。口播按原稿，先分清人物出镜或画外音，不擅自改成配图轮播。配乐用用户的音乐或经授权的专业音乐服务，不用代码编曲。交付时分别说明 OCV 实际做了什么（附任务号或结果引用）、哪些是外部剪辑。
+
 OCV 提供本地 MCP 服务。Claude Code、Codex、Cursor 等智能体可以只取一段配音、一张透明 PNG、一段图生视频或原声对口型素材，无需建项目；也可以在工作台从文案做完整视频、接着改已有作品。见 [AI 创作与操作指南](plugins/codex_bridge/AI_GUIDE.md)。
 便携版手动制作直接打开 Launcher，无需安装 MCP。需要接入 AI 时，打开左侧「AI 助手」：
 
-1. Codex、Claude Code、Claude 桌面版和 Cursor 选「本机直连」，不需要开启网址入口。Cindy 等客户端选[网址连接](plugins/codex_bridge/README_HTTP.md)。如果缺少连接组件，按页面提示安装并刷新。
+1. WorkBuddy、Codex、Claude Code、Claude 桌面版和 Cursor 选「本机直连 → 登记到本机 AI 工具」，不需要开启网址入口。未检测到 WorkBuddy 时，可按[手动连接步骤](plugins/codex_bridge/README_MCP.md#workbuddy)操作。Cindy 等客户端选[网址连接](plugins/codex_bridge/README_HTTP.md)。如果缺少连接组件，按页面提示安装并刷新。
 2. 点「复制检查指令」，在 AI 工具里新开对话，粘贴并发送。登记过不代表当前对话已经连通。
 3. 从「接上后，试着这样说」里复制示例，换成自己的需求。检查连接不用开放生成；实际制作前按需设置「AI 权限」和「AI 预算」。详见 [AGENTS.md](./AGENTS.md)。
+4. 交片后在「AI 助手 → AI 制作回执」按编号核对。比如 OCV 生成了配音、你的 AI 自己剪辑并导出，两边会分开列。外部工作由 AI 自述；未提供回执时可看最近的制作记录，不能把多次任务当作一部作品。没记录时，请 AI 出示任务号，不要重新生成来补证明。
 
 OCV's local MCP server provides standalone voice-over, images, image-to-video and lip sync as well as full video projects. Run the setup once and it registers
 itself with the AI tools installed on the machine — see [AGENTS.md](./AGENTS.md).

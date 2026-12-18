@@ -1,5 +1,6 @@
 """OCV MCP 入口开关：隔离的临时目录 + 假的 mcp_server.py（只监听端口），不启动真实 MCP、不连 OCV。"""
 from pathlib import Path
+import json
 import socket
 import sys
 import tempfile
@@ -14,7 +15,7 @@ from backend.app import ocv_mcp_endpoint as ep
 
 FAKE = '''import argparse, socket, time
 p = argparse.ArgumentParser(); p.add_argument('--transport'); p.add_argument('--http-port', type=int)
-p.add_argument('--http-token-file'); p.add_argument('--state-dir'); p.add_argument('--allow-generation', action='store_true'); p.add_argument('--allow-upload-root', action='append'); p.add_argument('--exit-with-ocv', action='store_true')
+p.add_argument('--http-token-file'); p.add_argument('--state-dir'); p.add_argument('--allow-generation', action='store_true'); p.add_argument('--use-app-uploads', action='store_true'); p.add_argument('--exit-with-ocv', action='store_true')
 a = p.parse_args(); s = socket.socket(); s.bind(('127.0.0.1', a.http_port)); s.listen(); time.sleep(120)
 '''
 
@@ -95,7 +96,28 @@ class EndpointTests(unittest.TestCase):
         import psutil
         entry = next(e for e in ep._entries() if e['port'] == self.port)
         cmd = psutil.Process(entry['pid']).cmdline()
-        self.assertEqual(cmd[cmd.index('--allow-upload-root') + 1], str(folder.resolve()))
+        self.assertIn('--use-app-uploads', cmd)
+        self.assertTrue(entry['live_uploads'])
+        self.assertNotIn('--allow-upload-root', cmd)
+        self.assertNotIn(str(folder.resolve()), cmd)
+
+    def test_missing_saved_folder_does_not_hide_other_grants_or_reset_settings(self):
+        url = '/api/ocv-mcp-endpoint'
+        available, offline = ep.ROOT / 'refs', ep.ROOT / 'removable'
+        available.mkdir()
+        offline.mkdir()
+        settings = {'auto_start': True, 'port': self.port, 'allow_generation': True,
+                    'upload_roots': [str(available.resolve()), str(offline.resolve())]}
+        self.assertEqual(self.client.put(url, json=settings).status_code, 200)
+        offline.rmdir()
+        self.assertEqual(self.client.get(url).json()['settings'], settings)
+        # Showing a disconnected drive is not permission to save it again.
+        self.assertEqual(self.client.put(url, json=settings).status_code, 422)
+        self.assertEqual(ep._settings(), settings)
+        cleared = {**settings, 'upload_roots': []}
+        self.assertEqual(self.client.put(url, json=cleared).json()['settings'], cleared)
+        offline.mkdir()
+        self.assertEqual(self.client.get(url).json()['settings'], cleared)
 
     def test_retired_login_option_is_tolerated_and_local_config_offered(self):
         ep.SETTINGS.write_text('{"port": %d, "allow_generation": true, "start_at_login": true}' % self.port, encoding='utf-8')
@@ -106,6 +128,8 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(local['args'][-1], '--use-app-settings')
         self.assertIn('claude mcp add', local['claude_code'])
         self.assertIn('[mcp_servers.ocv]', local['codex'])
+        self.assertEqual(json.loads(local['json']), {'mcpServers': {'ocv': {
+            'command': str(ep.PYTHON), 'args': [str(ep.SERVER), '--use-app-settings']}}})
 
     def test_entry_is_told_to_close_with_ocv(self):
         ep._save({'auto_start': False, 'port': self.port, 'allow_generation': False})

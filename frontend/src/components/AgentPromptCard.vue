@@ -3,14 +3,15 @@ import { computed, ref } from 'vue'
 
 const props = defineProps({ check: Boolean, web: Boolean, busy: Boolean, feedback: Object })
 const emit = defineEmits(['copy', 'clear'])
-const checkText = '请只读检查当前对话能否使用 OCV。先调用 ocv_guide(topic="start")，再实际调用 ocv_connection。用中文简短告诉我是否连通、能做什么、能否提交生成、是否设置了素材上传范围。不要展示路径或凭据，也不要把接口可用当成模型已就绪。只检查连接，不要打开浏览器、引导配置或索取密钥。如果没有工具或调用失败，请直说卡在哪一步，不要猜。不要上传、改动、生成或付费。'
+const checkText = '请只读检查本次对话的 OCV 工具。先调用 ocv_guide(topic="start")，再实际调用 ocv_connection。仅当返回 connected=true 才说连通。简报 entry_points 中配音和视频的 check 操作名、各自能否提交生成及是否设置上传范围。缺项说未查到；无工具或失败就说明卡在哪步并停下，不猜测。不要展示路径或凭据，接口可用不等于模型就绪。只检查连接，不要打开浏览器、引导配置或索取密钥。不要上传、改动、生成或付费。'
 const examples = [
   ['补一段配音', '请用 OCV 为这句话配一段自然、轻快的旁白：“雨停了，为什么树下还在下雨？”只要音频和每句话的起止时间，不用建项目。请给我推荐两个可用音色。'],
   ['做透明图标', '请用 OCV 做一枚蓝色水滴图标，圆润、无文字，给我透明背景的 PNG。交付前检查背景是否真的透明。我自己剪辑，不用做整片。'],
   ['插入短动画', '我已经剪好视频，只缺一段 6 秒的实验演示动画：一滴蓝墨水在清水中缓慢散开。请用 OCV 补这个片段，右侧留白方便我加数据。缺参考图就先说怎么准备。'],
   ['让人物开口', '请用 OCV 把我提供的人物图和配音做成自然说话的短视频，口型跟随配音，保留原声，不加字幕。如果还缺文件或本机条件不满足，先告诉我。'],
-  ['AI 自己剪辑', '帮我做一分钟科普视频，讲清楚“为什么下雨后会有彩虹”。你负责剪辑，按需要用 OCV 生成旁白、插画或演示片段。不要做成 PPT，先给我看你的制作思路。'],
-  ['OCV 做整片', '请用 OCV 从文案、配音、字幕、分镜到导出做一条 1 分钟的科普视频，主题是“为什么天空是蓝色的”。先给我看开头和分镜思路，等我确认再逐步制作。'],
+  ['按原稿做口播', '请用 OCV 按我的原稿做口播视频，不改稿。先读 ocv_guide(topic="start")，再实际调用 ocv_connection，没连上就停下告诉我。连上后查可用的配音和视频工具，先确认我想出镜还是只用旁白。出镜优先用实拍，或用我授权的人物图和原声做对口型。先给一小段样片的制作方案，不擅自改成配图轮播。用我提供的音乐，没有就先不配，不用代码编曲。'],
+  ['AI 自己剪辑', '我想做一分钟科普视频，讲清楚“为什么下雨后会有彩虹”。我来写解说词，你负责剪辑。先说说哪几秒适合用 OCV 做演示、哪里用实拍或代码动画更好，暂时不用写稿。'],
+  ['OCV 做整片', '请按我的原稿，用 OCV 做一条 1 分钟的科普视频，包括配音、字幕、分镜和导出。没收到原稿就先问我要。先给我看开头的画面和分镜思路，等我确认再逐步制作。'],
   ['继续已有项目', '请帮我继续 OCV 里已有的视频项目。先问我项目名称或编号，确认是哪一个，再只读检查进度、哪些结果能复用、下一步做什么。不要重做已完成的部分。'],
 ]
 const selected = ref(0)
@@ -23,13 +24,13 @@ const feedback = computed(() => props.feedback?.text === prompt.value ? props.fe
   <article class="agent-prompts" :class="check ? 'agent-check' : 'agent-examples'">
     <template v-if="check">
       <h2><span class="step">02</span>检查连接</h2>
-      <p>在{{ web ? ' Cindy 等客户端' : '刚接入的 AI 工具' }}里<strong>新开一个对话</strong>，把检查指令发给它。</p>
+      <p>在{{ web ? ' Cindy 等客户端' : '刚接入的 AI 工具' }}里<strong>新开一个对话或任务</strong>，把检查指令发给它。</p>
       <div class="prompt-row">
         <button type="button" class="copy-prompt" :disabled="busy" @click="emit('copy', prompt)">复制检查指令</button>
         <span class="hint">只检查连接和权限，不打开设置或提交生成</span>
       </div>
       <details v-if="!feedback?.failed"><summary>查看检查指令</summary><p class="manual-copy">{{ prompt }}</p></details>
-      <p class="result-tip">AI 回复已连通并说出当前权限，就接好了。不能生成？先看下方「AI 权限」。</p>
+      <p class="result-tip">看这次对话有没有实际调用 <code>ocv_connection</code>，再看返回的配音、视频入口和权限。安装成功或导出视频都不能证明调用过 OCV。不能生成？先看下方「AI 权限」。</p>
       <details class="service-help">
         <summary>接好后还要填 API Key 吗？</summary>
         <p>不必全填。本机配音和本地 Tela 不需要个人 API Key。只有这次要用的个人接口还没配、也没登录云端时，AI 才会帮你在浏览器打开对应设置页。<strong>密钥只填在 OCV，不要发到聊天里。</strong></p>
@@ -40,6 +41,7 @@ const feedback = computed(() => props.feedback?.text === prompt.value ? props.fe
     </template>
     <template v-else>
       <h2><span class="step">03</span>接上后，试着这样说</h2>
+      <p>建议自己写稿或录下想说的话，让 AI 帮你选镜头、做素材。想让它写稿或润色时，直接告诉它就好。</p>
       <div class="example-list" role="group" aria-label="选择一个任务示例">
         <button v-for="([title], index) in examples" :key="title" type="button" :aria-pressed="index === selected"
                 @click="selected = index; emit('clear')">{{ title }}</button>
@@ -57,7 +59,7 @@ const feedback = computed(() => props.feedback?.text === prompt.value ? props.fe
     <details v-if="check">
       <summary>AI 说找不到 OCV，怎么办？</summary>
       <p v-if="web">保持 OCV 开着，确认网址入口正在运行。核对客户端设置里的地址、端口及请求头，再重新连接。</p>
-      <p v-else>先确认你的 AI 工具在登记结果中。完全退出并重新打开它，在工具设置中启用 ocv，再开一个新对话。</p>
+      <p v-else>确认你的 AI 工具已登记或手动添加。WorkBuddy 请在电脑端「插件 → MCP 服务器」查看 ocv 的状态。启用后新开任务，仍找不到就重启 AI 工具再试。</p>
       <p>有工具但连接失败？确认已打开 OCV，并在「插件与设置」中启用了 AI 制作桥。普通网页聊天如果不支持本机工具，仅粘贴指令无法接入。</p>
     </details>
     <p v-else class="hint">复制后在 AI 对话里换成你的需求。只缺素材就不用建项目；涉及费用时，先看方案和用量再决定。</p>

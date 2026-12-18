@@ -2,26 +2,32 @@
 import { computed, onMounted, ref } from 'vue'
 import { requestJSON } from '../api'
 import AgentPromptCard from './AgentPromptCard.vue'
+import AgentProductionReceipt from './AgentProductionReceipt.vue'
 
-defineProps({ onboarding: Boolean })
+const props = defineProps({ onboarding: Boolean })
 const endpoint = '/api/ocv-mcp-endpoint'
 const state = ref(null), draft = ref({}), rootsText = ref('')
 const busy = ref(''), message = ref(''), error = ref(''), manualCopy = ref('')
 const promptFeedback = ref(null), permissionsSaved = ref(false)
-const web = ref(false), registered = ref(null), restartNeeded = ref(false)
+const web = ref(false), registered = ref(null), legacyRootsChanged = ref(false)
 const running = computed(() => !!state.value?.running)
 const otherEntries = computed(() => (state.value?.entries || []).filter(e => e.port !== state.value?.settings?.port))
 const current = computed(() => (state.value?.entries || []).find(e => e.port === state.value?.settings?.port))
 const local = computed(() => state.value?.local_client)
 const locked = computed(() => !state.value?.local_mode || !state.value?.installed)
+const canImport = computed(() => props.onboarding && !locked.value && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname))
+const picker = ref(null), pending = ref([]), imports = ref([]), batchUris = ref(new Set())
+const batch = computed(() => imports.value.filter(item => !item.stale && batchUris.value.has(item.uri)))
+const importNotice = ref(null)
 const settings = computed(() => ({ ...draft.value, upload_roots: rootsText.value.split('\n').map(s => s.trim()).filter(Boolean) }))
 const dirty = computed(() => state.value && JSON.stringify(settings.value) !== JSON.stringify(state.value.settings))
 const blocked = computed(() => locked.value || !!busy.value || dirty.value)
-const changedPermissions = computed(() => state.value && (draft.value.allow_generation !== state.value.settings.allow_generation ||
-  JSON.stringify(settings.value.upload_roots) !== JSON.stringify(state.value.settings.upload_roots)))
+const changedGeneration = computed(() => state.value && draft.value.allow_generation !== state.value.settings.allow_generation)
+const changedRoots = computed(() => state.value && JSON.stringify(settings.value.upload_roots) !== JSON.stringify(state.value.settings.upload_roots))
+const changedPermissions = computed(() => changedGeneration.value || changedRoots.value)
 const changedWeb = computed(() => state.value && (draft.value.auto_start !== state.value.settings.auto_start || draft.value.port !== state.value.settings.port))
 const saveLabel = computed(() => changedWeb.value ? (changedPermissions.value ? '保存权限和网址设置' : '保存网址设置') : '保存权限')
-const needsRestart = computed(() => running.value && (restartNeeded.value ||
+const needsRestart = computed(() => running.value && (legacyRootsChanged.value ||
   (current.value && current.value.allow_generation !== state.value.settings.allow_generation)))
 const setupCommand = computed(() => 'powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\\setup_ocv_mcp.ps1' + (web.value ? ' -NoRegister' : ''))
 const statusText = { registered: '已登记', already_registered: '已登记过', not_installed: '未检测到', skipped: '已跳过', failed: '登记失败' }
@@ -36,6 +42,7 @@ function resetFeedback() {
   message.value = ''; error.value = ''; manualCopy.value = ''
   promptFeedback.value = null
   permissionsSaved.value = false
+  importNotice.value = null
 }
 function chooseRoute(byUrl) {
   web.value = byUrl
@@ -45,25 +52,36 @@ function accept(result) {
   state.value = result
   draft.value = { ...result.settings }
   rootsText.value = (result.settings.upload_roots || []).join('\n')
-  if (!result.running) restartNeeded.value = false
+  if (!result.running || current.value?.live_uploads) legacyRootsChanged.value = false
+  if (!canImport.value) {
+    imports.value = []; pending.value = []; batchUris.value.clear()
+  }
 }
 async function act(kind, fn) {
   if (busy.value) return
   busy.value = kind
   resetFeedback()
-  try { await fn() } catch (e) { error.value = e.message } finally { busy.value = '' }
+  try { await fn() } catch (e) {
+    if (kind === 'imports') importNotice.value = { error: e.message }
+    else error.value = e.message
+  } finally { busy.value = '' }
 }
-const refresh = () => act('read', async () => accept(await requestJSON(endpoint)))
+const refresh = () => act('read', async () => {
+  accept(await requestJSON(endpoint))
+  if (canImport.value) await loadImports()
+})
 const save = () => act('save', async () => {
-  const permissions = changedPermissions.value
+  const generation = changedGeneration.value, roots = changedRoots.value
   if (!Number.isInteger(draft.value.port) || draft.value.port < 1024 || draft.value.port > 65535) {
     error.value = '请在「网址连接」中填写 1024 到 65535 之间的整数端口。'
     return
   }
   accept(await requestJSON(endpoint, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings.value) }))
-  if (permissions && running.value) restartNeeded.value = true
-  permissionsSaved.value = permissions
-  message.value = permissions ? '已保存。请重启 AI 工具或重新连接，再检查实际权限。' : '网址设置已保存。'
+  if (roots && running.value && !current.value?.live_uploads) legacyRootsChanged.value = true
+  permissionsSaved.value = generation || roots
+  if (generation) message.value = '已保存。生成权限变更后，请重新连接 AI 工具或重启工具，再检查实际权限。'
+  else if (roots) message.value = '已保存素材文件夹。新版连接会自动刷新；旧版 AI 工具若未生效，请先重新连接。'
+  else message.value = '网址设置已保存。'
 })
 const start = (restart = false) => act('start', async () => {
   // 若重启的第二步失败，仍显示已停止的真实状态，并允许再次开启。
@@ -81,6 +99,83 @@ const registerClients = () => act('register', async () => {
   registered.value = null
   registered.value = await requestJSON(endpoint + '/register-clients', json())
 })
+
+const importUrl = endpoint + '/imports'
+const importHeaders = { 'X-OCV-Import': '1' }
+const fileTypes = {
+  图片: ['png', 'jpg', 'jpeg', 'webp'],
+  音频: ['wav', 'mp3', 'm4a', 'aac', 'flac', 'ogg'],
+  视频: ['mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v'],
+  字幕: ['srt', 'ass', 'vtt']
+}
+const acceptedFiles = Object.values(fileTypes).flat().map(ext => '.' + ext).join(',')
+const fileType = name => Object.keys(fileTypes).find(type => fileTypes[type].some(ext => name.toLowerCase().endsWith('.' + ext)))
+const fileSize = bytes => bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MiB' : Math.ceil(bytes / 1024) + ' KiB'
+async function loadImports() {
+  try { imports.value = (await requestJSON(importUrl, { cache: 'no-store' })).items }
+  catch (e) {
+    imports.value = []
+    importNotice.value = { error: '未能读取本机副本，请刷新列表。' + e.message }
+  }
+}
+function selectFiles(event) {
+  if (!canImport.value || busy.value || !event.target.files.length) return
+  resetFeedback()
+  pending.value = Array.from(event.target.files)
+  event.target.value = ''
+  batchUris.value.clear()
+}
+const storeFiles = () => act('imports', async () => {
+  if (!canImport.value) return
+  const added = new Map(), failures = []
+  for (const [index, file] of pending.value.entries()) {
+    importNotice.value = { message: '正在存入本机 ' + (index + 1) + ' / ' + pending.value.length + '…' }
+    try {
+      if (!fileType(file.name)) throw Error('不支持这种文件格式。')
+      if (file.size > 100 * 1024 * 1024) throw Error('文件超过 100 MiB。')
+      const body = new FormData()
+      body.append('file', file)
+      const item = await requestJSON(importUrl, { method: 'POST', headers: importHeaders, body })
+      added.set(item.uri, item)
+    } catch (e) { failures.push(file.name + '：' + e.message) }
+  }
+  pending.value = []
+  // 相同内容可能复用已有引用。按引用去重，只合并本次成功存入的文件。
+  imports.value = [...added.values(), ...imports.value.filter(item => !added.has(item.uri))]
+  batchUris.value = new Set(added.keys())
+  importNotice.value = {
+    message: added.size ? '本次已备好 ' + added.size + ' 个本机副本，尚未复制引用。' : '',
+    error: failures.join('；')
+  }
+})
+const revokeImport = item => act('imports', async () => {
+  if (!canImport.value) return
+  const result = await requestJSON(importUrl + '/revoke', {
+    method: 'POST', headers: { ...importHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify({ uri: item.uri })
+  })
+  imports.value = result.items
+  batchUris.value.delete(item.uri)
+  importNotice.value = {
+    message: (result.warning ? '已撤销引用：' : '已撤销引用并删除本机副本：') + item.name,
+    warning: result.warning
+  }
+})
+const copyImports = items => act('imports', async () => {
+  if (!canImport.value || !items.length) return
+  // 文件名可能包含隐私或指令，不放进给 AI 的文本。
+  const lines = items.map(({ name, uri }) => {
+    if (!/^ocv:\/\/imports\/[a-f0-9]{32}$/.test(uri)) throw Error('文件引用无效，请刷新列表。')
+    return (fileType(name) || '素材') + '：' + uri
+  })
+  const text = '以下是本次任务的 OCV 素材引用。发给外部服务、生成或付费前，等我确认。\n' + lines.join('\n')
+  try {
+    await navigator.clipboard.writeText(text)
+    importNotice.value = { message: '已复制 ' + items.length + ' 个引用，请粘贴到当前可信的 AI 对话里。' }
+  } catch {
+    importNotice.value = { error: '复制失败，请勿直接粘贴。手动选中下方内容复制。', manual: text }
+  }
+})
+
 const copyConfig = (text, tip) => act('copy', async () => {
   try { await navigator.clipboard.writeText(text); message.value = tip }
   catch { error.value = '复制失败，请手动选中下方内容复制。'; manualCopy.value = text }
@@ -112,6 +207,7 @@ onMounted(refresh)
       <nav aria-label="AI 助手快捷入口">
           <button type="button" @click="jump('agent-permissions')">AI 权限<template v-if="!locked">{{ state.settings.allow_generation ? ' · 允许生成' : ' · 未开放生成' }}</template></button>
         <button type="button" @click="jump('agent-budget')">AI 预算</button>
+        <button type="button" @click="jump('agent-receipt')">制作回执</button>
         <button type="button" @click="jump('agent-activity')">操作记录</button>
       </nav>
     </header>
@@ -124,7 +220,7 @@ onMounted(refresh)
         </div>
         <div class="route-picker" role="group" aria-label="选择 AI 连接方式">
           <button type="button" :aria-pressed="!web" :disabled="!!busy" @click="chooseRoute(false)">
-            <strong>本机直连</strong><small>Codex、Claude、Cursor</small>
+            <strong>本机直连</strong><small>WorkBuddy、Codex、Claude、Cursor</small>
           </button>
           <button type="button" :aria-pressed="web" :disabled="!!busy" @click="chooseRoute(true)">
             <strong>网址连接</strong><small>Cindy 等{{ running ? ' · 入口已开启' : '' }}</small>
@@ -139,7 +235,7 @@ onMounted(refresh)
             <code>{{ setupCommand }}</code>
           </template>
           <template v-else-if="!web">
-            <p>适用于同一台电脑上的 Codex、Claude Code、Claude 桌面版和 Cursor。<strong>不用开启网址入口。</strong>已接入过？可直接检查连接。</p>
+            <p>适用于同一台电脑上的 WorkBuddy、Codex、Claude Code、Claude 桌面版和 Cursor。<strong>不用开启网址入口。</strong>用手机遥控时，登记到执行任务的电脑上。</p>
             <div>
               <button class="primary register-clients" type="button" :disabled="blocked" @click="registerClients">{{ busy === 'register' ? '正在登记…' : '登记到本机 AI 工具' }}</button>
               <p class="caption">会给检测到的所有上述工具添加 OCV，不覆盖同名配置。{{ state.settings.allow_generation ? '当前已允许 AI 提交生成，可能产生费用。' : '未开放生成时，AI 仍可读取和编辑项目。' }}</p>
@@ -152,15 +248,16 @@ onMounted(refresh)
                   <span v-if="row.reason">（{{ row.reason }}）</span>
                 </li>
               </ul>
-              <p>已登记的工具请新开对话检查。如未检测到，请先安装并打开一次 AI 工具，或在下方手动设置。</p>
+              <p>已登记？在 AI 里新开任务，发送第 2 步的检查指令。没看到你的工具？先打开它再登记，或按下方说明手动添加。</p>
             </div>
             <details v-if="local">
-              <summary>只想连接一个工具？手动配置</summary>
-              <p>只选一项，先检查是否已有 ocv，避免重复添加。Claude Code 在终端执行；Codex 合并到 ~/.codex/config.toml；其他工具合并到 MCP 配置，不要覆盖原文件。</p>
+              <summary>没检测到 WorkBuddy，或只想连接一个工具？手动配置</summary>
+              <p><strong>WorkBuddy：</strong>电脑端打开「插件 → MCP 服务器 → 配置 MCP」，用下方 JSON 添加 <code>ocv</code>。已有其他服务时，只合并 <code>mcpServers</code> 里的 <code>ocv</code> 一项，不要覆盖原文件。保存后确认该服务已启用。</p>
+              <p>只选一项，不重复添加，<strong>不要把配置发到聊天里。</strong>Claude Code 命令在终端执行，Codex 配置合并到 ~/.codex/config.toml。</p>
               <div class="mcp-actions">
                 <button type="button" :disabled="!!busy || !local.claude_code" @click="copyConfig(local.claude_code, '已复制 Claude Code 命令。')">复制 Claude Code 命令</button>
                 <button type="button" :disabled="!!busy || !local.codex" @click="copyConfig(local.codex, '已复制 Codex 配置。')">复制 Codex 配置</button>
-                <button type="button" :disabled="!!busy || !local.json" @click="copyConfig(local.json, '已复制通用配置。')">复制通用配置</button>
+                <button class="copy-mcp-json" type="button" :disabled="!!busy || !local.json" @click="copyConfig(local.json, '已复制 JSON，请合并到 MCP 设置，不要粘贴到聊天里。')">复制 WorkBuddy / 通用 JSON</button>
               </div>
             </details>
           </template>
@@ -220,13 +317,51 @@ onMounted(refresh)
           <strong>允许 AI 提交生成（可能产生费用）</strong>
         </label>
         <p>只检查连接，不用勾选。关闭时仍可读取和编辑，不能提交生成。开启前建议先设好{{ onboarding ? '下方的' : '「AI 助手」页的' }}预算；这里不开放删除。</p>
-        <label class="roots">允许 AI 从哪些文件夹上传素材？
-          <small>可选。每行填一个已存在的文件夹完整路径，最多 8 个。只授权专用素材文件夹，不要填整个磁盘。不填仍可复用 OCV 里已有的素材。</small>
+        <section v-if="canImport" class="file-imports" aria-label="只给这次用的文件">
+          <div class="mcp-row">
+            <strong>只给这次用的文件 <small>可选</small></strong>
+            <button type="button" class="quiet" :disabled="!!busy" @click="act('imports', loadImports)">刷新列表</button>
+          </div>
+          <p>可一起选人物图和配音。只在本机保存所选文件的副本，不授权整个文件夹，也不代表允许发给外部服务。复制引用后，粘贴到当前 AI 对话里。</p>
+          <div class="mcp-actions">
+            <input ref="picker" hidden type="file" multiple :accept="acceptedFiles" :disabled="!!busy" @change="selectFiles">
+            <button type="button" :disabled="!!busy" @click="picker.click()">{{ pending.length ? '重新选择' : '选择本机文件' }}</button>
+            <span>图片、音频、视频或字幕，每个最多 100 MiB。独立视频的图片和配音每个最多 30 MiB。</span>
+          </div>
+          <template v-if="pending.length">
+            <p class="pending">待存入：{{ pending.map(f => f.name + '（' + fileSize(f.size) + '）').join('、') }}</p>
+            <div class="mcp-actions">
+              <button type="button" class="store-files" :disabled="!!busy" @click="storeFiles">确认存入本机（{{ pending.length }}）</button>
+              <button type="button" :disabled="!!busy" @click="pending = []">取消</button>
+            </div>
+          </template>
+          <p v-if="importNotice?.message" class="ok" role="status">{{ importNotice.message }}</p>
+          <p v-if="importNotice?.warning" class="warn" role="alert">{{ importNotice.warning }}</p>
+          <p v-if="importNotice?.error" class="warn" role="alert">{{ importNotice.error }}</p>
+          <pre v-if="importNotice?.manual">{{ importNotice.manual }}</pre>
+          <div v-if="imports.length" class="mcp-row">
+            <strong>本机副本 · {{ imports.length }}</strong>
+            <button v-if="batch.length > 1" type="button" class="copy-batch" :disabled="!!busy" @click="copyImports(batch)">一起复制本次 {{ batch.length }} 个引用</button>
+          </div>
+          <ul v-if="imports.length" class="import-list">
+            <li v-for="item in imports" :key="item.uri" class="mcp-row">
+              <div><small v-if="batchUris.has(item.uri)" class="ok">本次 · </small>{{ item.name }} <small>{{ fileSize(item.bytes) }}</small></div>
+              <div class="mcp-actions">
+                <small v-if="item.stale" class="warn">副本失效，请撤销后重选</small>
+                <button v-else type="button" :disabled="!!busy" @click="copyImports([item])">复制引用</button>
+                <button type="button" :disabled="!!busy" @click="revokeImport(item)">撤销</button>
+              </div>
+            </li>
+          </ul>
+          <small>相同文件会复用引用。引用不会自动过期，用完请撤销。撤销会删除本机副本，不影响原件和已提交的任务或结果。</small>
+        </section>
+        <label class="roots">长期使用：允许 AI 从哪些文件夹上传素材？
+          <small>可选。每行填一个专用素材文件夹的完整路径，最多 8 个。不要填整个磁盘。保存前请移除已失效的路径或重新连接对应磁盘。留空仍可复用 OCV 已有素材。</small>
           <textarea v-model="rootsText" rows="2" :disabled="locked || !!busy" placeholder="例如 D:\视频素材\本期" @input="resetFeedback"></textarea>
         </label>
         <div class="mcp-actions">
           <button type="button" class="primary" :disabled="locked || !!busy || !changedPermissions" @click="save">{{ busy === 'save' ? '保存中…' : changedPermissions ? saveLabel : '保存权限' }}</button>
-          <span>保存后重启 AI 工具；使用网址连接时还需重启入口。</span>
+          <span>使用 OCV 权限设置的新版直连工具、由 OCV 启动的新版网址入口会自动刷新文件夹。修改生成开关后需重新连接 AI 工具，已开启的网址入口需重启。</span>
         </div>
         <p v-if="permissionsSaved" class="ok" role="status">{{ message }}</p>
         <p v-if="error && dirty" class="warn" role="alert">{{ error }}</p>
@@ -234,6 +369,8 @@ onMounted(refresh)
       </template>
       <p v-else>{{ error ? '未能读取权限，请回到上方刷新状态。' : '读取权限中…' }}</p>
     </article>
+
+    <AgentProductionReceipt v-if="onboarding" :busy="!!busy" :feedback="promptFeedback" @copy="copyPrompt" @clear="promptFeedback = null" />
   </section>
 </template>
 
@@ -271,7 +408,12 @@ onMounted(refresh)
 .mcp-entry input[type=number]{width:96px}
 .mcp-entry input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:var(--accent)}
 .mcp-entry label{color:var(--text);font-size:13px}
-.mcp-entry .roots{display:grid;gap:6px;border-top:1px solid var(--edge);padding-top:14px}
+.mcp-entry .roots,.file-imports{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;border-top:1px solid var(--edge);padding-top:14px}
+.file-imports{gap:10px}
+.file-imports .pending{color:var(--text)}
+.file-imports .store-files,.file-imports .copy-batch{color:var(--accent);border-color:var(--accent)}
+.import-list{display:grid;gap:8px;margin:0;padding:12px;border-radius:10px;background:var(--bg);max-height:260px;overflow:auto}
+.import-list li>div:first-child{flex:1 1 210px;min-width:0}
 .roots textarea{width:100%;box-sizing:border-box;font:inherit;resize:vertical;min-height:68px}
 @container (min-width:820px){.mcp-connect.guided{grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);align-items:stretch}}
 @container (max-width:460px){.mcp-entry article{padding:15px}.route-picker button{padding:8px}.mcp-entry .mcp-row{gap:6px}.web-fields .mcp-row{display:grid}}

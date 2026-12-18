@@ -47,6 +47,7 @@ class MusicToolTests(unittest.TestCase):
         self.assertEqual(body['required'], ['audio_id'])
         self.assertFalse(body['additionalProperties'])
         self.assertEqual(body['properties']['duration_s']['maximum'], 300)
+        self.assertIn('target_s', body['properties'])
         self.assertNotIn(OP, bind({'paths': {}})[0])
         for topic in ('start', 'capabilities', 'assets'):
             self.assertIn(OP, read_guide(topic)['content'])
@@ -64,6 +65,13 @@ class MusicToolTests(unittest.TestCase):
         self.assertEqual(result['frame_count'], 12)
         self.assertAlmostEqual(result['events'][0]['time_s'], .25, delta=.03)
         self.assertEqual(result['events'][0]['frame'], 6)
+        self.assertNotIn('edit_suggestions', result)
+        edited = self.client.post(URL, json={'audio_id': asset, 'start_s': .5, 'target_s': 2})
+        self.assertEqual(edited.status_code, 200, edited.text)
+        suggestions = edited.json()['edit_suggestions']
+        self.assertEqual(suggestions['target_s'], 2)
+        self.assertTrue(suggestions['reaches_file_end'])
+        self.assertEqual((suggestions['status'], suggestions['candidates']), ('no_match', []))
         self.assertEqual(editor.upload_path(7, asset).read_bytes(), music.getvalue())
         self.assertNotIn(self.tmp.name, response.text)
 
@@ -92,7 +100,7 @@ class MusicToolTests(unittest.TestCase):
         asset = self.upload()
         with patch.object(music_analysis, 'analyze_music') as analyze:
             for invalid in ({'start_s': -1}, {'duration_s': 0}, {'duration_s': 301}, {'fps': 121},
-                            {'max_events': 8},
+                            {'target_s': .1}, {'target_s': 601}, {'target_s': True}, {'max_events': 8},
                             {'fps': True}, {'local_path': 'a.wav'}):
                 self.assertEqual(self.client.post(URL, json={'audio_id': asset, **invalid}).status_code, 422)
             analyze.assert_not_called()

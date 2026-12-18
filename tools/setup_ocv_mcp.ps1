@@ -14,7 +14,7 @@ $bootstrap = Join-Path $root 'runtime\python\python.exe'
 $environment = Join-Path $root 'runtime\ocv_mcp'
 $python = Join-Path $environment 'Scripts\python.exe'
 $server = Join-Path $root 'plugins\codex_bridge\mcp_server.py'
-if (-not (Test-Path -LiteralPath $bootstrap)) { throw '找不到 OCV 便携 Python。' }
+if (-not (Test-Path -LiteralPath $bootstrap)) { throw '找不到 OCV 便携 Python。此脚本用于 Windows 整合包，单独下载的源码不含便携环境。请确认已解压整合包并在其中运行，或参考 README.md 的源码部署说明。' }
 if (-not (Test-Path -LiteralPath $python)) {
     & $bootstrap -m venv $environment
     if ($LASTEXITCODE -ne 0) { throw 'MCP 独立环境创建失败。' }
@@ -45,11 +45,11 @@ $destination = Join-Path $environment 'client-config.json'
 $config | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $destination -Encoding UTF8
 Write-Output "MCP 独立环境就绪。客户端配置：$destination"
 if (-not $NoRegister) {
-    # Register with installed AI tools (Claude Code / Codex / Cursor / Claude Desktop): only adds an "ocv"
+    # Register with installed AI tools (WorkBuddy / Claude Code / Codex / Cursor / Claude Desktop): only adds an "ocv"
     # entry, keeps an existing one, backs up edited files. Use -NoRegister to skip.
     # Same final arguments as client-config.json, so -ReadOnly etc. are kept in every registration.
     & $python @serverArgs --register
     if ($LASTEXITCODE -ne 0) { Write-Output '部分 AI 工具登记失败，见上方说明；可稍后运行 mcp_server.py --register 重试。' }
 }
 Write-Output '没有启动 OCV、没有修改任何制作项目，也没有提交模型任务。'
-Write-Output '只读检查：使用上述 Python 运行 mcp_server.py --check（先启动 OCV）。'
+Write-Output '启动 OCV 后，mcp_server.py --check 只验证连接组件能否访问 OCV。请在目标 AI 里新开任务，发送「AI 助手」页的检查指令确认实际连接。'

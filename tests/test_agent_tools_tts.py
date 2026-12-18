@@ -2,9 +2,11 @@
 
 The real splitting, Qwen request/download code and cluster job code run; only the network layer
 (requests / cloud client) and the local model process are faked."""
+import asyncio
 import io
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -17,7 +19,7 @@ from unittest.mock import patch
 import wave
 
 import requests
-from fastapi import FastAPI
+from fastapi import FastAPI, UploadFile
 from fastapi.testclient import TestClient
 
 from backend.app import agent_tools as tools
@@ -392,6 +394,59 @@ class ApiTests(unittest.TestCase):
                 self.wait(first)
                 self.wait(second)
 
+    def test_original_and_emotion_takes_with_context_and_optional_music(self):
+        from backend.app import editor
+        url = '/api/agent/tools/tts/audition'
+        commands = []
+        def run(command, task):
+            commands.append(command)
+            work = Path(command[command.index('--chunks-json') + 1]).parent
+            fake_local_synthesis(work)
+            if len(commands) == 2:
+                write_wav(work / 'segments' / 'seg_001.wav', .8)
+
+        with patch.object(tools, '_precheck'), patch.object(tools, '_run_local', side_effect=run):
+            first = self.post(engine='indextts25', text='第一句。第二句。第三句。', tts_voice_id='voice_02.wav').json()['task_id']
+            original = self.wait(first)['result']
+            saved = Path(original['file']).read_bytes()
+            for invalid in ([{'index': 2, 'emotion_weight': .4}],
+                            [{'index': 1, 'emotion': 'calm', 'text': '换词。'}],
+                            [{'index': 1, 'emotion': 'happy'}, {'index': 2}],
+                            [{'index': 2, 'emotion': 'unknown'}]):
+                self.assertEqual(self.resume(first, retake_sentences=invalid).status_code, 422)
+            second = self.resume(first, retake_sentences=[
+                {'index': 2, 'emotion': 'happy', 'emotion_weight': .4}]).json()['task_id']
+            alternative = self.wait(second)['result']
+            self.assertEqual(alternative['duration_delta'], .3)
+            self.assertEqual(commands[1][commands[1].index('--tts-emotion') + 1:], ['happy', '--tts-emotion-weight', '0.4'])
+            self.assertIn('voice_02.wav', commands[1])
+            third = self.resume(first, retake_sentences=[{'index': 2}]).json()['task_id']
+            self.wait(third)
+            changed = self.resume(first, retake_sentences=[{'index': 2, 'text': '换一句。'}]).json()['task_id']
+            self.wait(changed)
+            body = dict(task_id=first, candidates=[second, third], index=2)
+            def listen(**kwargs):
+                return self.client.post(url, json={**body, **kwargs})
+            response = listen()
+            self.assertEqual(response.status_code, 200, response.content[:200])
+            self.assertEqual(response.headers['content-type'], 'audio/wav')
+            with wave.open(io.BytesIO(response.content)) as audio:
+                self.assertEqual(audio.getnframes(), int(7.8 * 24000))
+            for bad in ({'candidates': [changed]}, {'candidates': [second, second]}, {'index': 3}, {'index': 0},
+                        {'music_id': '../bgm.wav'}, {'candidates': [first]}):
+                self.assertEqual(listen(**bad).status_code, 422)
+            with patch.object(editor, 'EDITOR_DIR', self.root / 'editor'):
+                write_wav(editor.user_upload_dir(7) / 'bgm.wav', 4)
+                self.assertEqual(listen(music_id='bgm.wav', music_start_s=3).status_code, 422)
+                mixed = listen(music_id='bgm.wav')
+                self.assertEqual(mixed.status_code, 200, mixed.content[:200])
+                self.assertEqual(len(mixed.content), len(response.content))
+                self.assertNotEqual(mixed.content, response.content)
+            self.assertEqual(len(commands), 4)
+            self.assertEqual(Path(original['file']).read_bytes(), saved)
+            self.user = 8
+            self.assertEqual(listen().status_code, 422)
+
     def test_local_timeline_and_immutable_retake(self):
         batches = []
 
@@ -420,6 +475,7 @@ class ApiTests(unittest.TestCase):
             for bad in [[], [{'index': 4}], [{'index': 1}, {'index': 1}], [{'index': 1, 'text': '改变句数。分成两句。'}]]:
                 self.assertEqual(self.resume(first, retake_sentences=bad).status_code, 422)
             self.assertEqual(self.resume(first, start_generation=True, retake_sentences=[{'index': 2}]).status_code, 422)
+            self.assertEqual(self.resume(first, retake_sentences=[{'index': 2, 'emotion': 'calm'}]).status_code, 422)
             retake = self.resume(first, retake_sentences=[{'index': 2, 'text': '请重新说一遍。'}])
             self.assertEqual(retake.status_code, 200, retake.text)
             second = retake.json()['task_id']
@@ -1076,6 +1132,113 @@ class ApiTests(unittest.TestCase):
         qwen = {v['id']: v for v in body['engines']['qwen']['voices']}
         self.assertIn('新闻主持男声', qwen['Neil']['description'])
         self.assertFalse(qwen['Jennifer']['supports_instructions'])
+
+    def test_uploaded_voices_newest_first_paginated_and_exact_even_beyond_first_page(self):
+        root = self.root / 'editor' / 'user_7' / 'uploads'
+        root.mkdir(parents=True)
+        ids = [f'{i:010x}_sample.wav' for i in range(53)]
+        for i, name in enumerate(ids):
+            path = root / name
+            path.touch()
+            # The smallest ids are newest; equal times must not destabilize the page boundary.
+            stamp = 1700000000 - (49 if i == 50 else i)
+            os.utime(path, (stamp, stamp))
+        (root / 'directory.wav').mkdir()
+        (root / 'music.m4a').touch()
+        url = '/api/agent/tools/voices'
+        with patch('backend.app.db.db_status', return_value={'ready': False}):
+            first = self.client.get(url).json()['engines']['indextts25']
+            page = first['uploaded_page']
+            self.assertEqual((page['total'], page['offset'], page['limit']), (53, 0, 50))
+            self.assertTrue(page['truncated'])
+            self.assertEqual(page['next_offset'], 50)
+            self.assertEqual(first['uploaded'], [item['id'] for item in page['items']])
+            self.assertEqual(page['items'][0], {'id': f'upload:{ids[0]}', 'name': 'sample.wav'})
+            last = self.client.get(url, params={'offset': page['next_offset']}).json()['engines']['indextts25']
+            self.assertCountEqual(first['uploaded'] + last['uploaded'], ['upload:' + name for name in ids])
+            self.assertFalse(last['uploaded_page']['truncated'])
+            self.assertIsNone(last['uploaded_page']['next_offset'])
+            for lookup in (ids[-1], 'upload:' + ids[-1]):
+                result = self.client.get(url, params={'upload_id': lookup}).json()['engines']['indextts25']
+                self.assertEqual(result['uploaded_page']['total'], 1)
+                self.assertEqual(result['uploaded'], ['upload:' + ids[-1]])
+
+    def test_uploaded_voice_uses_receipt_id_for_both_local_engines_and_preserves_owner(self):
+        from backend.app import db, editor, indextts25_local
+
+        project = self.root.resolve()
+        workspace = project / 'workspace'
+        url = '/api/agent/tools/voices'
+        with patch.object(tools, 'WORK_ROOT', workspace / 'agent_work'), patch.object(tools, 'PROJECT_ROOT', project), \
+             patch.object(indextts25_local, 'PROJECT_ROOT', project), patch.object(indextts25_local, 'load_indextts25_config'), \
+             patch.object(editor, 'EDITOR_DIR', workspace / 'editor'), patch.object(editor, 'PROJECT_ROOT', project), \
+             patch.object(editor, 'record_media_asset') as record, patch.object(db, 'db_status', return_value={'ready': True}), \
+             patch.object(db, 'list_media_assets') as assets, patch('backend.app.drama3_local.ready', return_value=True), \
+             patch.object(tools, '_launch') as launch:
+            ids = []
+            for _ in range(2):
+                upload = UploadFile(io.BytesIO(b'fake'), filename=r'C:\private\参考音.mp3')
+                ids.append(asyncio.run(editor.save_upload(self.user, upload))['id'])
+            assets.return_value = [call.kwargs for call in record.call_args_list]
+            response = self.client.get(url)
+            assets.assert_called_once_with(user_id=7, role='editor_upload')
+            self.assertNotIn('private', response.text)
+            self.assertNotIn('user_7', response.text)
+            engines = response.json()['engines']
+            self.assertIn('indextts25.uploaded_page', engines['drama3']['voices'])
+            self.assertCountEqual(engines['indextts25']['uploaded_page']['items'],
+                                  [{'id': 'upload:' + name, 'name': '参考音.mp3'} for name in ids])
+            for engine in ('indextts25', 'drama3'):
+                data = tools.TtsRequest(text='测试。', engine=engine, tts_voice_id='upload:' + ids[0])
+                tools._precheck(data, self.user)
+            self.user = 8
+            other = self.client.get(url, params={'upload_id': ids[0]}).json()['engines']['indextts25']
+            self.assertEqual(other['uploaded'], [])
+            self.assertEqual(other['uploaded_page']['total'], 0)
+            denied = self.post(text='测试。', engine='drama3', tts_voice_id='upload:' + ids[0])
+            self.assertEqual(denied.status_code, 422)
+            self.assertNotIn('user_8', denied.text)
+            self.assertFalse(editor.user_upload_dir(8, create=False).exists())
+            launch.assert_not_called()
+
+    def test_uploaded_voice_query_is_read_only_and_bound_in_mcp_schema(self):
+        from plugins.codex_bridge.ocv_mcp.contracts import bind
+
+        bound, _ = bind(self.client.app.openapi())
+        op, schema = bound['ocv_agent_tts_voices']
+        self.assertEqual((op.method, op.access), ('GET', 'read'))
+        query = schema['properties']['query']['properties']
+        self.assertEqual(query['offset']['minimum'], 0)
+        self.assertEqual((query['limit']['default'], query['limit']['maximum']), (50, 50))
+        self.assertIn('result.data.asset.id', query['upload_id']['description'])
+        for invalid in ({'offset': -1}, {'limit': 0}, {'limit': 51}, {'upload_id': 'upload:'},
+                        {'upload_id': '../other.wav'}, {'upload_id': r'C:\private\other.wav'},
+                        {'upload_id': 'https://invalid/other.wav'}, {'upload_id': 'track.m4a'}):
+            with self.subTest(invalid=invalid):
+                result = self.client.get(op.path, params=invalid)
+                self.assertEqual(result.status_code, 422)
+                self.assertNotIn('private', result.text)
+        self.assertFalse((self.root / 'editor').exists())
+
+    def test_uploaded_voice_missing_metadata_still_lists_ids_and_skips_linked_files(self):
+        root = self.root / 'editor' / 'user_7' / 'uploads'
+        root.mkdir(parents=True)
+        (root / '1234567890_voice.FLAC').touch()
+        (root / 'linked.wav').touch()
+        lstat = Path.lstat
+
+        def fake_link(path):
+            info = lstat(path)
+            if path.name == 'linked.wav':
+                return os.stat_result((*info[:3], 2, *info[4:]))
+            return info
+
+        with patch.object(Path, 'lstat', fake_link), patch('backend.app.db.db_status', return_value={'ready': True}), \
+             patch('backend.app.db.list_media_assets', side_effect=OSError('database unavailable')):
+            response = self.client.get('/api/agent/tools/voices', params={'limit': 1})
+        page = response.json()['engines']['indextts25']['uploaded_page']
+        self.assertEqual(page['total'], 1)
+        self.assertEqual(page['items'], [{'id': 'upload:1234567890_voice.FLAC', 'name': 'voice.FLAC'}])
 
 
 if __name__ == '__main__':

@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from .auth import require_user
+from . import agent_production_receipts as receipts
 
 router = APIRouter(prefix='/api/agent')
 ROOT = Path(__file__).resolve().parents[2] / 'workspace' / 'agent_activity'
@@ -145,6 +146,8 @@ class Outcome(BaseModel):
     model_config = ConfigDict(extra='forbid')
     status: str = Field(pattern=r'^(submitted|failed|unknown)$')
     message: str = Field(default='', max_length=500)
+    result_ref: str = Field(default='', pattern=r'^(?:(?:tts|vid)_[0-9a-f]{16}|[0-9a-f]{12}|[0-9a-f]{32})?$')
+    result_revision: int | None = Field(default=None, ge=0)
 
 
 class Reset(BaseModel):
@@ -285,9 +288,44 @@ def record_result(entry_id: str, data: Outcome, request: Request):
                 refunded[key] = amount
             if refunded:
                 _save(user, state)
+        result = {}
+        if data.status == 'submitted' and data.result_ref:
+            result = {'result_ref': data.result_ref, 'result_revision': data.result_revision}
         _append(user, {'id': entry_id, 'update': True, 'status': data.status, 'message': data.message,
-                       'finished_at': time.time(), 'refunded': refunded})
+                       'finished_at': time.time(), 'refunded': refunded, **result})
     return {'ok': True, 'refunded': refunded}
+
+
+def _saved_receipts(user):
+    try:
+        raw = json.loads((_dir(user) / 'production-receipts.json').read_text(encoding='utf-8'))
+        return [receipts.SavedReceipt.model_validate(row) for row in raw[:5]]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, TypeError) as exc:
+        raise HTTPException(500, '制作回执读取失败，请保留原记录') from exc
+
+
+@router.get('/production-receipts')
+def production_receipts(request: Request):
+    """Recent AI activity and the last five explicit deliveries, scoped to this local account."""
+    user = int(require_user(request)['id'])
+    with _lock:
+        entries, saved = _entries(user), _saved_receipts(user)
+    # Never hold the budget lock when looking up projects or checking output files.
+    recent, *reports = receipts.render(request, user, entries, saved)
+    return {'recent': recent, 'reports': reports}
+
+
+@router.post('/production-receipts')
+def save_production_receipt(data: receipts.ProductionSelection, request: Request):
+    """Record references and an external self-declaration only. No files, text or costs from AI."""
+    user = int(require_user(request)['id'])
+    with _lock:
+        entries, saved = _entries(user), _saved_receipts(user)
+        receipt = receipts.SavedReceipt(id=uuid.uuid4().hex[:12], time=time.time(), **data.model_dump())
+        _write_json(_dir(user) / 'production-receipts.json', [r.model_dump() for r in [receipt, *saved[:4]]])
+    return receipts.render(request, user, entries, [receipt], include_recent=False)[0]
 
 
 @router.get('/activity')

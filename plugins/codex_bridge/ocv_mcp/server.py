@@ -11,7 +11,9 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -42,16 +44,16 @@ def tool(name, description, properties=None, required=None, *, read=True, destru
 STRING = {'type': 'string', 'minLength': 1, 'maxLength': 200}
 ARGUMENTS = {'type': 'object', 'description': '严格遵循 ocv_describe 的 input_schema。'}
 TOOLS = [
-    tool('ocv_guide', 'OCV 视频制作与独立素材：配音、出图、透明 PNG、图生视频、原声对口型，无需建项目。先读 start；缺接口、想用号池或集群读 capabilities，不要索取密钥；选镜和交片自检读 creation，单项调用读 assets，动效、卡点和转场接缝检查读 motion。离线只读，正文在 content 文本。',
+    tool('ocv_guide', 'OCV 视频制作与独立素材：配音、出图、透明 PNG、图生视频、原声对口型，无需建项目。先读 start 并实际调用 ocv_connection，读指南不代表已连接。口播先区分人物出镜和画外音；选镜、验收读 creation，单项调用读 assets，动效、卡点和接缝读 motion；缺接口、想用号池或集群读 capabilities，不要索取密钥。离线只读，正文在 content 文本。',
          {'topic': {'type': 'string', 'enum': [*TOPICS, 'all'], 'default': 'start'}}),
-    tool('ocv_connection', '只读检查连接、权限、入口与 service_readiness。不要在连接时弹窗或推介服务。已保存配置不证明接口有效，entry_points 不代表模型已就绪。先读 ocv_guide；ocv_running=false 时可用 ocv_start_app。'),
+    tool('ocv_connection', '只读检查连接、权限、入口与 service_readiness。不要在连接时弹窗或推介服务。connected=true 只证明已连接，不能据此声称已用 OCV 制作。已保存配置不证明接口有效，entry_points 不代表模型已就绪。先读 ocv_guide；ocv_running=false 时可用 ocv_start_app。'),
     tool('ocv_open_settings', '仅当本次确需个人 API、对应配置明确缺失且未登录云端时，调用此工具在 OCV 电脑的默认浏览器打开相应设置页，让用户自行填写。'
          '已配置、已登录、状态不明时跳过。只读检查、本地生成、无关接口都不要调用；不替用户填密钥、登录、切换或提交。',
          {'service': {'type': 'string', 'enum': list(SETTINGS_SERVICES),
                       'description': 'language 语言，images 图像，video 视频，tts 个人 Qwen 配音'}}, ['service'], read=False),
     tool('ocv_start_app', 'OCV 没有运行时把它启动起来（后台运行、无窗口，与用户的启动脚本相同），等待后台就绪后返回；'
          'OCV 已在运行时什么也不做。不会停止、重启或替换正在运行的 OCV，也不会触发任何生成或收费。', read=False),
-    tool('ocv_upload_preflight', '独立 MCP 工具，直接调用，不是 operation。只检查本地文件的上传授权、类型和大小，不上传也不创建计划。',
+    tool('ocv_upload_preflight', '独立 MCP 工具，直接调用，不是 operation。检查本地文件或本人 ocv://imports/、ocv://assets/ 引用的授权、类型和大小，不上传也不创建计划。',
          {'local_path': {'type': 'string', 'minLength': 1, 'maxLength': 4096}}, ['local_path']),
     tool('ocv_operations', '按 group 查操作：agent_tts_ 独立配音，image_studio_ 出图、抠图，agent_video_ 图生视频、人物对口型，agent_music_ 音乐卡点分析，agent_seam_ 转场接缝检查，agent_assets 找回素材；job_、visual_、video_ 用于项目。',
          {'group': {'type': 'string', 'maxLength': 80}, 'offset': {'type': 'integer', 'minimum': 0},
@@ -337,6 +339,13 @@ def _json_client(label: str, path: Path, present: bool, command: str, args: list
     row = {'client': label, 'config': str(path)}
     if not present:
         return {**row, 'status': 'not_installed'}
+    for item in (path.parent, path):
+        try:
+            info = item.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return {**row, 'status': 'skipped', 'reason': '配置目录或文件是链接，请在客户端手动添加'}
     data = {}
     if path.is_file():
         try:
@@ -348,15 +357,26 @@ def _json_client(label: str, path: Path, present: bool, command: str, args: list
     if REGISTER_NAME in data.get('mcpServers', {}):
         entry = data['mcpServers'][REGISTER_NAME]
         listed = entry.get('args') if isinstance(entry, dict) else None
-        return _existing(row, listed if isinstance(listed, list) else None, args)
+        checked = _existing(row, listed if isinstance(listed, list) else None, args)
+        if not checked.get('unverified') and not checked.get('differs') and (
+                entry.get('command') != command or listed[:1] != args[:1] or entry.get('disabled')
+                or entry.get('type', 'stdio') != 'stdio' or entry.get('url')):
+            checked.update(unverified=True, reason='已有 ocv 的启动路径、类型或启用状态与本次不符，未覆盖。请在客户端核对。')
+        return checked
     if dry_run:
         return {**row, 'status': 'would_register'}
     backup = _backup(path) if path.is_file() else None
     data.setdefault('mcpServers', {})[REGISTER_NAME] = {'command': command, 'args': args}
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + '.ocv-tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-    tmp.replace(path)
+    contents = json.dumps(data, ensure_ascii=False, indent=2)
+    temp = tempfile.NamedTemporaryFile('w', dir=path.parent, prefix='.ocv-', encoding='utf-8', delete=False)
+    tmp = Path(temp.name)
+    try:
+        with temp as f:
+            f.write(contents)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return {**row, 'status': 'registered', 'backup': backup}
 
 
@@ -428,6 +448,8 @@ def register_clients(root: Path = OCV_ROOT, dry_run: bool = False, extra_args: l
                lambda: _codex(command, args, dry_run),
                lambda: _json_client('Cursor', _home() / '.cursor' / 'mcp.json',
                                     (_home() / '.cursor').is_dir(), command, args, dry_run),
+               lambda: _json_client('WorkBuddy', _home() / '.workbuddy' / 'mcp.json',
+                                    (_home() / '.workbuddy').is_dir(), command, args, dry_run),
                lambda: _json_client('Claude 桌面版', _appdata() / 'Claude' / 'claude_desktop_config.json',
                                     (_appdata() / 'Claude').is_dir(), command, args, dry_run)):
         try:
@@ -439,10 +461,10 @@ def register_clients(root: Path = OCV_ROOT, dry_run: bool = False, extra_args: l
     return {
         'command': command, 'args': args, 'dry_run': dry_run, 'clients': rows,
         'next_step': (f'演练：将登记到 {"、".join(done)}，未修改任何文件。' if dry_run and done else
-                      f'已登记到：{"、".join(done)}。请重新打开对话（或重启该 AI 工具）后即可使用 OCV 工具；'
-                      'OCV 没开时 AI 可调用 ocv_start_app 启动它。' if done else
+                      f'已登记到：{"、".join(done)}。登记不等于连通。请在目标 AI 工具新开对话，'
+                      '发送 OCV「AI 助手」页的检查指令，用 ocv_connection 验证。' if done else
                       '本次没有新的登记生效，请看下方“需要注意”。' if any(r.get('differs') or r.get('unverified') for r in rows) else
-                      '没有检测到可自动登记的 AI 工具（Claude Code、Codex、Cursor、Claude 桌面版）。'
+                      '没有检测到可自动登记的 AI 工具（Claude Code、Codex、Cursor、WorkBuddy、Claude 桌面版）。'
                       '可在 OCV「AI 助手」页面复制配置手动添加。'),
         'attention': [f'{r["client"]}：{r["reason"]}' for r in rows if r.get('differs') or r.get('unverified')],
         'not_covered': 'Cindy 只支持在其设置界面填写网址与令牌，需在 OCV「AI 助手」页面复制后手动添加。',
@@ -574,7 +596,7 @@ def app_settings(root: Path) -> dict:
     """Permissions the user saved in OCV (AI 助手 page). Missing/broken file means nothing extra is allowed."""
     try:
         data = json.loads((root / 'workspace/settings/ocv_mcp_endpoint.json').read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         data = {}
     if not isinstance(data, dict):
         data = {}
@@ -590,8 +612,15 @@ def app_settings(root: Path) -> dict:
         if not path.is_absolute():
             continue
         try:
-            resolved = path.resolve()
-        except OSError:
+            resolved = path.resolve(strict=True)
+            # OCV stores canonical paths. Short DOS names also resolve to long
+            # names; accept that spelling, not a redirected folder/junction.
+            if resolved != path and any(
+                p.is_symlink() or getattr(p.lstat(), 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                for p in (path, *path.parents)
+            ):
+                continue
+        except (OSError, RuntimeError, ValueError):
             continue
         if resolved.parent == resolved or resolved in blocked or not resolved.is_dir() or resolved in roots:
             continue
@@ -620,10 +649,12 @@ def main():
     parser.add_argument('--check', action='store_true', help='Read-only connectivity check, not stdio service')
     parser.add_argument('--use-app-settings', action='store_true',
                         help='Also apply the generation permission and upload folders saved on OCV\'s AI 助手 page')
+    parser.add_argument('--use-app-uploads', action='store_true',
+                        help='Follow local upload permissions only; do not enable generation')
     parser.add_argument('--exit-with-ocv', action='store_true',
                         help='HTTP only: stop this entry once the OCV backend has been gone for ~10 seconds')
     parser.add_argument('--register', action='store_true',
-                        help='Register this MCP server with the AI tools installed here (Claude Code, Codex, Cursor, Claude Desktop) and exit')
+                        help='Register this MCP server with the AI tools installed here (Claude Code, Codex, Cursor, WorkBuddy, Claude Desktop) and exit')
     parser.add_argument('--dry-run', action='store_true', help='With --register: only report what would change')
     parser.add_argument('--json', action='store_true', help='With --register: print JSON instead of a summary')
     parser.add_argument('--start-app', action='store_true',
@@ -648,9 +679,10 @@ def main():
     if args.use_app_settings:
         saved = app_settings(root)
         args.allow_generation = args.allow_generation or saved['allow_generation']
-        args.allow_upload_root = [*args.allow_upload_root, *saved['upload_roots']]
+    live_uploads = args.use_app_settings or args.use_app_uploads
     logging.basicConfig(level=logging.WARNING)  # stderr only; stdout belongs to MCP.
     adapter = Adapter(args.base_url, args.state_dir, cookie_file=args.cookie_file,
+                      app_uploads=(lambda: app_settings(root)['upload_roots']) if live_uploads else None,
                       upload_roots=args.allow_upload_root, upload_files=args.allow_upload_file, read_only=args.read_only or args.http_minimal_tools,
                       allow_generation=args.allow_generation, allow_delete=args.allow_delete)
     if args.check:

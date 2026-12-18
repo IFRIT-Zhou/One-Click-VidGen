@@ -2,6 +2,7 @@
 """Local edit cues. Times refer to the selected music excerpt, never to speech or project cuts."""
 from __future__ import annotations
 
+from bisect import bisect_left
 import math
 from pathlib import Path
 import subprocess
@@ -124,12 +125,78 @@ def _tempo(curve: np.ndarray, peaks: list[int]) -> dict | None:
     return {"bpm": round(60 * _HZ / lag, 1), "confidence": round(float(scores[j]), 3)}
 
 
+def _edit_suggestions(samples: np.ndarray, peaks: list[int], target_s: float, reaches_file_end: bool) -> dict:
+    """One splice only. Keep both ends of the excerpt; never imply a listening review."""
+    duration = len(samples) / _RATE
+    delta = target_s - duration
+    candidates = []
+    result = dict(target_s=target_s, reaches_file_end=reaches_file_end, candidates=candidates)
+    if abs(delta) < .5 / _RATE:
+        return dict(result, status="already_fits", note="选段已符合目标时长。")
+
+    def profile(peak):
+        # A little over one second on either side, in 64 ms spectra. Centre
+        # the attack inside a block so a few ms jitter won't split it.
+        start = peak * _HOP - 16 * 1024 - 512
+        blocks = samples[start:start + 33 * 1024].reshape(33, 1024)
+        return np.abs(np.fft.rfft(blocks, axis=1))[:, 1:]
+
+    # Reserve space for the intro and outro, including the analysis windows.
+    margin = min(6., max(1.5, duration * .08))
+    ranked = []
+    for i, early in enumerate(peaks):
+        # At most one match: peaks are separated by at least 96 ms.
+        j = bisect_left(peaks, early + (abs(delta) - .032) * _HZ, lo=i + 1)
+        if i == 0 or j + 1 >= len(peaks) or early < margin * _HZ or peaks[j] > (duration - margin) * _HZ:
+            continue
+        late = peaks[j]
+        error = abs((late - early) / _HZ - abs(delta))
+        if error > .032:
+            continue
+        # Avoid matching two isolated hits or rests without rhythmic context.
+        if any(max(peaks[k] - peaks[k - 1], peaks[k + 1] - peaks[k]) > _HZ for k in (i, j)):
+            continue
+        left, right = profile(early), profile(late)
+        # Normalized overlap penalizes changes in level as well as timbre.
+        similarity = float(2 * np.sum(left * right) / (np.sum(left**2) + np.sum(right**2) + 1e-12))
+        if similarity < .85:
+            continue
+        gap = min(early - peaks[i - 1], late - peaks[j - 1]) / _HZ
+        fade = round(min(.12, gap / 3), 6)
+        # Complete the overlap before the incoming attack. Moving the second
+        # clip by delta (not delta + fade) keeps the result exactly on length.
+        end = round((late if delta > 0 else early) / _HZ - .048, 6)
+        join = round(end - fade, 6)
+        segments = [dict(start_s=0., end_s=end), dict(start_s=round(join - delta, 9), end_s=duration)]
+        item = dict(segments=segments, join_s=join, crossfade_s=fade, similarity=round(similarity, 3))
+        ranked.append((similarity - 3 * error, item))
+    for _, item in sorted(ranked, key=lambda pair: -pair[0]):
+        if all(abs(item["join_s"] - other["join_s"]) >= 1.5 for other in candidates):
+            candidates.append(item)
+            if len(candidates) == 3:
+                break
+    if not candidates:
+        return dict(result, status="no_match", note="未找到兼顾首尾和目标时长的可靠单次接点，请人工选点。")
+    note = "按重音间距和局部频谱匹配，仅供试听，未经听审。源时间相对选段，join_s 为成品交叉淡化起点。"
+    if not reaches_file_end:
+        note += "保留的仅为选段末尾，未到文件结尾。"
+    return dict(result, status="audition", note=note)
+
+
 def analyze_music(path: Path, *, start_s: float = 0.0, duration_s: float = 60.0,
-                  fps: float = 30.0) -> dict:
+                  fps: float = 30.0, target_s: float | None = None) -> dict:
     """Analyze an already authorized local audio file. No file writes or model calls."""
     if not (0 <= start_s <= 86400 and .25 <= duration_s <= 300 and 1 <= fps <= 120):
         raise ValueError("请检查分析起点（0–86400 秒）、时长（0.25–300 秒）和帧率（1–120）。")
-    samples = _decode(path, start_s, duration_s)
+    if target_s is not None and not .25 <= target_s <= 600:
+        raise ValueError("目标时长应在 0.25–600 秒之间。")
+    # Probe just beyond the selection only when requested. The extra samples
+    # distinguish an exact EOF from a truncated excerpt and are never scored.
+    samples = _decode(path, start_s, duration_s if target_s is None else duration_s + .008)
+    if target_s is not None:
+        limit = round(duration_s * _RATE)
+        reaches_file_end = len(samples) <= limit
+        samples = samples[:limit]
     duration = len(samples) / _RATE
     count = math.ceil(duration * fps)
     energy = []
@@ -150,6 +217,9 @@ def analyze_music(path: Path, *, start_s: float = 0.0, duration_s: float = 60.0,
         bands = power[max(0, pos - 1):pos + 2].sum(axis=0)
         band = _BANDS[int(bands.argmax())] if bands.max() > .58 * bands.sum() else "wide"
         events[frame] = dict(time_s=time_s, frame=frame, strength=strength, band=band)
-    return dict(start_s=start_s, duration_s=duration, fps=fps, frame_count=count,
-                tempo=_tempo(curve, peaks), events=list(events.values()),
-                energy_step_s=.5, energy_dbfs=energy)
+    result = dict(start_s=start_s, duration_s=duration, fps=fps, frame_count=count,
+                  tempo=_tempo(curve, peaks), events=list(events.values()),
+                  energy_step_s=.5, energy_dbfs=energy)
+    if target_s is not None:
+        result["edit_suggestions"] = _edit_suggestions(samples, peaks, target_s, reaches_file_end)
+    return result

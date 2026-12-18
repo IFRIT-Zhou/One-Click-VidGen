@@ -4,6 +4,7 @@ import http.cookiejar
 import json
 import mimetypes
 import re
+import stat
 import threading
 import time
 import uuid
@@ -57,9 +58,17 @@ def _task_summary(payload):
               'cancel_requested', 'resume_available', 'resume_kind', 'total', 'offset', 'limit',
               'missing_ids', 'tela_queue')
     summary = {k: payload[k] for k in fields if k in payload}
+    engines = payload.get('engines')
+    engine = engines.get('indextts25') if isinstance(engines, dict) else None
+    page = engine.get('uploaded_page') if isinstance(engine, dict) else None
+    if isinstance(page, dict) and isinstance(page.get('items'), list):
+        summary['uploaded_page'] = {k: page[k] for k in ('total', 'offset', 'limit', 'truncated', 'next_offset') if k in page}
+        summary['uploaded_page']['items_pointer'] = '/engines/indextts25/uploaded_page/items'
+        if payload.get('upload_hint'):
+            summary['upload_hint'] = payload['upload_hint']
     if 'energy_dbfs' in payload and isinstance(payload.get('events'), list):
         summary.update({k: payload[k] for k in ('start_s', 'duration_s', 'fps', 'frame_count', 'tempo',
-                                               'energy_step_s') if k in payload})
+                                               'energy_step_s', 'edit_suggestions') if k in payload})
         summary['event_count'] = len(payload['events'])
     result = payload.get('result')
     if isinstance(result, dict) and result.get('uri'):
@@ -296,6 +305,11 @@ def tts_resume_action(arguments, task):
         if not result.get('audio_sha256') or not result.get('sentences'):
             raise ValueError('旧任务缺少精确切点，请用 ocv_agent_tts_create 单独录制所需句子；原录音不会改变')
         indices = [change['index'] for change in body['retake_sentences']]
+        for change in body['retake_sentences']:
+            if change.get('emotion') is not None or change.get('emotion_weight') is not None:
+                if (task['engine'] != 'indextts25' or not change.get('emotion')
+                        or change.get('text') is not None or len(indices) != 1):
+                    raise ValueError('指定情绪只支持本机 IndexTTS-2.5 的一条原句，需要 emotion，不能同时改稿')
         if not indices or len(set(indices)) != len(indices) or min(indices) < 1 or max(indices) > len(result['sentences']):
             raise ValueError('请按原任务的句子序号补录（index 从 1 起），不能重复、留空或超出范围')
         return 'local_retake'
@@ -556,11 +570,14 @@ def _settings_frontend_ready():
 
 class Adapter:
     def __init__(self, base_url, state_dir, *, cookie_file=None, upload_roots=(), upload_files=(),
-                 read_only=False, allow_generation=False, allow_delete=False, transport_factory=None):
+                 read_only=False, allow_generation=False, allow_delete=False, transport_factory=None,
+                 app_uploads=None):
         self.base_url = base_url.rstrip('/')
         self.transport_factory = transport_factory or (lambda: HttpSession(base_url, cookie_file))
         self.state = State(state_dir)
         self.upload_roots = tuple(Path(p).resolve(strict=True) for p in upload_roots)
+        self.app_uploads = app_uploads
+        self.import_root = Path(__file__).resolve().parents[3] / 'runtime' / 'ocv_mcp' / 'imports'
         # OCV's own AI work folders (agent kits): always allowed, they only hold files OCV or the AI made there.
         # Only the signed-in OCV user's own folder (agent_work/<user id>/) counts; see upload_file.
         self.work_root = (Path(__file__).resolve().parents[3] / 'workspace' / 'agent_work')
@@ -577,7 +594,7 @@ class Adapter:
         self.dispatch_lock = threading.Lock()
         self.active = set()
         self.active_lock = threading.Lock()
-        self.auth_cache = None  # (owner, plugin gate checked_at, OCV user ID)
+        self.auth_cache = None  # (owner, plugin gate checked_at, OCV user ID, local mode)
         self.auth_lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self._last_settings = {}
@@ -599,8 +616,22 @@ class Adapter:
         if not fresh:
             client.call('GET', '/api/codex-bridge/info')  # Honor native plugin enable/auth gate.
             with self.auth_lock:
-                self.auth_cache = (owner, time.monotonic(), str(user['id']))
+                self.auth_cache = (owner, time.monotonic(), str(user['id']), session.get('auth_mode') == 'local')
         return owner
+
+    def _local_upload_user(self, owner):
+        with self.auth_lock:
+            cached = self.auth_cache
+        if self.app_uploads is not None and cached and cached[0] == owner and cached[3] and cached[2].isdigit():
+            return cached[2]
+        return None
+
+    def _upload_roots(self, owner):
+        # Explicit CLI grants are fixed. Never keep a previous copy of app grants
+        # on errors or expose a local user's saved folders to an account session.
+        if self._local_upload_user(owner) is None:
+            return self.upload_roots
+        return tuple(dict.fromkeys((*self.upload_roots, *self.app_uploads())))
 
     def _agent_work_dir(self, owner):
         # A concurrent login must not lend its auto-authorized folder to an
@@ -650,6 +681,7 @@ class Adapter:
             ('video', 'ocv_agent_video_options', 'ocv_agent_video_create'),
             ('project', 'ocv_creation_options', 'ocv_job_create'),
             ('reuse', 'ocv_agent_assets', None),
+            ('production_receipt', 'ocv_agent_production_receipts', None),
             ('toolbox', 'ocv_agent_toolbox', None),
         ):
             if check not in bound:
@@ -663,6 +695,11 @@ class Adapter:
                         entry['accepts_audio_path'] = 'audio_path' in bound[create][1]['properties']
         if 'ocv_uploads' in bound and 'ocv_agent_music_analyze' in bound:
             entries['music'] = {'check': 'ocv_uploads', 'analyze': 'ocv_agent_music_analyze'}
+        if 'voice' in entries and 'ocv_agent_tts_audition' in bound:
+            entries['voice']['audition'] = 'ocv_agent_tts_audition'
+        save = 'ocv_agent_production_receipt_save'
+        if 'production_receipt' in entries and save in bound and self.allowed(bound[save][0]):
+            entries['production_receipt']['save'] = save
         if 'ocv_uploads' in bound and 'ocv_agent_seam_check' in bound:
             entries['seams'] = {'check': 'ocv_uploads', 'analyze': 'ocv_agent_seam_check'}
         return entries
@@ -674,21 +711,25 @@ class Adapter:
         finally:
             client.close()
         work = self._agent_work_dir(owner)
+        roots = self._upload_roots(owner)
+        live = self._local_upload_user(owner) is not None
         return {'connected': True, 'base_url': self.base_url, 'operations': len(self.bound), 'ai_guide': discovery(),
                 'entry_points': self._entry_points(),
-                'entry_note': 'check 是 ocv_read 的 operation。create_enabled 只表示接口权限，非用户授权；'
+                'entry_note': '仅验证本次连接，未制作。check 是 ocv_read 的 operation。create_enabled 只表示接口权限，非用户授权；'
                               '按需查模型、许可、渠道和预算。人物对口型还需本地 Tela 预设可用并支持原声。',
                 'service_readiness': readiness,
                 'read_only': self.read_only, 'generation_enabled': self.allow_generation,
                 'delete_enabled': self.allow_delete, 'unavailable_operations': self.unavailable,
                 'ui_automation': False, 'remote_connections': False,
-                'upload_roots': [str(p) for p in self.upload_roots],
+                'upload_roots': [str(p) for p in roots],
                 'agent_work_root': str(work) if work else None,
                 'asset_hint': 'agent_work_root 已是本人的工作目录，无需追加账号。续作用 ocv_agent_assets 按任务号取 result.uri，不猜路径或扩大授权。',
                 'upload_files': [str(p) for p in sorted(self.upload_files)],
-                'upload_policy_loaded_at': self.started_at,
-                'upload_policy_fingerprint': digest([sorted(map(str, self.upload_roots)), sorted(map(str, self.upload_files))]),
-                'upload_policy_reload': '启动配置修改后需重新连接 MCP；此处显示当前连接实际生效范围，不自动扩大授权。'}
+                'live_uploads': live, 'accepts_import_uri': live,
+                'upload_policy_loaded_at': time.time() if live else self.started_at,
+                'upload_policy_fingerprint': digest([sorted(map(str, roots)), sorted(map(str, self.upload_files))]),
+                'upload_policy_reload': ('AI 助手保存的上传目录在每次预检和提交时刷新。临时文件可让用户只选该文件并复制 ocv://imports/ 引用；本机导入不代表同意外发。生成权限和启动参数变更仍需重连。'
+                                         if live else '启动配置修改后需重新连接 MCP；此处显示当前连接实际生效范围，不自动扩大授权。')}
 
     def open_settings(self, service):
         """Explicit tool only. Neither connecting nor reading an operation opens the browser."""
@@ -728,6 +769,7 @@ class Adapter:
                     'message': '已请求浏览器打开设置。由用户本人填写，切勿把密钥发到聊天。保存后只读复查。'}
 
     def upload_preflight(self, local_path):
+        owner = None
         try:
             try:  # learn the signed-in user so their own OCV work folder is recognised; read-only
                 client, owner = self.connect()
@@ -736,9 +778,12 @@ class Adapter:
                 owner = None
             file = self.upload_file({'local_path': local_path}, owner)
             return {'allowed': True, 'bytes': file.stat().st_size, 'upload_started': False}
-        except (OSError, ValueError) as exc:
-            return {'allowed': False, 'reason': clean(str(exc)), 'upload_started': False,
-                    'next_action': '核对 ocv_connection 中当前生效授权；由用户配置精确文件或目录后重新连接，不绕过白名单。'}
+        except (OSError, ValueError, RuntimeError) as exc:
+            live = self._local_upload_user(owner) is not None
+            return {'allowed': False, 'reason': clean(str(exc)) if isinstance(exc, ValueError) else '文件不存在或不可读取',
+                    'upload_started': False,
+                    'next_action': ('先核对文件、格式和大小。缺授权时请用户在「AI 助手 → AI 权限」只选本次文件并复制引用，或保存专用目录后再次预检；不绕过白名单。'
+                                    if live else '核对 ocv_connection 中当前生效授权；由用户配置精确文件或目录后重新连接，不绕过白名单。')}
 
     def operations(self, group='', offset=0, limit=30):
         client, _ = self.connect()
@@ -810,8 +855,47 @@ class Adapter:
             raise ValueError('缺少路径参数')
         return path
 
+    def _import_info(self, uri, owner):
+        # User-pasted opaque handle, not a browseable folder or a public asset.
+        # Only the settings page publishes/removes the sidecar. Never use an
+        # original path from it, even if a local file has been changed.
+        uid = self._local_upload_user(owner)
+        match = re.fullmatch(r'ocv://imports/([0-9a-f]{32})', uri)
+        if not uid or not match:
+            raise ValueError('本连接未获该文件授权，请核对当前本机连接和完整的导入引用')
+        folder = self.import_root / uid
+        stem = match[1]
+        def checked(path, directory=False):
+            info = path.lstat()
+            if (getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or not (stat.S_ISDIR(info.st_mode) if directory else
+                            stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+                raise ValueError
+            return info.st_size
+        try:
+            for path in (self.import_root.parent, self.import_root, folder):
+                checked(path, directory=True)
+            sidecar = folder / (stem + '.json')
+            if not 0 < checked(sidecar) <= 4096:
+                raise ValueError
+            meta = json.loads(sidecar.read_text(encoding='utf-8'))
+            if (not isinstance(meta['name'], str) or not 1 <= len(meta['name']) <= 255
+                    or re.search(r'[<>:"/\\|?*\x00-\x1f\x7f\ud800-\udfff]', meta['name'])
+                    or type(meta['bytes']) is not int):
+                raise ValueError
+            ext = Path(meta['name']).suffix.lower()
+            file = folder / (stem + ext)
+            if (ext not in UPLOAD_EXTENSIONS or not re.fullmatch('[0-9a-f]{64}', meta['sha256'])
+                    or not 0 < checked(file) == meta['bytes'] <= 100 * 1024 * 1024):
+                raise ValueError
+            return file, meta['sha256']
+        except (KeyError, TypeError, OSError, ValueError, RecursionError):
+            raise ValueError('导入引用已撤销、文件变化或不属于当前用户，请核对后重新选择') from None
+
     def upload_file(self, arguments, owner=None):
         local = str(arguments['local_path'])
+        if local.startswith('ocv://imports/'):
+            return self._import_info(local, owner)[0]
         if local.startswith('ocv://assets/'):
             # A file this user downloaded through MCP earlier (e.g. an image-studio result): only their own.
             file, _mime = self.asset_file(local.removeprefix('ocv://assets/'), expected_owner=owner)
@@ -825,7 +909,9 @@ class Adapter:
         # OCV's AI work folders hold only files OCV or the AI made there, but only the current user's own.
         own = self._agent_work_dir(owner)
         in_work = bool(own) and own in file.parents
-        if file not in self.upload_files and not in_work and not any(root in file.parents for root in self.upload_roots):
+        if self.import_root in file.parents:
+            raise ValueError('导入副本只接受本人分享的 ocv://imports/ 引用，不能通过磁盘路径访问')
+        if file not in self.upload_files and not in_work and not any(root in file.parents for root in self._upload_roots(owner)):
             raise ValueError('文件不在用户授权的上传目录内')
         if not file.is_file() or file.suffix.lower() not in UPLOAD_EXTENSIONS:
             raise ValueError('不支持该上传文件类型')
@@ -852,6 +938,15 @@ class Adapter:
             hashes.append(hashlib.sha256(data).hexdigest())
             parts[field] = ('upload' + file.suffix.lower(), data,
                             mimetypes.guess_type(file.name)[0] or 'application/octet-stream')
+        # Recheck after reading both inputs: revocation while opening a second
+        # (potentially large) file must also invalidate the first one.
+        for (field, file), sha in zip(sources.items(), hashes):
+            source = arguments['local_path' if field == 'file' else 'audio_path']
+            if source.startswith('ocv://imports/'):
+                if (file, sha) != self._import_info(source, owner):
+                    raise ValueError('导入副本内容已变化，请撤销后重新选择')
+            elif not source.startswith('ocv://assets/') and self.upload_file({'local_path': source}, owner) != file:
+                raise ValueError('素材路径在读取时发生变化，未提交')
         return parts, hashes[0] if len(hashes) == 1 else digest(hashes)
 
     @staticmethod
@@ -945,9 +1040,15 @@ class Adapter:
         if op.transfer == 'upload':
             # Freeze the exact bytes inspected in prepare, rather than streaming
             # a mutable source file after the guard check.
-            files, current_hash = self._upload_parts(op, arguments, owner)
-            if current_hash != upload_sha256:
-                raise ValueError('上传内容在确认后变化，未发送文件')
+            try:
+                files, current_hash = self._upload_parts(op, arguments, owner)
+                if current_hash != upload_sha256:
+                    raise ValueError('上传内容在确认后变化')
+            except (OSError, RuntimeError, ValueError) as exc:
+                # No transport call yet. A revoked grant is a definite local
+                # refusal, not an unknown paid submission that holds budget.
+                reason = str(exc) if isinstance(exc, ValueError) else '无法读取已授权的文件'
+                raise ApiError(409, reason + '；未发送文件') from None
             kwargs.update(data={k: (json.dumps(v) if not isinstance(v, str) else v)
                                 for k, v in arguments.get('form', {}).items()},
                           files=files)
@@ -1115,12 +1216,29 @@ class Adapter:
         except Exception:  # noqa: BLE001
             return None, unavailable if paid else None
 
-    def outcome(self, client, op, arguments, entry_id, status, message=''):
+    def outcome(self, client, op, arguments, entry_id, status, message='', *, result=None):
         if not entry_id:
             return
         try:
-            client.call('POST', f'/api/agent/activity/{entry_id}/result',
-                        json={'status': status, 'message': str(message)[:500]})
+            body = {'status': status, 'message': str(message)[:500]}
+            # Older backends reject extra fields. Bind only IDs actually returned by
+            # the native submission (a TTS retake can return a *new* task).
+            if result and 'ocv_agent_production_receipts' in self.bound:
+                payload = result.get('data') or result.get('summary')
+                if isinstance(payload, dict):
+                    if op.name in {'ocv_agent_tts_create', 'ocv_agent_tts_resume',
+                                   'ocv_agent_video_create', 'ocv_agent_video_resume'}:
+                        ref = payload.get('task_id')
+                    elif op.name in {'ocv_image_studio_create', 'ocv_image_studio_resume',
+                                     'ocv_job_create', 'ocv_editor_create', 'ocv_video_export'}:
+                        ref = payload.get('id') or payload.get('job_id')
+                    else:
+                        ref = None
+                    if isinstance(ref, str) and (TOOL_TASK.fullmatch(ref) or re.fullmatch('[a-f0-9]{12}', ref)):
+                        body['result_ref'] = ref
+                        if op.name == 'ocv_video_export' and type(payload.get('revision')) is int:
+                            body['result_revision'] = payload['revision']
+            client.call('POST', f'/api/agent/activity/{entry_id}/result', json=body)
         except Exception:  # noqa: BLE001 - activity log is best effort
             pass
 
@@ -1133,7 +1251,9 @@ class Adapter:
             result['result'] = json.loads(plan['result'])
         if plan['status'] == 'submitting' and not active:
             result['warning'] = '提交结果尚未确认（可能在另一连接执行或连接已中断）；请查原生任务状态，不会自动重发。'
-        if plan['status'] == 'submitted':
+        if plan['status'] == 'submitted' and plan['operation'] == 'ocv_agent_production_receipt_save':
+            result['note'] = '制作回执已保存。向用户提供 result.data.id（长结果取 result.summary.id），可在「AI 助手 → AI 制作回执」核对。仅 completed 标为 OCV 已完成；external 是自述，实扣查账单。'
+        elif plan['status'] == 'submitted':
             result['note'] = '这是原生接口提交回执，不代表配音、图片、视频或渲染任务已经完成；继续查询相应 status/get/logs。'
         return result
 
@@ -1178,7 +1298,7 @@ class Adapter:
                         args.setdefault('query', {})['expected_run_id'] = guard['run_id']
                     result = self.execute(client, owner, op, args, guard.get('upload_sha256'))
                     self.state.finish(owner, plan_id, 'submitted', result)
-                    self.outcome(client, op, args, entry_id, 'submitted')
+                    self.outcome(client, op, args, entry_id, 'submitted', result=result)
                 except ApiError as exc:
                     self.forget_auth(exc)
                     # Server 5xx can occur after side effects; never blindly retry.

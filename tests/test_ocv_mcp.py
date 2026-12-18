@@ -186,6 +186,10 @@ class McpAdapterTests(unittest.TestCase):
         self.assertEqual(entries['music'], {'check': 'ocv_uploads', 'analyze': 'ocv_agent_music_analyze'})
         self.assertEqual(entries['seams'], {'check': 'ocv_uploads', 'analyze': 'ocv_agent_seam_check'})
         self.assertTrue(entries['video']['accepts_audio_path'])
+        self.assertEqual(entries['voice']['audition'], 'ocv_agent_tts_audition')
+        op = self.adapter.validate(entries['voice']['audition'], {'body': {
+            'task_id': 'tts_' + '1' * 16, 'index': 1, 'candidates': ['tts_' + '2' * 16]}})
+        self.assertEqual((op.access, op.transfer), ('read', 'download'))
         self.assertEqual(entries['reuse']['check'], 'ocv_agent_assets')
         for item in entries.values():
             self.assertEqual(self.adapter.describe(item['check'])['access'], 'read')
@@ -382,6 +386,48 @@ class McpAdapterTests(unittest.TestCase):
         plan = self.prep()
         self.assertEqual(plan['status'], 'prepared')
         self.assertFalse(self.backend.calls)
+
+    def test_production_receipt_only_accepts_refs_and_external_stages(self):
+        entry = self.adapter.status()['entry_points']['production_receipt']
+        self.assertEqual(entry['check'], 'ocv_agent_production_receipts')
+        readonly = self.new_adapter(read_only=True)
+        self.assertNotIn('save', readonly.status()['entry_points']['production_receipt'])
+        args = {'body': {'plan_ids': ['f' * 32], 'external': ['editing', 'export']}}
+        plan = self.prep(entry['save'], args)
+        self.assertFalse(plan['requires_confirmation'])
+        self.assertEqual(plan['ai_budget']['estimate'], {})
+        with self.assertRaises(ValueError):
+            readonly.validate(entry['save'], args)
+        for body in ({'completed': True}, {'external': ['not-real']}, {'task_ids': ['../path']}):
+            with self.assertRaises(ValueError):
+                self.adapter.validate(entry['save'], {'body': body})
+        self.adapter.commit(plan['plan_id'])
+        self.assertEqual(self.completed(plan['plan_id'])['status'], 'submitted')
+        self.assertEqual(self.backend.calls[-1][:2], ('POST', '/api/agent/production-receipts'))
+
+    def test_production_reference_uses_native_reply_even_when_paged(self):
+        original = self.backend.call
+        def call(method, path, **kwargs):
+            if path == '/api/image-studio':
+                return {'id': 'b' * 32, 'prompt': 'private' * 3000}
+            return original(method, path, **kwargs)
+        self.backend.call = call
+        plan = self.prep('ocv_image_studio_create', {'body': {'prompt': 'test', 'provider': 'custom',
+                                                                'profile_id': 'saved'}})
+        self.adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertEqual(self.completed(plan['plan_id'])['status'], 'submitted')
+        until = time.time() + 3
+        while self.adapter.active and time.time() < until:
+            time.sleep(.01)
+        result, = [b[2] for b in self.backend.bookkeeping if b[1].endswith('/result')]
+        self.assertEqual(result, dict(status='submitted', message='', result_ref='b' * 32))
+        op = self.adapter.bound['ocv_agent_tts_resume'][0]
+        self.adapter.outcome(self.backend, op, {'path': {'task_id': 'tts_' + '1' * 16}}, 'entry',
+                             'submitted', result={'data': {'task_id': 'tts_' + '2' * 16}})
+        self.assertEqual(self.backend.bookkeeping[-1][2]['result_ref'], 'tts_' + '2' * 16)
+        self.adapter.bound.pop('ocv_agent_production_receipts')
+        self.adapter.outcome(self.backend, op, {}, 'entry', 'submitted', result={'data': {'task_id': 'tts_' + '3' * 16}})
+        self.assertNotIn('result_ref', self.backend.bookkeeping[-1][2])
 
     def test_ai_budget_rejection_blocks_dispatch_and_logs_outcome(self):
         original = self.backend.call
@@ -1135,6 +1181,7 @@ class StdioProtocolTests(unittest.TestCase):
                             initialized = await session.initialize()
                             self.assertIn('ocv_guide', initialized.instructions)
                             self.assertIn('对口型', initialized.instructions)
+                            self.assertIn('连通不等于制作', initialized.instructions)
                             self.assertRegex(initialized.instructions, r'(?:无需|不必|不用|不需要|不建).{0,8}项目')
                             tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                             self.assertEqual(set(tools), MCP_TOOL_NAMES)
@@ -1196,6 +1243,10 @@ class StdioProtocolTests(unittest.TestCase):
                             self.assertFalse(backend.calls)
                             connection = await session.call_tool('ocv_connection',{})
                             self.assertFalse(connection.isError)
+                            self.assertTrue(connection.structuredContent['connected'])
+                            self.assertIn('仅验证本次连接', connection.structuredContent['entry_note'])
+                            for key, check in (('voice', 'ocv_agent_tts_voices'), ('video', 'ocv_agent_video_options')):
+                                self.assertEqual(connection.structuredContent['entry_points'][key]['check'], check)
                             self.assertEqual(connection.structuredContent['ai_guide']['tool'], 'ocv_guide')
                             self.assertTrue(connection.structuredContent['service_readiness']['configured']['images'])
                             seam = await session.call_tool('ocv_read', {'operation': 'ocv_agent_seam_check',
