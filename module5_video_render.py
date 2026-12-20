@@ -433,11 +433,14 @@ def poster_geometry(portrait: bool | None = None) -> str:
     if portrait is None:
         from backend.app.subtitle_layout import from_env
         portrait = from_env()['portrait']
-    return (
+    canvas = (
         "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=0x050a12,"
         if portrait else
         "scale=1836:918:force_original_aspect_ratio=decrease,pad=1836:918:(ow-iw)/2:(oh-ih)/2:color=0x050a12,pad=1920:1080:42:54:color=0x050a12,"
     )
+    # Scale compensates for rounded dimensions by adjusting SAR. The padded
+    # canvas uses square pixels, and concat requires identical SAR on every input.
+    return canvas + "setsar=1,"
 
 
 def render_brush_clip(ffmpeg, first: str, second: str, masks: str, *, fps: int, frames: int,
@@ -477,7 +480,7 @@ def build_brush_concat_script(timeline: list[dict[str, Any]], total_duration: fl
         if fade:
             inputs.append((f"t{index:03d}.mp4", None))
             k = len(inputs) - 1
-            lines.append(f"[{k}:v]fps={fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[t{index}]")
+            lines.append(f"[{k}:v]setsar=1,fps={fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[t{index}]")
             parts.append(f"[t{index}]")
         inputs.append((f"i{index:03d}", hold))
         k = len(inputs) - 1

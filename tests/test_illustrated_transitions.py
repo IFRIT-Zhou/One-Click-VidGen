@@ -72,7 +72,10 @@ class IllustratedTransitionsTests(unittest.TestCase):
             colors = ['#d23c3c', '#3c64d2', '#3cb45a']
             timeline = []
             for i, color in enumerate(colors):
-                Image.new('RGB', (480, 270), color).save(root / f'p{i}.png')
+                # The first poster scales to 1631x918 (SAR 1534896:1534771).
+                # The other posters and encoded mask clips use square pixels.
+                size = (1672, 941) if i == 0 else (480, 270)
+                Image.new('RGB', size, color).save(root / f'p{i}.png', dpi=(96, 96))
                 timeline.append({'start': i * 1.5, 'path': str(root / f'p{i}.png')})
             (root / 'audio').mkdir()
             subprocess.run([str(ffmpeg), '-v', 'error', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', '4.5',
@@ -104,8 +107,8 @@ class IllustratedTransitionsTests(unittest.TestCase):
         from PIL import Image
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            Image.new('RGB', (480, 270), 'red').save(root / 'a.png')
-            Image.new('RGB', (480, 270), 'blue').save(root / 'b.png')
+            Image.new('RGB', (1672, 941), 'red').save(root / 'a.png', dpi=(96, 96))
+            Image.new('RGB', (480, 270), 'blue').save(root / 'b.png', dpi=(96, 96))
             for kind in sorted(KINDS):
                 with self.subTest(kind=kind):
                     started = time.time()
