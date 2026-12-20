@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from . import video_studio as studio
 from .video_model_config import load_config
 from .ark_video_provider import ArkVideoProvider
+from .wanyou_video_provider import WanYouVideoProvider
 from . import local_tela
 from .comfyui_bridge import ComfyUIStopped, run_video_profile, video_profile, video_task_state, _video_dimensions, VIDEO_RESOLUTION_PRESETS
 from .h3_prompt_agent import H3_SKILL_SOURCE, cached_for_h3, convert_for_h3, source_fingerprint
@@ -122,7 +123,7 @@ def _resolve_generation_options(record, shot, user_id, override=None):
         options.update(profile_id='h3-fast', h3_prompt_agent=True)
     else:
         options.update(profile_id='', h3_prompt_agent=False)
-        allowed = {'', '480p', '720p', '1080p'} if load_config().get('protocol') in {'ark', 'runninghub_workflow'} else {'', '480p', '720p'}
+        allowed = {'', '480p', '720p', '1080p'} if load_config().get('protocol') in {'ark', 'runninghub_workflow', 'wanyou'} else {'', '480p', '720p'}
         if options['resolution'] not in allowed:
             raise ValueError('当前视频 API 支持 480p 和 720p')
     return options
@@ -1076,9 +1077,13 @@ def _process_api_clip(path, identity, config, cancelled, halted):
                 or config.get('query_path') != saved.get('query_path', config.get('query_path'))
                 or config.get('upload_path') != saved.get('upload_path', config.get('upload_path'))):
             raise ValueError('原视频任务使用另一套接口配置，请恢复原配置后继续查询，不会重新付费提交')
-        provider_type = ArkVideoProvider if saved.get('protocol', config.get('protocol')) == 'ark' else RunningHubVideoProvider
-        extra = {'model': saved.get('model', config.get('model'))} if provider_type is ArkVideoProvider else {}
-        if saved.get('protocol', config.get('protocol')) == 'runninghub_workflow':
+        selected_protocol = saved.get('protocol', config.get('protocol'))
+        provider_type, extra = RunningHubVideoProvider, {}
+        if selected_protocol == 'ark':
+            provider_type, extra = ArkVideoProvider, {'model': saved.get('model', config.get('model'))}
+        elif selected_protocol == 'wanyou':
+            provider_type, extra = WanYouVideoProvider, {'model': saved.get('model', config.get('model'))}
+        elif selected_protocol == 'runninghub_workflow':
             from .runninghub_workflow_video import RunningHubWorkflowVideoProvider
             provider_type = RunningHubWorkflowVideoProvider
             extra = {'workflow': saved.get('workflow', {})}

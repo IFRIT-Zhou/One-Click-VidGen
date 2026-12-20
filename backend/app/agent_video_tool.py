@@ -236,6 +236,9 @@ def _api_provider(config: dict, saved: dict):
     provider_type, extra = RunningHubVideoProvider, {}
     if saved['protocol'] == 'ark':
         provider_type, extra = ArkVideoProvider, {'model': saved.get('model')}
+    elif saved['protocol'] == 'wanyou':
+        from .wanyou_video_provider import WanYouVideoProvider
+        provider_type, extra = WanYouVideoProvider, {'model': saved.get('model')}
     elif saved['protocol'] == 'runninghub_workflow':
         from .runninghub_workflow_video import RunningHubWorkflowVideoProvider
         provider_type, extra = RunningHubWorkflowVideoProvider, {'workflow': saved.get('workflow', {})}
@@ -487,7 +490,7 @@ def options(request: Request):
                          'cost': '用户自己的视频 API，每次 1 个付费请求，按服务商计费；OCV 不知道单价',
                          'duration': '整数秒，至少 4 秒；上限取决于服务商模型',
                          'image_role': ('图片作为参考图（reference_image）发送，模型通常以它为起始画面，但不保证逐像素作为第一帧'
-                                        if protocol == 'ark' else
+                                        if protocol in {'ark', 'wanyou'} else
                                         '图片作为第 1 张参考图发送，是否严格作为第一帧取决于服务商模型')}
     except Exception as exc:  # noqa: BLE001
         result['api'] = {'available': False, 'reason': str(exc)[:300]}
@@ -563,7 +566,7 @@ async def create(request: Request, file: UploadFile = File(...),
             if ratio not in API_RATIOS:
                 raise ValueError('个人视频 API 只支持 ' + '、'.join(API_RATIOS) + '；或用 auto 按首帧图自动选')
             config = _api_config()
-            if resolution == '1080p' and config.get('protocol') not in {'ark', 'runninghub_workflow'}:
+            if resolution == '1080p' and config.get('protocol') not in {'ark', 'runninghub_workflow', 'wanyou'}:
                 raise ValueError('当前视频 API 只支持 480p 和 720p')
             record.update(duration=int(duration), resolution=resolution or config.get('resolution', '720p'),
                           api=_api_snapshot(config))

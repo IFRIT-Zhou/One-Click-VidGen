@@ -9,7 +9,7 @@ import { readResolution, updateResolution, resolutionSize } from '../../rhWorkfl
 import { draftChanged, missingFields, snapshotDraft, urlOrigin, videoRules } from '../../serviceDraft'
 
 const emit = defineEmits(['state'])
-const PROTOCOLS = { async_task: '兼容异步视频接口', ark: '火山方舟官方 · Seedance', runninghub_workflow: 'RunningHub 工作流（RH 币）' }
+const PROTOCOLS = { async_task: '兼容异步视频接口', ark: '火山方舟官方 · Seedance', wanyou: '万有引力 API · lxmone.xyz', runninghub_workflow: 'RunningHub 工作流（RH 币）' }
 const DEFAULT_WORKFLOW_ID = '2108955980238266370'
 
 const model = ref(null), loading = ref(true), loadError = ref(''), busy = ref(''), msg = ref(''), err = ref('')
@@ -59,7 +59,7 @@ function capacity(count, mode, perKey, total) {
 }
 const summaryMain = computed(() => {
   const m = model.value; if (!m) return ''
-  const detail = m.protocol === 'ark' ? m.model : m.protocol === 'runninghub_workflow' ? `工作流 ${m.workflow?.workflow_id || '未设置'}` : (m.model_label || '多模态视频')
+  const detail = (m.protocol === 'ark' || m.protocol === 'wanyou') ? m.model : m.protocol === 'runninghub_workflow' ? `工作流 ${m.workflow?.workflow_id || '未设置'}` : (m.model_label || '多模态视频')
   return `${PROTOCOLS[m.protocol] || PROTOCOLS.async_task} · ${detail}`
 })
 const summarySub = computed(() => {
@@ -95,9 +95,10 @@ function changeRhResolution(field, value) { try { draft.overrides_text = updateR
 function chooseRhResolution(event) { customResolution.value = event.target.value === 'custom'; if (!customResolution.value) changeRhResolution('megapixels', Number(event.target.value)) }
 function useWorkflowPreset(preset) { workflowInto(draft, preset.config); msg.value = '已填入 ' + preset.name + ' 节点映射，点击保存后生效。'; err.value = '' }
 function chooseProtocol() {
-  draft.per_key_concurrency = draft.protocol === 'ark' ? 3 : 1
-  if (draft.protocol === 'ark') draft.total_concurrency = Math.max(3, draft.total_concurrency || 3)
+  draft.per_key_concurrency = (draft.protocol === 'ark' || draft.protocol === 'wanyou') ? 3 : 1
+  if (draft.protocol === 'ark' || draft.protocol === 'wanyou') draft.total_concurrency = Math.max(3, draft.total_concurrency || 3)
   if (draft.protocol === 'ark') Object.assign(draft, { base_url: 'https://ark.cn-beijing.volces.com', submit_path: '/api/v3/contents/generations/tasks', query_path: '/api/v3/contents/generations/tasks', upload_path: '/api/v3', model: 'doubao-seedance-2-0-260128' })
+  else if (draft.protocol === 'wanyou') Object.assign(draft, { base_url: 'https://lxmone.xyz', submit_path: '/v1/videos', query_path: '/v1/videos', upload_path: '/v1/videos', model: 'seedance2.5-720s' })
   else if (draft.protocol === 'runninghub_workflow') Object.assign(draft, { base_url: 'https://www.runninghub.ai', submit_path: '/openapi/v2/run/workflow/' + draft.workflow.workflow_id, query_path: '/openapi/v2/query', upload_path: '/openapi/v2/media/upload/binary' })
   else Object.assign(draft, { submit_path: '/openapi/v2/model/multimodal-video', query_path: '/openapi/v2/query', upload_path: '/openapi/v2/media/upload/binary', resolution: '720p' })
 }
@@ -162,16 +163,16 @@ onMounted(load)
 
       <fieldset class="svc-group"><legend>基本信息</legend>
         <label class="svc-field"><span class="svc-label-row"><span class="svc-label">接入方式</span><span class="svc-req">必填</span></span>
-          <select ref="firstField" v-model="draft.protocol" :disabled="!!busy" @change="chooseProtocol"><option value="async_task">兼容异步视频接口</option><option value="ark">火山方舟官方 · Seedance</option><option value="runninghub_workflow">RunningHub 工作流（RH 币）</option></select></label>
-        <label v-if="draft.protocol === 'ark'" class="svc-field" :class="{ 'is-missing': missing.includes('模型调用名称') }"><span class="svc-label-row"><span class="svc-label">模型调用名称</span><span class="svc-req">必填</span></span>
-          <input v-model.trim="draft.model" :disabled="!!busy" placeholder="doubao-seedance-2-0-260128" autocomplete="off" spellcheck="false"></label>
+          <select ref="firstField" v-model="draft.protocol" :disabled="!!busy" @change="chooseProtocol"><option value="async_task">兼容异步视频接口</option><option value="ark">火山方舟官方 · Seedance</option><option value="wanyou">万有引力 API · lxmone.xyz</option><option value="runninghub_workflow">RunningHub 工作流（RH 币）</option></select></label>
+        <label v-if="draft.protocol === 'ark' || draft.protocol === 'wanyou'" class="svc-field" :class="{ 'is-missing': missing.includes('模型调用名称') }"><span class="svc-label-row"><span class="svc-label">模型调用名称</span><span class="svc-req">必填</span></span>
+          <input v-model.trim="draft.model" :disabled="!!busy" :placeholder="draft.protocol === 'wanyou' ? 'seedance2.5-720s / wan3.0-video / minimax-h3-8s' : 'doubao-seedance-2-0-260128'" autocomplete="off" spellcheck="false"></label>
         <label class="svc-field svc-wide" :class="{ 'is-missing': missing.some((m) => m.includes('Base URL')) }"><span class="svc-label-row"><span class="svc-label">API Base URL</span><span class="svc-req">必填</span><span v-if="savedKeys" class="svc-opt">换站点需要填写新 Key</span></span>
           <input v-model.trim="draft.base_url" type="url" :disabled="!!busy" placeholder="https://api.example.com" autocomplete="off" spellcheck="false"></label>
         <template v-if="!rh">
           <label class="svc-field" :class="{ 'is-missing': missing.includes('视频提交路径') }"><span class="svc-label-row"><span class="svc-label">视频提交路径</span><span class="svc-req">必填</span></span>
             <input v-model.trim="draft.submit_path" :disabled="!!busy" placeholder="/openapi/v2/模型/…/multimodal-video" autocomplete="off" spellcheck="false"></label>
           <label class="svc-field"><span class="svc-label">原生分辨率</span>
-            <select v-model="draft.resolution" :disabled="!!busy"><option value="480p">480p</option><option value="720p">720p</option><option v-if="draft.protocol === 'ark'" value="1080p">1080p · 标准版</option></select></label>
+            <select v-model="draft.resolution" :disabled="!!busy"><option value="480p">480p</option><option value="720p">720p</option><option v-if="draft.protocol === 'ark' || draft.protocol === 'wanyou'" value="1080p">1080p · 标准版</option></select></label>
         </template>
       </fieldset>
       <details v-if="!rh" class="svc-advanced"><summary>高级 · 状态查询与素材上传路径</summary>

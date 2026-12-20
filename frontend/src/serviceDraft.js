@@ -114,7 +114,7 @@ export function videoRules({ savedKeyCount = 0, previousBaseUrl = '', reuseImage
   const rh = (d) => d.protocol === 'runninghub_workflow'
   return [
     { key: 'protocol', label: '接入方式' },
-    { key: 'model', label: '模型调用名称', when: (d) => d.protocol === 'ark' },
+    { key: 'model', label: '模型调用名称', when: (d) => d.protocol === 'ark' || d.protocol === 'wanyou' },
     { key: 'base_url', label: 'API Base URL' },
     { key: 'base_url', label: '有效的 API Base URL（http/https）', when: (d) => !blank(d.base_url), missing: (d) => !urlOrigin(d.base_url) },
     { key: 'submit_path', label: '视频提交路径', when: (d) => !rh(d) },

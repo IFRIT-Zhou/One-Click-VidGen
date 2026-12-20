@@ -55,6 +55,8 @@ assert.deepEqual(missingFields({ ...video, base_url: 'https://w.example' }, vide
 const rhDraft = { ...video, protocol: 'runninghub_workflow', submit_path: '', workflow: { workflow_id: '1', prompt_node: { node_id: '' }, duration_node: { node_id: '9' }, preferred_output: '' }, image_nodes_text: '', output_nodes_text: '3' }
 assert.deepEqual(missingFields(rhDraft, videoRules({ savedKeyCount: 1, previousBaseUrl: 'https://v.example' })), ['图片槽位', '提示词节点编号', '成品输出节点'])
 assert.deepEqual(missingFields({ ...video, protocol: 'ark', model: '' }, videoRules({ savedKeyCount: 1, previousBaseUrl: 'https://v.example' })), ['模型调用名称'])
+assert.deepEqual(missingFields({ ...video, protocol: 'wanyou', model: '' }, videoRules({ savedKeyCount: 1, previousBaseUrl: 'https://v.example' })), ['模型调用名称'])
+assert.deepEqual(missingFields({ ...video, protocol: 'wanyou', model: 'seedance2.5-720s', base_url: 'https://lxmone.xyz', submit_path: '/v1/videos', api_keys: ['sk-test'] }, videoRules({ savedKeyCount: 0 })), [])
 
 // Vibe
 assert.deepEqual(missingFields({ base_url: 'https://x', model: 'm', api_key: '' }, vibeRules({ configured: true, previousBaseUrl: 'https://x' })), [])

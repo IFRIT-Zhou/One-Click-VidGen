@@ -28,7 +28,7 @@ _COMPATIBLE_HOSTS = {"runninghub.ai", "www.runninghub.ai", "runninghub.cn", "www
 
 
 class VideoModelRequest(BaseModel):
-    protocol: Literal['async_task', 'ark', 'runninghub_workflow'] = 'async_task'
+    protocol: Literal['async_task', 'ark', 'runninghub_workflow', 'wanyou'] = 'async_task'
     workflow: WorkflowConfig = Field(default_factory=WorkflowConfig)
     model: str = Field(default='doubao-seedance-2-0-260128', max_length=120)
     base_url: str = Field(min_length=1, max_length=2048)
@@ -47,7 +47,7 @@ class VideoModelRequest(BaseModel):
     @classmethod
     def protocol_concurrency_default(cls, values):
         if isinstance(values, dict) and 'per_key_concurrency' not in values:
-            values = {**values, 'per_key_concurrency': 3 if values.get('protocol') == 'ark' else 1}
+            values = {**values, 'per_key_concurrency': 3 if values.get('protocol') in {'ark', 'wanyou'} else 1}
         return values
 
 
@@ -162,7 +162,7 @@ def load_config() -> dict[str, Any]:
     usable_keys = keys if saved_base else []
     mode = str(values.get("VIDEO_CONCURRENCY_MODE") or "auto").lower()
     mode = mode if mode in {"auto", "manual"} else "auto"
-    default_per_key = 3 if values.get('VIDEO_PROTOCOL') == 'ark' else 1
+    default_per_key = 3 if values.get('VIDEO_PROTOCOL') in {'ark', 'wanyou'} else 1
     try: per_key = max(1, min(8, int(values.get("VIDEO_PER_KEY_CONCURRENCY") or default_per_key)))
     except ValueError: per_key = default_per_key
     try: total = max(1, min(32, int(values.get("VIDEO_TOTAL_CONCURRENCY") or 3)))
@@ -183,7 +183,7 @@ def load_config() -> dict[str, Any]:
             "key_count": len(usable_keys), "key_hints": [f"••••{key[-4:]}" for key in usable_keys],
             "concurrency_mode": mode, "per_key_concurrency": per_key,
             "total_concurrency": total, "effective_concurrency": effective,
-            "has_api_key": bool(usable_keys), "model_label": model if protocol == 'ark' else "RH 币工作流" if protocol == 'runninghub_workflow' else "多模态视频",
+            "has_api_key": bool(usable_keys), "model_label": model if protocol in {'ark', 'wanyou'} else "RH 币工作流" if protocol == 'runninghub_workflow' else "多模态视频",
             "source": "dedicated" if usable_keys else "image_compatible" if candidate else "missing"}
 
 
