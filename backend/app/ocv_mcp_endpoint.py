@@ -37,6 +37,7 @@ SERVER = ROOT / 'plugins' / 'codex_bridge' / 'mcp_server.py'
 TOKEN = MCP_DIR / 'http-token.txt'
 SETTINGS = ROOT / 'workspace' / 'settings' / 'ocv_mcp_endpoint.json'
 _lock = threading.Lock()
+_client_config_lock = threading.Lock()
 
 
 def _startup():
@@ -554,19 +555,65 @@ def stop(request: Request):
     return {**_status(), 'stopped': stopped}
 
 
+def _client_config_command(*args: str, timeout: int, check: bool) -> dict:
+    if not PYTHON.is_file():
+        raise HTTPException(409, '还没有安装 MCP 运行环境：请在 OCV 根目录运行 tools/setup_ocv_mcp.ps1。')
+    if not SERVER.is_file():
+        raise HTTPException(409, '找不到 MCP 连接脚本，请检查 OCV 文件是否完整。')
+    # Registration and a single-client upgrade can target the same config.
+    with _client_config_lock:
+        done = subprocess.run([str(PYTHON), str(SERVER), *args], cwd=str(ROOT), capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=timeout, check=check, env={**os.environ, 'PYTHONUTF8': '1'},
+                              creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+    return json.loads(done.stdout.decode('utf-8'))
+
+
 @router.post('/register-clients')
 def register_clients(request: Request):
     """Explicit user action: add OCV to the AI tools installed on this computer (same as setup's last step)."""
     _guard(request)
-    if not PYTHON.is_file():
-        raise HTTPException(409, '还没有安装 MCP 运行环境：请在 OCV 根目录运行 tools/setup_ocv_mcp.ps1。')
     try:
-        done = subprocess.run([str(PYTHON), str(SERVER), '--register', '--json'], cwd=str(ROOT), capture_output=True,
-                              stdin=subprocess.DEVNULL, timeout=150, env={**os.environ, 'PYTHONUTF8': '1'},
-                              creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-        return json.loads(done.stdout.decode('utf-8'))
+        # A nonzero exit may contain a valid per-client report with partial failures.
+        return _client_config_command('--register', '--json', timeout=150, check=False)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise HTTPException(409, f'登记没有完成：{exc}') from None
+
+
+_UPLOAD_CLIENTS = {'codex': 'Codex', 'workbuddy': 'WorkBuddy', 'cursor': 'Cursor', 'claude-desktop': 'Claude 桌面版'}
+
+
+@router.post('/upgrade-uploads', include_in_schema=False)
+def upgrade_uploads(request: Request, response: Response, data: object = Body(None)):
+    """Only the local AI settings page may opt an existing connection in to saved material grants."""
+    _guard(request)
+    # local_request_boundary enforces loopback peer, host and origin. Also reject
+    # another localhost page, forwarded requests and simple HTML form posts.
+    if (request.headers.get('x-ocv-upgrade') != '1'
+            or request.headers.get('sec-fetch-site', 'same-origin') != 'same-origin'
+            or any(key in request.headers for key in ('forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip'))):
+        raise HTTPException(403, '请从本机 AI 助手页面操作。')
+    if (request.query_params or not isinstance(data, dict) or set(data) != {'client', 'dry_run'}
+            or not isinstance(data['client'], str) or data['client'] not in _UPLOAD_CLIENTS
+            or not isinstance(data['dry_run'], bool)):
+        raise HTTPException(400, '请选择一个支持的本机 AI 工具，并明确是检查还是升级。')
+    client, dry_run = data['client'], data['dry_run']
+    args = ['--upgrade-uploads', client, '--json']
+    if dry_run:
+        args.append('--dry-run')
+    response.headers['Cache-Control'] = 'no-store'
+    try:
+        result = _client_config_command(*args, timeout=30, check=True)
+        if (not isinstance(result, dict) or result.get('client') != _UPLOAD_CLIENTS[client]
+                or result.get('status') not in ('already_live', 'skipped', 'would_upgrade' if dry_run else 'upgraded')
+                or not isinstance(result.get('reason'), str)):
+            raise ValueError
+        # Do not forward the connector's raw configuration, arguments or diagnostics.
+        reply = {key: result[key] for key in ('client', 'status', 'reason')}
+        if result['status'] == 'upgraded' and isinstance(result.get('backup'), str):
+            reply['backup'] = result['backup']
+        return reply
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        raise HTTPException(409, '无法确认素材授权升级结果，请重新检查所选 AI 工具的连接配置。') from None
 
 
 @router.post('/connection-info')

@@ -1,7 +1,9 @@
-"""OCV MCP 入口开关：隔离的临时目录 + 假的 mcp_server.py（只监听端口），不启动真实 MCP、不连 OCV。"""
+"""OCV MCP 入口和升级：临时用户目录，模拟服务，仅升级测试可调用打包 CLI；不启动真实 MCP、不连 OCV。"""
 from pathlib import Path
 import json
+import os
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -11,7 +13,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backend.app import ocv_mcp_endpoint as ep
+from backend.app import local_access, ocv_mcp_endpoint as ep
 
 FAKE = '''import argparse, socket, time
 p = argparse.ArgumentParser(); p.add_argument('--transport'); p.add_argument('--http-port', type=int)
@@ -35,7 +37,8 @@ class EndpointTests(unittest.TestCase):
         server = root / 'mcp_server.py'
         server.write_text(FAKE, encoding='utf-8')
         self.local = True
-        for m in (patch.object(ep, 'MCP_DIR', root / 'mcp'), patch.object(ep, 'PYTHON', Path(sys.executable)),
+        for m in (patch.dict(os.environ, {'USERPROFILE': str(root)}),
+                  patch.object(ep, 'MCP_DIR', root / 'mcp'), patch.object(ep, 'PYTHON', Path(sys.executable)),
                   patch.object(ep, 'SERVER', server), patch.object(ep, 'TOKEN', root / 'mcp' / 'token.txt'),
                   patch.object(ep, 'SETTINGS', root / 'settings.json'), patch.object(ep, 'ROOT', root),
                   patch.object(ep, 'require_user', return_value={'id': 1}),
@@ -164,6 +167,128 @@ class EndpointTests(unittest.TestCase):
             ep._startup()
         self.assertTrue(ep._listening(self.port))
         ep._save({'auto_start': False, 'port': self.port, 'allow_generation': False})
+
+
+class UploadUpgradeTests(unittest.TestCase):
+    url = '/api/ocv-mcp-endpoint/upgrade-uploads'
+    headers = {'X-OCV-Upgrade': '1', 'Sec-Fetch-Site': 'same-origin'}
+    body = {'client': 'codex', 'dry_run': False}
+
+    def setUp(self):
+        self.local = True
+        for p in (patch.object(ep, 'PYTHON', Path(sys.executable)), patch.object(ep, 'SERVER', Path(__file__)),
+                  patch.object(ep, 'require_user', return_value={'id': 1}),
+                  patch.object(ep, 'local_auth_enabled', side_effect=lambda: self.local),
+                  patch.object(local_access, 'local_auth_enabled', side_effect=lambda: self.local)):
+            p.start()
+            self.addCleanup(p.stop)
+        mock_run = patch.object(ep.subprocess, 'run')
+        self.run_command = mock_run.start()
+        self.addCleanup(mock_run.stop)
+        app = FastAPI()
+        app.middleware('http')(local_access.local_request_boundary)
+        app.include_router(ep.router)
+        self.client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 1234))
+        self.addCleanup(self.client.close)
+
+    def test_preview_and_apply_only_selected_client(self):
+        self.assertNotIn(self.url, self.client.app.openapi()['paths'])
+        for client, label in (('codex', 'Codex'), ('workbuddy', 'WorkBuddy'), ('cursor', 'Cursor'),
+                              ('claude-desktop', 'Claude 桌面版')):
+            for dry_run, status in ((True, 'would_upgrade'), (False, 'upgraded'),
+                                    (True, 'skipped'), (False, 'already_live')):
+                with self.subTest(client=client, status=status):
+                    result = {'client': label, 'status': status, 'reason': '检查结果'}
+                    output = {**result, 'backup': '备份路径', 'args': ['private'], 'config': 'private'}
+                    self.run_command.return_value.stdout = json.dumps(output, ensure_ascii=False).encode()
+                    self.run_command.reset_mock()
+                    reply = self.client.post(self.url, headers=self.headers, json={'client': client, 'dry_run': dry_run})
+                    self.assertEqual(reply.status_code, 200, reply.text)
+                    self.assertEqual(reply.headers.get('cache-control'), 'no-store')
+                    if status == 'upgraded':
+                        result['backup'] = '备份路径'
+                    self.assertEqual(reply.json(), result)
+                    self.run_command.assert_called_once()
+                    args, kwargs = self.run_command.call_args
+                    expected = [str(ep.PYTHON), str(ep.SERVER), '--upgrade-uploads', client, '--json']
+                    self.assertEqual(args, (expected + (['--dry-run'] if dry_run else []),))
+                    self.assertTrue(kwargs['check'])
+                    self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
+
+    def test_only_explicit_local_requests(self):
+        for headers in ({}, {'X-OCV-Upgrade': '0'}, {**self.headers, 'Origin': 'https://example.com'},
+                        {**self.headers, 'Sec-Fetch-Site': 'cross-site'}, {**self.headers, 'Sec-Fetch-Site': 'same-site'},
+                        {**self.headers, 'Host': 'example.com'}, {**self.headers, 'X-Forwarded-For': '192.0.2.2'}):
+            self.assertEqual(self.client.post(self.url, json=self.body, headers=headers).status_code, 403)
+        remote = TestClient(self.client.app, base_url='http://127.0.0.1', client=('192.0.2.2', 1234))
+        self.addCleanup(remote.close)
+        self.assertEqual(remote.post(self.url, json=self.body, headers=self.headers).status_code, 403)
+        self.local = False
+        self.assertEqual(self.client.post(self.url, json=self.body, headers=self.headers).status_code, 409)
+        self.run_command.assert_not_called()
+
+    def test_no_extra_arguments_or_implicit_write(self):
+        for data in ([], {}, {'client': 'codex'}, {'dry_run': False}, {**self.body, 'dry_run': 'false'},
+                     {**self.body, 'dry_run': 0}, {**self.body, 'client': ['codex', 'cursor']},
+                     {**self.body, 'client': '--register'}, {**self.body, 'client': 'claude-code'},
+                     {**self.body, 'path': 'private'}, {**self.body, 'args': ['--allow-generation']}):
+            reply = self.client.post(self.url, json=data, headers=self.headers)
+            self.assertEqual(reply.status_code, 400)
+            self.assertNotIn('private', reply.text)
+        self.assertEqual(self.client.post(self.url + '?client=cursor', json=self.body, headers=self.headers).status_code, 400)
+        self.run_command.assert_not_called()
+
+    def test_errors_and_inconsistent_reports_are_not_forwarded(self):
+        for output in (b'private', b'[]', b'{"client":"Codex","status":"would_upgrade","reason":"private"}',
+                       b'{"client":"Cursor","status":"upgraded","reason":"private"}', PermissionError('private'),
+                       subprocess.TimeoutExpired('private', 30), subprocess.CalledProcessError(1, 'private')):
+            self.run_command.side_effect = output if isinstance(output, Exception) else None
+            self.run_command.return_value.stdout = output
+            reply = self.client.post(self.url, json=self.body, headers=self.headers)
+            self.assertEqual(reply.status_code, 409)
+            self.assertNotIn('private', reply.text)
+
+    def test_registration_stays_separate_and_keeps_partial_reports(self):
+        report = {'clients': [{'client': 'Cursor', 'status': 'failed'}]}
+        self.run_command.return_value.stdout = json.dumps(report).encode()
+        self.assertEqual(self.client.post('/api/ocv-mcp-endpoint/register-clients').json(), report)
+        args, kwargs = self.run_command.call_args
+        self.assertEqual(args, ([str(ep.PYTHON), str(ep.SERVER), '--register', '--json'],))
+        self.assertFalse(kwargs['check'])
+
+
+@unittest.skipUnless(ep.PYTHON.is_file() and ep.SERVER.is_file(), '未安装打包 MCP 运行环境')
+class PackagedUpgradeTests(unittest.TestCase):
+    def test_upgrade_only_temporary_codex_using_connector_cli(self):
+        app = FastAPI()
+        app.middleware('http')(local_access.local_request_boundary)
+        app.include_router(ep.router)
+        client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 1234))
+        self.addCleanup(client.close)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+                'USERPROFILE': tmp, 'CODEX_HOME': tmp, 'PYTHONDONTWRITEBYTECODE': '1'}), \
+                patch.object(local_access, 'local_auth_enabled', return_value=True), \
+                patch.object(ep, 'local_auth_enabled', return_value=True), \
+                patch.object(ep, 'require_user', return_value={'id': 1}):
+            config = Path(tmp) / 'config.toml'
+            original = ep.local_client_config()['codex'].replace('--use-app-settings', '--allow-generation').encode()
+            config.write_bytes(original)
+
+            def submit(dry_run):
+                reply = client.post(UploadUpgradeTests.url, headers=UploadUpgradeTests.headers,
+                                    json={'client': 'codex', 'dry_run': dry_run})
+                self.assertEqual(reply.status_code, 200, reply.text)
+                return reply.json()
+
+            self.assertEqual(submit(True)['status'], 'would_upgrade')
+            self.assertEqual(list(Path(tmp).iterdir()), [config])
+            self.assertEqual(config.read_bytes(), original)
+            result = submit(False)
+            self.assertEqual(result['status'], 'upgraded')
+            backup = Path(result['backup'])
+            self.assertEqual(backup.parent, config.parent)
+            self.assertEqual(backup.read_bytes(), original)
+            self.assertEqual(config.read_bytes(), original.replace(b'"--allow-generation"', b'"--use-app-uploads", "--allow-generation"'))
 
 
 if __name__ == '__main__':

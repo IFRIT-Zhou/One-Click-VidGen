@@ -21,10 +21,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from PIL import Image, ImageOps, UnidentifiedImageError
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from sqlalchemy import DateTime, Float, Integer, JSON, String, Text, UniqueConstraint, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column
@@ -32,7 +32,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .db import Base
 from .deps import CurrentUser, Db
 from .models import User
-from . import h3_billing
+from . import h3_billing, h3_tela_protocol as tela
 
 router = APIRouter(prefix="/api/v1/cloud/video", tags=["cloud-video-test"])
 MODEL = "minimax-h3"
@@ -157,6 +157,12 @@ class VideoSpec(BaseModel):
     height: int
     duration_seconds: float = Field(gt=0, le=14, allow_inf_nan=False)
     seed: int | None = Field(default=None, ge=0, le=2**32 - 1)
+    reference_audio_lipsync: StrictBool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_tela(cls, data):
+        return tela.validate_request(data)
 
 
 class QuoteRequest(BaseModel):
@@ -193,7 +199,7 @@ def owned_job(db, user, job_id, lock=False):
     return job
 
 
-def snapshot(job):
+def snapshot(job, db=None):
     stage, message = {
         'queued': ('queued', '云端排队中，尚未派发到 GPU 节点'),
         'running': ('dispatching', '正在派发到 GPU 节点，尚未确认视频引擎接收'),
@@ -206,7 +212,7 @@ def snapshot(job):
         stage, message = 'node_processing', 'GPU 节点已接收，正在加载模型或生成视频'
     if job.status == 'running' and job.heartbeat_at and (utcnow() - aware(job.heartbeat_at)).total_seconds() > 90:
         stage, message = 'reconnecting', '执行状态暂未更新，正在核对节点连接；请勿重复提交'
-    return {"job_id": job.id, "client_job_id": job.client_job_id, "status": job.status,
+    row = {"job_id": job.id, "client_job_id": job.client_job_id, "status": job.status,
             "stage": stage, "message": message,
             "spec": job.spec, "progress": job.progress, "credits": h3_billing.frozen(job.spec)["credits"],
             "test_mode": not bool(job.spec.get("_billing")), "pricing": h3_billing.frozen(job.spec),
@@ -214,6 +220,7 @@ def snapshot(job):
             "result_url": f"/api/v1/cloud/video/jobs/{job.id}/result" if job.status == "succeeded" else None,
             "timings": job.timings, "created_at": job.created_at, "started_at": job.started_at,
             "finished_at": job.finished_at}
+    return tela.receipt(row, db, job)
 
 
 @router.get("/pricing")
@@ -227,8 +234,7 @@ def public_pricing():
                         headers={"Cache-Control": "no-store"})
 
 
-@router.get("/capabilities")
-def capabilities(user: CurrentUser):
+def _legacy_capabilities(user):
     return {"enabled": feature_enabled(user), "test_mode": False, "pricing": h3_billing.pricing(), "model": MODEL,
             "workflow_revision": REVISION, "fps": 24, "resolutions": [{"width": w, "height": h} for w, h in RESOLUTIONS],
             "default_resolutions": DEFAULT_RESOLUTIONS,
@@ -237,6 +243,28 @@ def capabilities(user: CurrentUser):
             "duration_limit_enforced": True, "audio_supported": feature_enabled(user) and audio_enabled(user),
             "max_upload_bytes": MAX_UPLOAD, "frame_divisor": 17, "frame_remainder": 5,
             "frame_rule": {"divisor": 17, "remainder": 5}}
+
+
+def _queue_full(db, user):
+    count = db.scalar(select(func.count()).select_from(CloudVideoJob).where(
+        CloudVideoJob.user_id == user.id, CloudVideoJob.status.not_in(TERMINAL)))
+    return count >= int(os.environ.get("CLOUD_VIDEO_MAX_PENDING_PER_USER", "6"))
+
+
+@router.get("/capabilities")
+def capabilities(user: CurrentUser, db: Db, tela_protocol: str | None = None):
+    legacy = _legacy_capabilities(user)
+    # Old clients submit legacy quotes even when the account is enrolled in Tela.
+    if tela_protocol != tela.ROUTE["protocol"]:
+        return legacy
+    return tela.capabilities(legacy, user,
+                             queue_full=tela.enrolled(user) and _queue_full(db, user))
+
+
+def _check_tela(user, spec):
+    # Do not reload prices while accepting an unexpired, already frozen quote.
+    caps = tela.capabilities({"enabled": feature_enabled(user), "audio_supported": audio_enabled(user)}, user)
+    tela.check_spec(spec, caps)
 
 
 def audio_enabled(user):
@@ -346,6 +374,12 @@ async def upload_asset(db: Db, user: CurrentUser, kind: Literal["image", "audio"
 def quote(body: QuoteRequest, db: Db, user: CurrentUser):
     require_enabled(user)
     spec = normalize_spec(body.spec)
+    native = "reference_audio_lipsync" in spec
+    if native:
+        spec.update(tela.ROUTE)
+        _check_tela(user, spec)
+        if _queue_full(db, user):
+            raise HTTPException(429, "当前账户集群任务已满，暂不接受新报价")
     spec["_billing"] = h3_billing.price(spec["duration_seconds"])
     asset = db.scalar(select(CloudVideoAsset).where(CloudVideoAsset.id == spec["reference_image_asset_id"], CloudVideoAsset.user_id == user.id))
     if asset is None or asset.kind != "image" or aware(asset.expires_at) <= utcnow() or not storage_path(asset.storage_key).is_file():
@@ -354,12 +388,16 @@ def quote(body: QuoteRequest, db: Db, user: CurrentUser):
     record = CloudVideoQuote(id=identifier("h3quote"), user_id=user.id, spec=spec, expires_at=utcnow() + timedelta(minutes=15))
     db.add(record)
     db.commit()
-    return {"quote_id": record.id, "spec": record.spec, "credits": h3_billing.frozen(record.spec)["credits"], "test_mode": False,
-            "pricing": h3_billing.frozen(record.spec), "expires_at": record.expires_at}
+    response = {"quote_id": record.id, "spec": record.spec, "credits": h3_billing.frozen(record.spec)["credits"],
+                "test_mode": False, "pricing": h3_billing.frozen(record.spec), "expires_at": aware(record.expires_at)}
+    if native:
+        response.update(unit=tela.UNIT, available_credits=tela.available(db, user.id))
+    return response
 
 
 @router.post("/jobs", status_code=201)
-def create_job(body: JobRequest, db: Db, user: CurrentUser):
+def create_job(body: JobRequest, db: Db, user: CurrentUser,
+               idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
     require_enabled(user)
     db.scalar(select(User).where(User.id == user.id).with_for_update())
     client_id = body.client_job_id or identifier("h3client")
@@ -367,35 +405,52 @@ def create_job(body: JobRequest, db: Db, user: CurrentUser):
     if existing:
         if existing.quote_id != body.quote_id:
             raise HTTPException(409, "client_job_id already used for a different quote")
-        return snapshot(existing)
+        tela.check_identity(existing.spec, body.client_job_id, idempotency_key)
+        return snapshot(existing, db)
     record = db.scalar(select(CloudVideoQuote).where(CloudVideoQuote.id == body.quote_id, CloudVideoQuote.user_id == user.id).with_for_update())
     if record is None:
         raise HTTPException(404, "Quote not found")
+    tela.check_identity(record.spec, body.client_job_id, idempotency_key)
     existing = db.scalar(select(CloudVideoJob).where(CloudVideoJob.quote_id == record.id))
     if existing:
         if body.client_job_id is not None and existing.client_job_id != client_id:
             raise HTTPException(409, "Quote already submitted with a different client_job_id")
-        return snapshot(existing)
+        return snapshot(existing, db)
+    native = "reference_audio_lipsync" in record.spec
     if aware(record.expires_at) <= utcnow():
+        if native:
+            return tela.rejected(422, "QUOTE_EXPIRED", "报价已过期，请重新确认")
         raise HTTPException(409, "Quote expired; request a new quote")
+    if native:
+        _check_tela(user, record.spec)
+        if not record.spec.get("_billing"):
+            raise HTTPException(409, "Tela 报价缺少冻结费率")
     if record.spec['width'] * record.spec['height'] > MAX_VIDEO_PIXELS:
         raise HTTPException(422, "H3 output exceeds the 1664 x 936 total-pixel limit; request a new quote")
     asset = db.get(CloudVideoAsset, record.spec["reference_image_asset_id"])
+    if native and asset and aware(asset.expires_at) <= utcnow():
+        raise HTTPException(404, "Reference image expired")
     if asset is None or asset.kind != "image" or asset.user_id != user.id or not storage_path(asset.storage_key).is_file():
         raise HTTPException(404, "Reference image unavailable")
     require_audio_asset(db, user, record.spec)
-    count = db.scalar(select(func.count()).select_from(CloudVideoJob).where(CloudVideoJob.user_id == user.id, CloudVideoJob.status.not_in(TERMINAL)))
-    if count >= int(os.environ.get("CLOUD_VIDEO_MAX_PENDING_PER_USER", "6")):
+    if _queue_full(db, user):
+        if native:
+            return tela.rejected(429, "CONCURRENCY_FULL", "当前账户集群任务已满")
         raise HTTPException(429, "Too many pending H3 test jobs")
     job = CloudVideoJob(id=identifier("h3job"), user_id=user.id, quote_id=record.id, client_job_id=client_id, spec=dict(record.spec), status="queued")
     db.add(job)
-    h3_billing.reserve(db, job)
     try:
+        h3_billing.reserve(db, job)
         db.commit()
+    except HTTPException as exc:
+        db.rollback()
+        if native and exc.status_code == 409 and exc.detail == "Insufficient credits":
+            return tela.rejected(402, "INSUFFICIENT_CREDITS", "可用积分不足")
+        raise
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, "Submission conflict; look up client_job_id before retrying") from None
-    return snapshot(job)
+    return snapshot(job, db)
 
 
 @router.get("/jobs/by-client-id/{client_job_id}")
@@ -403,12 +458,12 @@ def get_by_client(client_job_id: str, db: Db, user: CurrentUser):
     job = db.scalar(select(CloudVideoJob).where(CloudVideoJob.user_id == user.id, CloudVideoJob.client_job_id == client_job_id))
     if job is None:
         raise HTTPException(404, "Video job not found")
-    return snapshot(job)
+    return snapshot(job, db)
 
 
 @router.get("/jobs/{job_id}")
 def get_job(job_id: str, db: Db, user: CurrentUser):
-    return snapshot(owned_job(db, user, job_id))
+    return snapshot(owned_job(db, user, job_id), db)
 
 
 @router.post("/jobs/{job_id}/cancel")
@@ -420,7 +475,7 @@ def cancel_job(job_id: str, db: Db, user: CurrentUser):
         job.status = "cancelling"
     h3_billing.settle(db, job)
     db.commit()
-    return snapshot(job)
+    return snapshot(job, db)
 
 
 @router.get("/jobs/{job_id}/result")
@@ -433,4 +488,5 @@ def result(job_id: str, db: Db, user: CurrentUser):
     path = storage_path(job.result_path)
     if not path.is_file():
         raise HTTPException(404, "Video result unavailable")
+    tela.check_download(job, path)
     return FileResponse(path, media_type="video/mp4", filename=f"{job.id}.mp4", headers={"Cache-Control": "private, no-store"})

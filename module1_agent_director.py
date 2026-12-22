@@ -23,7 +23,7 @@ from backend.app.indextts25_local import (
     load_indextts25_config,
     resolve_voice_reference,
 )
-from backend.app.qwen_tts import QwenTtsError, detect_language_type, synthesize_to_file
+from backend.app.qwen_tts import QwenTtsError, detect_language_type, model_for_voice, synthesize_to_file
 from backend.app.tts_segmentation import (
     INDEXTTS25_SEGMENT_MAX_TOKENS,
     segment_indextts25_text,
@@ -79,7 +79,7 @@ def parse_args():
         default="indextts25",
     )
     parser.add_argument("--drama3-reference-text", default="", help="Drama 3 参考音频的准确文字稿")
-    parser.add_argument("--qwen-instructions", default="", help="Qwen3-TTS-Instruct-Flash 配音描述")
+    parser.add_argument("--qwen-instructions", default="", help="Qwen Audio 3.1 Flash 配音描述（需选择新版音色）")
     parser.add_argument("--qwen-voice", default="Elias", help="Qwen-TTS 系统音色")
     parser.add_argument(
         "--qwen-optimize-instructions",
@@ -907,18 +907,51 @@ def step2_indextts25_synthesize(chunks: list[str], args) -> tuple[list[Path], li
     return wav_paths, srt_entries
 
 
-def _normalize_qwen_audio(source: Path, destination: Path) -> None:
-    """Normalize Qwen audio and remove only the synthetic leading silence.
+def _trim_qwen_zero_prefix(path: Path) -> None:
+    """Keep 30 ms before the first nonzero PCM16 sample; never gate quiet speech."""
+    adjusted = path.with_name(f"{path.stem}.onset.wav")
+    try:
+        with wave.open(str(path), "rb") as audio:
+            params = audio.getparams()
+            if params.nchannels != 1 or params.sampwidth != 2 or params.framerate != 24000:
+                raise RuntimeError("Qwen-TTS 转码音频格式异常")
+            zeros = 0
+            while block := audio.readframes(24000):
+                # Floor to a complete frame: a nonzero sample can have a zero low byte.
+                leading = len(block) - len(block.lstrip(b"\0"))
+                zeros += leading // 2
+                if leading < len(block):
+                    break
+            else:
+                raise RuntimeError("Qwen-TTS 返回空音频或全静音，未重新合成，请核对原任务")
+            remove = zeros - round(params.framerate * 0.030)
+            if remove <= 0:
+                return
+            audio.setpos(remove)
+            with wave.open(str(adjusted), "wb") as output:
+                output.setparams(params)
+                while block := audio.readframes(24000):
+                    output.writeframesraw(block)
+        os.replace(adjusted, path)
+    finally:
+        adjusted.unlink(missing_ok=True)
+
+
+def _normalize_qwen_audio(source: Path, destination: Path, *, preserve_onset: bool = False) -> None:
+    """Normalize Qwen audio; standalone TTS opts out of the legacy threshold.
 
     Do not use a trailing silenceremove stage here: natural sentence pauses in
     a long cloud response are indistinguishable from the final tail to FFmpeg.
     """
     if not FFMPEG.is_file():
         raise FileNotFoundError(f"找不到 FFmpeg: {FFMPEG}")
+    filters = [] if preserve_onset else [
+        "-af", "silenceremove=start_periods=1:start_duration=0.10:start_threshold=-45dB:stop_periods=0",
+    ]
     result = subprocess.run(
         [
             str(FFMPEG), "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-            "-af", "silenceremove=start_periods=1:start_duration=0.10:start_threshold=-45dB:stop_periods=0",
+            *filters,
             "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(destination),
         ],
         capture_output=True,
@@ -928,6 +961,8 @@ def _normalize_qwen_audio(source: Path, destination: Path) -> None:
     )
     if result.returncode != 0 or not destination.is_file():
         raise RuntimeError(f"Qwen-TTS 音频转码失败: {result.stderr.strip()[:500]}")
+    if preserve_onset:
+        _trim_qwen_zero_prefix(destination)
 
 
 def _normalize_qwen_loudness(path: Path) -> None:
@@ -992,7 +1027,7 @@ def step2_qwen_synthesize(chunks: list[str], args) -> tuple[list[Path], list[str
     language_type = detect_language_type("\n".join(chunks))
     print(
         f"[QWEN_TTS] 开始云端配音：共 {len(chunks)} 句，并行数 {parallelism}，"
-        f"模型 {'qwen3-tts-instruct-flash' if instructions else 'qwen3-tts-flash'}，音色 {args.qwen_voice}，语言 {language_type}",
+        f"模型 {model_for_voice(args.qwen_voice)}，音色 {args.qwen_voice}，语言 {language_type}",
         flush=True,
     )
     progress_lock = threading.Lock()

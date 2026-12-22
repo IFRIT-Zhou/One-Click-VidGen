@@ -117,6 +117,49 @@ def _sheet_row(images, times, start, end):
     return sheet
 
 
+def _edge_bands(times, images, start, end):
+    """Local thumbnail measurements only. A steady letterbox is not a cut defect."""
+    import numpy as np
+
+    _, h, w, _ = images.shape
+    if min(h, w) < 32:
+        return []
+    peak = images.max(axis=-1)
+    # A dark field or fade is not a matte. Require both a lit interior and
+    # a near-full-length black edge with an abrupt brighter boundary.
+    interior = peak[:, h//4:3*h//4, w//4:3*w//4].mean(axis=(1, 2))
+    bands = []
+    for edge, pixels in (('top', peak), ('bottom', peak[:, ::-1]),
+                         ('left', peak.transpose(0, 2, 1)), ('right', peak[:, :, ::-1].transpose(0, 2, 1))):
+        size = pixels.shape[1]
+        strip = pixels[:, :size//4 + 4]
+        rows = (strip <= 18).mean(axis=2) >= .985
+        depths = (~rows).argmax(axis=1)
+        depths[(interior < 43) | (depths < 2) | (depths > size//4)] = 0
+        for i in np.flatnonzero(depths):
+            d = depths[i]
+            if (strip[i, d+1:d+4] >= 38).mean() < .55:
+                depths[i] = 0
+        i = 0
+        while i < len(depths):
+            first = i
+            i += 1
+            if not depths[first]:
+                continue
+            while (i < len(depths) and abs(depths[i] - depths[first]) <= 1
+                   and times[i] - times[i-1] <= 150000):
+                i += 1
+            last = i - 1
+            if (last - first < 2 or times[last] - times[first] < 80000
+                    or last < start - 2 or first > end + 1):
+                continue
+            phase = ('steady' if first < start and last >= end else 'out' if last < start
+                     else 'in' if first >= end else 'transition')
+            bands.append(dict(edge=edge, phase=phase, first_s=times[first]/1e6, last_s=times[last]/1e6,
+                              frames=i-first, depth_pct=round(float(np.median(depths[first:i]))*100/size, 1)))
+    return bands
+
+
 def _measure(source, at, length, sheet):
     import numpy as np
 
@@ -146,12 +189,18 @@ def _measure(source, at, length, sheet):
     if diffs[i-1] < .65:
         flags.append((i, '切点两帧近似相同'))
     warnings = [{'time_s': times[lo+j]/1e6, 'message': name} for j, name in flags]
+    bands = _edge_bands(times, images, start, end)
+    labels = {'top': '上沿', 'bottom': '下沿', 'left': '左侧', 'right': '右侧'}
+    for band in bands:
+        if band['phase'] != 'steady':
+            warnings.append({'time_s': band['last_s'] if band['phase'] == 'out' else band['first_s'],
+                             'message': f"疑似{labels[band['edge']]}连续黑边（约 {band['depth_pct']}%），请复看原片"})
     note = '；'.join(f"{item['time_s']:.4f}s {item['message']}" for item in warnings[:3])
-    if len(flags) > 3:
-        note += f'（共 {len(flags)} 处提示）'
+    if len(warnings) > 3:
+        note += f'（共 {len(warnings)} 处提示）'
     report = dict(cut_s=at, before_s=times[start-1]/1e6, after_s=times[start]/1e6,
                   delta=round(float(diffs[i-1]), 2), note=note or '未发现近黑帧或切点近重复',
-                  warnings=warnings)
+                  warnings=warnings, edge_bands=bands)
     if length:
         report.update(end_s=times[end]/1e6, frames=end-start)
     return report, _sheet_row(images, times, start, end) if sheet else None
@@ -210,7 +259,9 @@ def inspect_seams(data: SeamRequest, request: Request):
         if all('error' in s for s in seams):
             raise HTTPException(422, '；'.join(f"{s['cut_s']}s：{s['error']}" for s in seams))
         report = dict(scope='upload' if data.video_id else 'project_body', more_cuts=more, seams=seams,
-                      limits='delta 为切点前后缩略帧的平均通道差（0–255）。仅局部测量，不能判断内容、动作连贯或转场好坏。')
+                      limits='delta 为切点前后缩略帧的平均通道差（0–255）。edge_bands 仅估计切点附近连续暗边占画幅百分比，'
+                             'steady 表示跨切点持续，可能是有意留边。暗场或细边可能漏检，请复看原片，不要自动裁剪。'
+                             '仅局部测量，不能判断内容、动作连贯或转场好坏。')
         if rows:
             report['sheet'] = _save(user, rows)
         return report

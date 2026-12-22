@@ -94,7 +94,10 @@ def bind(document):
                     unavailable.append(op.name)
                     continue
                 properties['audio_path'] = {'type': 'string', 'minLength': 1,
-                    'description': '仅本地 Tela 对口型：配音绝对路径或本人 ocv://assets/、ocv://imports/ URI，1–14 秒。与 local_path 同级，省略 form.duration。'}
+                    'description': ('与 local_path 同级，限已授权绝对路径或本人 ocv://assets/、ocv://imports/ URI。'
+                                    '本地 Tela 对口型 1–14 秒，省略 form.duration。'
+                                    + ('集群 H3 仅在明确模式可用且允许上传时填写：lip 原声口型，rhythm 仅节奏。'
+                                       if 'cloud_h3' in form['properties'].get('backend', {}).get('enum', []) else ''))}
             binary = [k for k, v in form.get('properties', {}).items() if v.get('format') == 'binary']
             if binary != ['file']:
                 unavailable.append(op.name)

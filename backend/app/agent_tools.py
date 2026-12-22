@@ -38,6 +38,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .auth import require_user
+from .qwen_tts import QWEN_VOICES, UNSUPPORTED_DIRECTION, model_for_voice, voice_supports_instructions
 
 router = APIRouter(prefix='/api/agent/tools')
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -54,31 +55,11 @@ CLUSTER_MAX_TOTAL_CHARS = 5000
 DRAMA3_MAX_REFERENCE_BYTES = 1500
 CLUSTER_TERMINAL = {'failed', 'cancelled', 'expired'}
 _TASK_ID = re.compile(r'^tts_[a-f0-9]{16}$')
+_DESIGNED_VOICE = re.compile(r'designed:vd_[a-f0-9]{16}')
 _ACTIVE: dict[tuple[int, str], dict] = {}
 _LOCK = threading.RLock()  # also held while a resume re-reads state and claims the task (no network inside)
 _LOCAL_GPU = threading.Condition()
 _GPU_QUEUE: list[tuple[int, str]] = []  # head owns this tool's single local slot
-
-
-# Same names and descriptions as the OCV voice picker (frontend useWorkspace.js qwenVoiceGroups).
-QWEN_VOICES = {
-    'Elias': '墨讲师 · 女性讲述感（默认）', 'Eldric Sage': '沧明子 · 沉稳睿智老者', 'Vincent': '田叔 · 沙哑烟嗓男声',
-    'Neil': '阿闻 · 新闻主持男声', 'Arthur': '徐大爷 · 沧桑老者', 'Seren': '小婉 · 舒缓女声',
-    'Maia': '四月 · 知性温柔女声', 'Serena': '苏瑶 · 温柔自然女声', 'Cherry': '芊悦 · 阳光亲切女声',
-    'Ethan': '晨煦 · 温暖活力男声', 'Chelsie': '千雪 · 二次元女友', 'Momo': '茉兔 · 撒娇搞怪女声',
-    'Vivian': '十三 · 可爱小暴躁女声', 'Moon': '月白 · 率性帅气男声', 'Kai': '凯 · 温柔耳语男声',
-    'Nofish': '不吃鱼 · 设计师男声', 'Bella': '萌宝 · 萝莉女声', 'Mia': '乖小妹 · 温顺女声',
-    'Mochi': '沙小弥 · 小大人男声', 'Bellona': '燕铮莺 · 洪亮鲜活女声', 'Bunny': '萌小姬 · 小萝莉女声',
-    'Nini': '邻家妹妹 · 亲切女声', 'Pip': '顽屁小孩 · 男童声', 'Stella': '少女阿月 · 少女声',
-    'Jennifer': '詹妮弗 · 电影感美语女声', 'Ryan': '甜茶 · 戏感美语男声', 'Katerina': '卡捷琳娜 · 成熟御姐',
-    'Aiden': '艾登 · 美语大男孩', 'Bodega': '博德加 · 西班牙语男声', 'Sonrisa': '索尼莎 · 拉美女声',
-    'Alek': '阿列克 · 俄语男声', 'Dolce': '多尔切 · 意大利语男声', 'Sohee': '素熙 · 韩语女声',
-    'Ono Anna': '小野杏 · 日语女声', 'Lenn': '莱恩 · 德语男声', 'Emilien': '埃米尔安 · 法语男声',
-    'Andre': '安德雷 · 磁性沉稳男声', 'Radio Gol': '拉迪奥·戈尔 · 男声', 'Jada': '上海-阿珍 · 上海女声',
-    'Dylan': '北京-晓东 · 北京男声', 'Li': '南京-老李 · 南京男声', 'Marcus': '陕西-秦川 · 陕西男声',
-    'Roy': '闽南-阿杰 · 闽南男声', 'Peter': '天津-李彼得 · 天津男声', 'Sunny': '四川-晴儿 · 四川女声',
-    'Eric': '四川-程川 · 四川男声', 'Rocky': '粤语-阿强 · 粤语男声', 'Kiki': '粤语-阿清 · 粤语女声',
-}
 
 
 class TtsRequest(BaseModel):
@@ -92,11 +73,14 @@ class TtsRequest(BaseModel):
         description='indextts25/drama3 用本机显卡（不花钱）；qwen 用阿里云（个人 API，计费）；cluster 用 OCV 集群（号池积分，单次最多 20 句）')
     tts_voice_id: str = Field(default='', max_length=180,
                               description='indextts25/drama3 的参考音色：OCV 推荐音色 ocv:…（见 ocv_agent_tts_voices，不填用默认的男中音解说）、'
-                                          '示例音色 voice_01.wav…，或 ocv_upload 回执的 result.data.asset.id 写成 upload:<id>')
+                                          '示例音色 voice_01.wav…，或 ocv_upload 回执的 result.data.asset.id 写成 upload:<id>。'
+                                          '仅 Drama 3 可用本人审核通过的 designed:<id>，须确认本地复配授权')
     drama3_reference_text: str = Field(default='', max_length=2000,
                                        description='drama3：参考音频里说的原话（不超过 1500 字节）。不填时 OCV 用本机语音识别自动听写并记住')
-    qwen_voice: str = Field(default='', max_length=80, description='qwen 的系统音色名，默认 Elias')
-    qwen_instructions: str = Field(default='', max_length=500, description='qwen 的语气说明（仅部分音色支持）')
+    designed_reference_confirmed: bool = Field(default=False, strict=True,
+        description='仅 Drama 3 复用本人设计音色：用户明确授权且服务条款允许时才传 true；自动使用试听 WAV 和原话')
+    qwen_voice: str = Field(default='', max_length=80, description='qwen 的系统音色名（默认 Elias）或本人审核通过的 designed:<id>；不接受云端原始 ID')
+    qwen_instructions: str = Field(default='', max_length=500, description='本句语气；仅用于 Qwen Audio 3.1 Flash 新音色或已审核的设计音色。默认 Elias 不支持。')
     cluster_voice_type: str = Field(default='', max_length=40, description='cluster 音色类型，见 ocv_cloud_voices')
     cluster_voice_id: str = Field(default='', max_length=200, description='cluster 音色 ID，见 ocv_cloud_voices')
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
@@ -436,7 +420,8 @@ def _check(task: dict):
 
 # ---------------------------------------------------------------- engines
 
-def _local_command(data: TtsRequest, user: int, task_id: str, work: Path, chunks_path: Path) -> list[str]:
+def _local_command(data: TtsRequest, user: int, task_id: str, work: Path, chunks_path: Path,
+                   *, preview: Path | None = None) -> list[str]:
     script = work / 'script.txt'
     script.write_text('\n'.join(json.loads(chunks_path.read_text(encoding='utf-8'))), encoding='utf-8')
     command = [sys.executable, str(PROJECT_ROOT / 'module1_agent_director.py'),
@@ -447,6 +432,8 @@ def _local_command(data: TtsRequest, user: int, task_id: str, work: Path, chunks
                '--tts-parallelism', '1', '--user-id', str(user)]
     command += ['--tts-voice-id', data.tts_voice_id or default_voice()]
     if data.engine == 'drama3':
+        if preview is not None:
+            command += ['--tts-voice-path', str(preview)]
         command += ['--drama3-reference-text', data.drama3_reference_text]
     if data.emotion.strip():
         command += ['--tts-emotion', data.emotion.strip(), '--tts-emotion-weight', str(data.emotion_weight)]
@@ -523,7 +510,14 @@ def _synthesize_local(folder: Path, user: int, task_id: str, data: TtsRequest, c
                 _check(task)
                 _LOCAL_GPU.wait(timeout=.5)
         _check(task)
-        if data.engine == 'drama3' and not data.drama3_reference_text.strip():
+        preview = None
+        if data.engine == 'drama3' and _DESIGNED_VOICE.fullmatch(data.tts_voice_id):
+            # Recheck after waiting for the GPU. This is not an upload or an ASR request.
+            preview, text = _drama_preview(data, user)
+            write_state(folder, drama3_reference_text_used=text, drama3_reference_text_source='本人设计音色的试听原话')
+            data = data.model_copy(update={'drama3_reference_text': text})
+            _check(task)
+        elif data.engine == 'drama3' and not data.drama3_reference_text.strip():
             write_state(folder, phase='transcribing', resource='local_gpu', progress='正在用本机语音识别听写参考音频里的原话（不花钱）')
             from .indextts25_local import load_indextts25_config, resolve_voice_reference
             from .voice_reference_text import reference_text_for
@@ -534,7 +528,7 @@ def _synthesize_local(folder: Path, user: int, task_id: str, data: TtsRequest, c
             _check(task)
         write_state(folder, phase='synthesizing', resource='local_gpu', progress=f'正在本机合成 {len(chunks)} 段')
         shutil.rmtree(work / 'segments', ignore_errors=True)
-        _run_local(_local_command(data, user, task_id, work, work / 'chunks.json'), task)
+        _run_local(_local_command(data, user, task_id, work, work / 'chunks.json', preview=preview), task)
     finally:
         with _LOCAL_GPU:
             _GPU_QUEUE.remove(key)
@@ -747,7 +741,7 @@ def _synthesize_cluster(folder: Path, user: int, task_id: str, data: TtsRequest,
     return _manifest_files(work, len(chunks))
 
 
-def _synthesize_qwen(folder: Path, data: TtsRequest, chunks: list[str], task: dict, resend_unknown: bool):
+def _synthesize_qwen(folder: Path, user: int, data: TtsRequest, chunks: list[str], task: dict, resend_unknown: bool):
     """One request per chunk; every stage is saved so a later run never pays twice for the same chunk:
 
     chunk_N.sending        request about to be sent (no answer yet)
@@ -758,7 +752,7 @@ def _synthesize_qwen(folder: Path, data: TtsRequest, chunks: list[str], task: di
     caller explicitly agrees (resend_unknown=true): that may be billed again."""
     from module1_agent_director import _apply_audio_controls, _normalize_qwen_audio, _normalize_qwen_loudness
     from .qwen_tts import (QwenTtsDownloadError, QwenTtsError, QwenTtsUnknown, _incomplete_audio,
-                           detect_language_type, fetch_audio, submit_synthesis)
+                           _submit_designed_synthesis, detect_language_type, fetch_audio, submit_synthesis)
     parts_dir = folder / 'work' / 'qwen'
     parts_dir.mkdir(parents=True, exist_ok=True)
     files = [parts_dir / f'chunk_{index:03d}.wav' for index in range(1, len(chunks) + 1)]
@@ -777,9 +771,6 @@ def _synthesize_qwen(folder: Path, data: TtsRequest, chunks: list[str], task: di
     if blocked and not resend_unknown:
         raise UnknownOutcome(f'第 {"、".join(map(str, blocked))} 段已提交但结果不明或音频链接已失效，可能已经计费；'
                              '为避免重复计费没有自动重新合成')
-    for index in blocked:  # the caller agreed to pay again for exactly these chunks
-        for marker in paths(files[index - 1]):
-            marker.unlink(missing_ok=True)
     language = detect_language_type('\n'.join(chunks))
     for index, (chunk, target) in enumerate(zip(chunks, files), 1):
         if target.is_file():
@@ -789,12 +780,23 @@ def _synthesize_qwen(folder: Path, data: TtsRequest, chunks: list[str], task: di
         if source.is_file() and accepted.is_file() and _incomplete_audio(source):
             source.unlink()  # a truncated file left by an older version: fetch the same audio again
         if not source.is_file():
-            if not accepted.is_file():
+            if index in blocked or not accepted.is_file():
+                # Binding is needed only for a new POST, never to finish an accepted download.
+                # Keep any old uncertainty markers until this specific segment can actually run.
+                binding = _qwen_binding(data, user) if _DESIGNED_VOICE.fullmatch(data.qwen_voice) else None
+                _check(task)
                 write_state(folder, progress=f'Qwen 合成第 {index}/{len(chunks)} 段')
                 sending.write_text(str(time.time()), encoding='utf-8')
+                if index in blocked:
+                    # The new guard must exist before retiring an expired, paid result.
+                    accepted.unlink(missing_ok=True)
+                    expired.unlink(missing_ok=True)
                 try:
-                    audio = submit_synthesis(text=chunk, instructions=data.qwen_instructions,
-                                             voice=data.qwen_voice or 'Elias', language_type=language)
+                    if binding is not None:
+                        audio = _submit_designed_synthesis(binding, text=chunk, instructions=data.qwen_instructions)
+                    else:
+                        audio = submit_synthesis(text=chunk, instructions=data.qwen_instructions,
+                                                 voice=data.qwen_voice or 'Elias', language_type=language)
                 except QwenTtsUnknown as exc:
                     raise UnknownOutcome(f'第 {index} 段：{exc}') from exc
                 except QwenTtsError as exc:
@@ -813,7 +815,7 @@ def _synthesize_qwen(folder: Path, data: TtsRequest, chunks: list[str], task: di
                     raise UnknownOutcome(f'第 {index} 段已合成计费，但音频链接已失效；重新合成会再次计费') from exc
                 raise RuntimeError(f'第 {index} 段：{exc}；用 resume 再次取回，不会重新合成') from exc
         tmp = target.with_suffix('.tmp.wav')
-        _normalize_qwen_audio(source, tmp)
+        _normalize_qwen_audio(source, tmp, preserve_onset=True)
         _normalize_qwen_loudness(tmp)
         _apply_audio_controls(tmp, speed=data.speed, volume=data.volume, pitch=data.pitch)
         tmp.replace(target)
@@ -841,7 +843,7 @@ def _worker(folder: Path, user: int, task_id: str, task: dict, resend_unknown: b
         if data.engine == 'cluster':
             files = _synthesize_cluster(folder, user, task_id, data, chunks, task, allow_create)
         elif data.engine == 'qwen':
-            files = _synthesize_qwen(folder, data, chunks, task, resend_unknown)
+            files = _synthesize_qwen(folder, user, data, chunks, task, resend_unknown)
         else:
             if plan.get('retake_of'):
                 source = _folder(user, plan['retake_of'])
@@ -962,8 +964,54 @@ def _voice_upload_dir(user: int) -> Path:
     return (WORK_ROOT.parent / 'editor').resolve() / f'user_{user}' / 'uploads'
 
 
+def _validate_design_route(data: TtsRequest):
+    refs = (data.tts_voice_id, data.qwen_voice, data.cluster_voice_id, data.cluster_voice_type)
+    if not data.designed_reference_confirmed and not any(
+            value.strip().lower().startswith(('designed:', 'vd_')) for value in refs):
+        return
+    if data.cluster_voice_type or data.cluster_voice_id or data.drama3_reference_text or data.emotion:
+        raise ValueError('设计音色不得混用集群音色、情绪向量或手填参考原话。')
+    if (data.engine == 'qwen' and _DESIGNED_VOICE.fullmatch(data.qwen_voice)
+            and not data.tts_voice_id and not data.designed_reference_confirmed):
+        return
+    if (data.engine == 'drama3' and _DESIGNED_VOICE.fullmatch(data.tts_voice_id)
+            and not data.qwen_voice and not data.qwen_instructions):
+        if not data.designed_reference_confirmed:
+            raise ValueError('请先确认用户授权且服务条款允许本地复配，再传 designed_reference_confirmed=true。')
+        return
+    raise ValueError('设计音色仅用本人完整的 designed:<id> 引用。Qwen 只填 qwen_voice；'
+                     'Drama 3 只填 tts_voice_id 并确认本地复配授权。')
+
+
+def _qwen_binding(data: TtsRequest, user: int) -> tuple:
+    from .agent_voice_design import resolve_qwen
+    from .qwen_tts import AUDIO_MODEL
+    _validate_design_route(data)
+    connection, voice_id, model = resolve_qwen(user, data.qwen_voice)
+    if not voice_id or model != AUDIO_MODEL:
+        raise ValueError('无法确认设计音色的绑定模型，未提交合成。')
+    return connection, voice_id, model
+
+
+def _drama_preview(data: TtsRequest, user: int) -> tuple[Path, str]:
+    from .agent_voice_design import resolve_drama
+    from .drama3_local import validate_reference_audio
+    _validate_design_route(data)
+    path, text = resolve_drama(user, data.tts_voice_id)
+    if not text.strip() or len(text.encode('utf-8')) > DRAMA3_MAX_REFERENCE_BYTES:
+        raise ValueError('设计音色的试听原话为空或超过 1500 字节，不能用于本地复配。')
+    validate_reference_audio(path)
+    return path, text
+
+
 def _precheck(data: TtsRequest, user: int) -> dict | None:
     """Return the checked cluster identity before planning/queueing can race with a login change."""
+    # Never silently substitute a default (possibly billable) voice for a misplaced reference.
+    if ((data.engine != 'qwen' and data.qwen_voice)
+            or (data.engine not in LOCAL_ENGINES and data.tts_voice_id)
+            or (data.engine != 'cluster' and data.cluster_voice_id)):
+        raise ValueError('音色字段与所选引擎不符。Qwen 用 qwen_voice；本机用 tts_voice_id；集群用 cluster_voice_id。')
+    _validate_design_route(data)
     if data.engine == 'cluster':
         if not data.cluster_voice_id:
             raise ValueError('集群配音需要 cluster_voice_id；先用 ocv_cloud_voices 查看可用音色')
@@ -979,11 +1027,15 @@ def _precheck(data: TtsRequest, user: int) -> dict | None:
             raise ValueError('无法确认当前登录的集群账号，没有提交；请在 OCV 里重新登录集群后再试')
         return identity
     elif data.engine == 'qwen':
-        from .qwen_tts import voice_supports_instructions
+        if _DESIGNED_VOICE.fullmatch(data.qwen_voice):
+            _qwen_binding(data, user)
+            return
         if not os.getenv('DASHSCOPE_API_KEY', '').strip():
             raise ValueError('还没有配置 Qwen 配音的 API Key：请用户在 OCV 语音参数里保存 DASHSCOPE_API_KEY')
-        if data.qwen_instructions.strip() and not voice_supports_instructions(data.qwen_voice or 'Elias'):
-            raise ValueError('所选 Qwen 音色不支持语气说明；清空 qwen_instructions，或换一个支持的音色')
+        if data.qwen_voice.strip() and data.qwen_voice.strip() not in QWEN_VOICES:
+            raise ValueError('请从 ocv_agent_tts_voices 中重新选择 Qwen 系统音色。')
+        if data.qwen_instructions.strip() and not voice_supports_instructions(data.qwen_voice):
+            raise ValueError(UNSUPPORTED_DIRECTION)
     else:
         if data.engine == 'drama3':
             reference = data.drama3_reference_text.strip()
@@ -992,6 +1044,9 @@ def _precheck(data: TtsRequest, user: int) -> dict | None:
             from .drama3_local import ready
             if not ready():
                 raise ValueError('本机 Drama 3 组件未安装完整；可改用 indextts25 或其他引擎')
+            if _DESIGNED_VOICE.fullmatch(data.tts_voice_id):
+                _drama_preview(data, user)
+                return
         from .indextts25_local import load_indextts25_config, resolve_voice_reference
         config = load_indextts25_config()
         voice_id = (data.tts_voice_id or default_voice()).strip()
@@ -1175,8 +1230,10 @@ def _retake(user: int, task_id: str, changes: list[RetakeSentence]) -> dict:
                 r['text'] != (wanted.get(i) or old['text']) or r['paragraph_id'] != old.get('paragraph_id')
                 for i, (r, old) in enumerate(zip(rows, previous), 1)):
             raise ValueError('补录文字须保留句子和段落边界，请检查句末标点及空白')
-        source = source.model_copy(update={'text': text,
-            'drama3_reference_text': state.get('drama3_reference_text_used') or source.drama3_reference_text})
+        update = {'text': text}
+        if not _DESIGNED_VOICE.fullmatch(source.tts_voice_id):
+            update['drama3_reference_text'] = state.get('drama3_reference_text_used') or source.drama3_reference_text
+        source = source.model_copy(update=update)
     except (KeyError, ValueError) as exc:
         raise HTTPException(422, str(exc)[:500]) from exc
     retake = {'retake_of': task_id, 'original_sha256': result['audio_sha256']}
@@ -1283,7 +1340,7 @@ def voices(request: Request,
     user = _user(request)
     from .indextts25_local import VOICE_IDS, load_indextts25_config, voice_presets
     from .drama3_local import ready as drama3_ready
-    from .qwen_tts import DEFAULT_VOICE, INSTRUCT_COMPATIBLE_VOICES
+    from .qwen_tts import DEFAULT_VOICE
     # File checks only. A missing or unreadable optional component must not hide other voices.
     def component_ready(check):
         try:
@@ -1305,18 +1362,27 @@ def voices(request: Request,
                            'uploaded': [item['id'] for item in uploaded['items']], 'uploaded_page': uploaded},
             'drama3': {'component_ready': component_ready(drama3_ready),
                        'cost': '本机显卡，不计费（需已安装 Drama 3 组件）', 'voice_field': 'tts_voice_id',
-                       'voices': '与 indextts25 相同（推荐音色、示例音色与上传音色；上传音色见 engines.indextts25.uploaded_page）',
+                       'designed_voice': '本人设计音色审核通过，用户明确授权且条款允许时，传 tts_voice_id="designed:<id>" '
+                                         '及 designed_reference_confirmed=true。使用 3–30 秒试听及原话，不填参考文字；'
+                                         '本地复配效果可能与云端不同。',
+                       'voices': '常规音色与 indextts25 相同（推荐、示例与上传音色；见 engines.indextts25.uploaded_page），另支持设计音色',
                        'reference_text': 'drama3_reference_text 填参考音频里说的原话；不填时 OCV 用本机语音识别自动听写，'
                                          '结果在状态的 drama3_reference_text_used 里，同一段音频只识别一次'},
-            'qwen': {'cost': '阿里云个人 API，按字数计费', 'voice_field': 'qwen_voice', 'default': DEFAULT_VOICE,
-                     'voices': [{'id': name, 'description': label, 'supports_instructions': name in INSTRUCT_COMPATIBLE_VOICES}
+            'qwen': {'cost': '阿里云个人 API，基础版按字符、3.1 Flash 按输入和输出 Token 计费',
+                     'voice_field': 'qwen_voice', 'default': DEFAULT_VOICE,
+                     'voices': [{'id': name, 'description': label, 'model': model_for_voice(name),
+                                 'supports_instructions': voice_supports_instructions(name)}
                                 for name, label in QWEN_VOICES.items()],
-                     'note': 'Qwen 只能用这些系统音色，不能用上传的声音；supports_instructions=true 的音色可填 qwen_instructions 语气说明'},
+                     'designed_voice': '可另用本人审核通过的 qwen_voice="designed:<id>"，支持 qwen_instructions，'
+                                       '沿用绑定模型，合成新台词另计费。不接受云端原始音色 ID。',
+                     'note': '使用系统音色时，语气说明 qwen_instructions 仅可搭配 supports_instructions=true 的新音色；'
+                             '旧语气模型已下线，不擅自清空描述或换声。'},
             'cluster': {'cost': '集群配音每开始的 200 字计一档，积分单价以服务端报价和结算为准', 'voice_field': 'cluster_voice_id',
                         'limit': f'单次最多 {CLUSTER_MAX_CHUNKS} 句（长句会占多段），更长请分批',
                         'note': '音色列表用 ocv_cloud_voices 读取，并填写 cluster_voice_type'},
         },
         'component_note': 'component_ready 仅检查本机组件文件，null 表示无法核实。未测试显卡、具体音色或外部服务；不可用时不要擅自改用付费渠道。',
+        'design_hint': '想按文字创造新声音，先查 ocv_agent_voice_design_options；已有设计音色用 ocv_agent_voice_design_list 找回本人 voice_ref。',
         'upload_hint': '自己的参考音色用 ocv_upload 上传（WAV/MP3/FLAC），把上传回执里的 id（result.data.asset.id）直接写成 '
                        'tts_voice_id="upload:<id>"，无需出现在首页。可用 query.upload_id 精确核对，或按 uploaded_page.next_offset '
                        '传 query.offset 翻页；同名音色以 items[].id 为准，不能用原文件名代替。',

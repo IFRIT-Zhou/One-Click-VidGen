@@ -1,33 +1,48 @@
-# 一键成片 / One-Click VidGen
+# OCV 一键成片 · One-Click VidGen
 
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](./LICENSE)
+[English](./README.en.md) · [图文成片](https://www.bilibili.com/video/BV1ouY16zE8j?p=2) · [动态口播《逍遥游》](https://www.bilibili.com/video/BV1tmHQ6UExA) · [Windows 安装](#windows) · [连接我的 AI](#connect-ai) · [AGPL-3.0-only](./LICENSE)
 
-一个由 FastAPI 后端和 Vue 前端组成的 AI 视频生产工作台。支持 IndexTTS-2.5 本地 GPU、
-集群 GPU 加速、Qwen-TTS 云端配音以及已有音频；流水线包括字幕识别与校对、Agent
-0/1/2 全文理解与语义分镜、第三方图像接口生图、画面精修、时序调整、BGM 和视频合成。
+**把一篇原稿做成有配音、字幕和分镜的解说视频。** 哪句话没念好就单独重配，哪个镜头不满意就只改那一镜，不必整条重做。
 
-## 给 AI 智能体 / For AI agents
+可以自己用 Windows 工作台，也可以让 WorkBuddy、Codex、Claude 或 Cursor 通过本地 MCP 服务调用其中一项能力。**只要一段素材，不用先建项目。**
 
-**如果用户说“安装 OCV 并用它做视频”**：先在执行任务的电脑上核实是否已有 OCV。普通用户优先用 Windows 整合包，源码仓库不含便携环境和模型。手机遥控 WorkBuddy 时，软件和连接都在那台电脑上。找到仓库、写好启动脚本、装好依赖都不代表能调用 OCV。
+| 你手里有什么 | 想做什么 | 从哪里开始 |
+| --- | --- | --- |
+| 一篇文案或一段旁白 | 做带字幕的科普、故事或口播短片 | 图文 / 动态视频项目，可分步检查提示词和分镜 |
+| 一张获授权的人像和一段原声 | 让照片里的人按录音开口说话 | 原声对口型，先检查可用引擎，别把配上旁白当成口型同步 |
+| 一句台词、一张参考图或一段 BGM | 只取配音、生成透明 PNG、图生视频或找音乐卡点 | [独立素材工具](./plugins/codex_bridge/AI_GUIDE.md)，按当前渠道能力选择 |
+| 做过的 OCV 项目 | 改字幕、换画面、调整节奏再导出 | 打开原项目，保留已经满意的素材 |
 
-在当前对话实际调用 `ocv_guide(topic="start")` 和 `ocv_connection`，确认 `connected=true` 再核对所需工具。没连通就说明卡在哪一步，先解决连接；未经同意不改用别的工具代做。口播按原稿，先分清人物出镜或画外音，不擅自改成配图轮播。配乐用用户的音乐或经授权的专业音乐服务，不用代码编曲。交付时分别说明 OCV 实际做了什么（附任务号或结果引用）、哪些是外部剪辑。
+<a id="windows"></a>
+## 在 Windows 上开始
 
-OCV 提供本地 MCP 服务。Claude Code、Codex、Cursor 等智能体可以只取一段配音、一张透明 PNG、一段图生视频或原声对口型素材，无需建项目；也可以在工作台从文案做完整视频、接着改已有作品。见 [AI 创作与操作指南](plugins/codex_bridge/AI_GUIDE.md)。
-便携版手动制作直接打开 Launcher，无需安装 MCP。需要接入 AI 时，打开左侧「AI 助手」：
+1. **第一次用**：查看[作者的图文教程与整合包说明](https://www.bilibili.com/video/BV1ouY16zE8j)。教程展示的是当时的版本，最新包请通过[官方联系页](https://oneclickvidgen.com/contact/)核对。GitHub 的 Download ZIP 是源码，不带便携环境和模型。
+2. **已经装好**：打开 `OCV_Launcher.exe` 进入工作台。只想手动制作，到这里就可以开始，不需要安装技能或 MCP。
+3. **没有独显**：可用已有配音，或选择可用的云端服务。集群、个人 API 可能收费及外发素材；本地 H3 需要相应显卡、模型和许可。项目和 OCV-T 都可查询[集群 Tela 4+2](docs/h3-cluster-status.md)，图生视频、音频节奏参考和原声对口型以实际返回的可用模式为准。
+
+<a id="connect-ai"></a>
+## 让 AI 帮你做视频 / For AI agents
+
+可选的 [OCV 视频技能（SKILL.md）](./skills/ocv-video/SKILL.md) 帮助智能体识别任务、检查安装和选择工具。**导入技能不等于安装 OCV，也不会自动授权生成。** 已经连好 MCP 的用户可以直接说：
+
+> 我想用一张照片和自己的录音做一段说话视频。先检查这台电脑能不能做、哪些步骤会收费。不要上传，也不要开始生成。
+
+初次连接，请在运行 OCV 的电脑上打开左侧「AI 助手」。用手机遥控 WorkBuddy 时，也要在那台电脑上连接。
 
 1. WorkBuddy、Codex、Claude Code、Claude 桌面版和 Cursor 选「本机直连 → 登记到本机 AI 工具」，不需要开启网址入口。未检测到 WorkBuddy 时，可按[手动连接步骤](plugins/codex_bridge/README_MCP.md#workbuddy)操作。Cindy 等客户端选[网址连接](plugins/codex_bridge/README_HTTP.md)。如果缺少连接组件，按页面提示安装并刷新。
-2. 点「复制检查指令」，在 AI 工具里新开对话，粘贴并发送。登记过不代表当前对话已经连通。
+2. 点「复制检查指令」，在 AI 工具里新开对话，粘贴并发送。登记过不代表当前对话已经连通。以前已连接、保存文件夹后仍被拒？在「本机直连 → 素材授权未生效？检查旧连接」选择当前工具，按提示[升级素材授权](plugins/codex_bridge/README_MCP.md#权限与素材)。
 3. 从「接上后，试着这样说」里复制示例，换成自己的需求。检查连接不用开放生成；实际制作前按需设置「AI 权限」和「AI 预算」。详见 [AGENTS.md](./AGENTS.md)。
 4. 交片后在「AI 助手 → AI 制作回执」按编号核对。比如 OCV 生成了配音、你的 AI 自己剪辑并导出，两边会分开列。外部工作由 AI 自述；未提供回执时可看最近的制作记录，不能把多次任务当作一部作品。没记录时，请 AI 出示任务号，不要重新生成来补证明。
 
-OCV's local MCP server provides standalone voice-over, images, image-to-video and lip sync as well as full video projects. Run the setup once and it registers
-itself with the AI tools installed on the machine — see [AGENTS.md](./AGENTS.md).
+**给智能体**：安装前先核实执行电脑和现有安装。在当前对话调用 `ocv_guide(topic="start")` 和 `ocv_connection`，确认 `connected=true` 后核对实际能力。未连通时报告卡点，不擅自改用别的工具代做。按原稿区分出镜与画外音，不把口播改成配图轮播；配乐用用户提供的音乐或经授权的音乐服务，不用代码编曲。交付时附可核对的任务号或结果引用，区分 OCV 和外部剪辑。详见 [AI 创作与操作指南](plugins/codex_bridge/AI_GUIDE.md)。
 
-2026.10.08 更新：[Codex 制作桥使用指南](plugins/codex_bridge/README.md)、
+OCV's local MCP server supports text-to-speech, image-to-video, photo lip sync and editable narrated videos. [English quick start](./README.en.md) · [Agent instructions](./AGENTS.md)
+
+[Codex 制作桥使用指南](plugins/codex_bridge/README.md)、
 [模型安装指引](docs/MODEL_INSTALL_GUIDE.md)、[可选组件目录与安装](docs/OPTIONAL_COMPONENTS.md)、[本地 Tela 视频](docs/MODEL_INSTALL_GUIDE.md)。
 本地 H3 使用 Tela，默认均衡 4+2，可选高品质 6+3，两档都支持本镜配音。普通源码更新不包含运行环境和模型。旧版用户无需重装整个 OCV，可在「本地 Tela → 模型安装指引」扫描和迁移已有模型，详见[升级与组件制包](docs/TELA_PACKAGING.md)。
 
-## 两种使用方式
+## 源码与整合包
 
 - **源码部署版（本仓库）**：适合开发者和协作者。包含完整源码、测试、依赖清单与锁文件，
   依赖通过包管理器安装。
@@ -37,17 +52,17 @@ itself with the AI tools installed on the machine — see [AGENTS.md](./AGENTS.m
   IndexTTS-2.5 权重。集群 GPU、Qwen-TTS、已有配音、字幕和视频渲染均可直接使用；需要
   本地配音时可在声音设置中继续下载安装权重。
 
-受 GitHub 单文件和仓库存储限制，便携运行时与模型权重不放入源码仓库，请从项目发布页或
-项目提供的网盘获取完整整合包。API Key、任务数据、日志和生成媒体同样不会进入版本控制。
+普通用户请参阅 [Windows 安装](#windows)。以下是 FastAPI 后端和 Vue 前端的源码部署说明。
+便携运行时、模型权重、API Key、任务数据、日志和生成媒体不随源码分发。
 
 ## 环境要求
 
 - Python 3.10+
 - Node.js 与 npm
 - FFmpeg（需要加入 `PATH`）
-- 可用的语言模型与图像模型 API Key
+- 需要分镜规划、生成图片时，按需配置对应的个人 API 或登录已开通相关服务的云端账户
 - 使用本地 IndexTTS-2.5 时，需要另行准备官方模型权重；没有合适显卡可改用 Qwen-TTS
-- 使用集群 GPU 时，需要部署符合《集群云端加速接口文档》的 cloud-api 服务
+- 客户端可直接使用下方正式网关；自建集群才需要部署兼容的 cloud-api 服务
 
 不会填写个人 API 的用户，可查看 [OCV API 配置说明](./API_SETUP_GUIDE.md)。
 
@@ -109,9 +124,9 @@ Refresh Token 只保存在后端进程内存中，后端重启后需要重新登
 也不会根据浏览器返回页面自行增加积分。支付宝跳转地址只允许官方生产或沙箱网关域名。
 未完成订单会在本机浏览器存储中短暂保留，客户端刷新后仍可继续查询。
 
-集群模式只替换模块 1 的 TTS：文案分块提交给 cloud-api，完成后逐块下载 WAV，在本机
-合并 `final_output.wav` 和 `final_output.srt`，后续 ASR、Agent、生图和视频渲染仍使用
-原有本地流水线。停止本地任务时会同时请求取消对应的云端任务。
+选择集群配音时，文案分块提交给 cloud-api，完成后逐块下载 WAV，在本机
+合并 `final_output.wav` 和 `final_output.srt`。这不会自动改变其他环节的渠道。
+动态视频项目可另选集群 H3，参考音频是否可用以当前账号和节点为准。
 
 界面的“并发 0/2”表示当前账户占用的云端任务槽数/账户上限，不表示 GPU 数量，也不
 表示单任务文本分块数。当前服务端并发领取、任务崩溃恢复和 Ray 全局容量对齐仍需按

@@ -67,6 +67,27 @@ class ToolFileTests(unittest.TestCase):
         self.assertFalse(self.backend.calls)
         self.assertFalse(any(row[1] == '/api/agent/activity' for row in self.backend.bookkeeping))
 
+    def test_legacy_upload_hint_distinguishes_fixed_disconnected_and_account(self):
+        path = str(self.file('soundtrack/demo.wav'))
+        self.assertIn('检查旧连接', self.adapter.status()['upload_policy_reload'])
+        fixed = self.adapter.upload_preflight(path)
+        self.assertFalse(fixed['allowed'])
+        self.assertIn('检查旧连接', fixed['next_action'])
+        self.adapter.read_only = True
+        self.assertIn('只读', self.adapter.upload_preflight(path)['next_action'])
+        self.adapter.read_only = False
+        self.backend.user = None
+        self.assertIn('ocv_connection', self.adapter.upload_preflight(path)['next_action'])
+        original = self.backend.call
+        self.backend.call = lambda m, p, **kw: (
+            {'auth_mode': 'account', 'user': {'id': 1}} if p == '/api/session' else original(m, p, **kw))
+        self.adapter.app_uploads = lambda: [Path(path).parent]
+        denied = self.adapter.upload_preflight(path)
+        self.assertFalse(denied['allowed'])
+        self.assertIn('登录方式', denied['next_action'])
+        self.assertNotIn('检查旧连接', denied['next_action'])
+        self.assertFalse(self.backend.calls)
+
     def imported(self, stem, ext='.png'):
         path = self.file('mcp/imports/1/' + stem + ext)
         data = path.read_bytes()

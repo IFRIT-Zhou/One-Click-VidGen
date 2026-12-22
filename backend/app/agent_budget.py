@@ -146,7 +146,7 @@ class Outcome(BaseModel):
     model_config = ConfigDict(extra='forbid')
     status: str = Field(pattern=r'^(submitted|failed|unknown)$')
     message: str = Field(default='', max_length=500)
-    result_ref: str = Field(default='', pattern=r'^(?:(?:tts|vid)_[0-9a-f]{16}|[0-9a-f]{12}|[0-9a-f]{32})?$')
+    result_ref: str = Field(default='', pattern=r'^(?:(?:tts|vid|vd|batch)_[0-9a-f]{16}|[0-9a-f]{12}|[0-9a-f]{32})?$')
     result_revision: int | None = Field(default=None, ge=0)
 
 
@@ -337,7 +337,8 @@ def activity(request: Request, project: str = '', limit: int = 100, include_edit
     if project:
         rows = [r for r in rows if r.get('project') == project]
     if not include_edits:
-        rows = [r for r in rows if r.get('units')]
+        # Voice design consumes a provider slot, not a paid synthesis. It is not a local edit.
+        rows = [r for r in rows if r.get('units') or r.get('operation') == 'ocv_agent_voice_design_create']
     projects = {}
     for r in rows:
         if r.get('project'):

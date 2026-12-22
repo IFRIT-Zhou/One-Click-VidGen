@@ -1,0 +1,4 @@
+interface:
+  display_name: "OCV 一键成片 · One-Click VidGen"
+  short_description: "按原稿做解说视频，也能单独配音、图生视频或用照片和原声对口型"
+  default_prompt: "用 $ocv-video 检查我的电脑能不能把照片和录音做成说话视频。先说需要什么、是否收费，不上传也不生成。"

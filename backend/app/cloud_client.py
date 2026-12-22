@@ -664,7 +664,7 @@ class CloudClient:
         return self._json_request("POST", f"/cloud/jobs/{job_id}/cancel")
 
     def video_capabilities(self):
-        return self._json_request("GET", "/cloud/video/capabilities")
+        return self._json_request("GET", "/cloud/video/capabilities", params={"tela_protocol": "ocv-h3/1"})
 
     def video_asset(self, path: Path, kind="image"):
         import mimetypes

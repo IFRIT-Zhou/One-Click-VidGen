@@ -476,7 +476,7 @@
     </div>
     <aside class="creation-side" aria-label="制作设置">
       <div v-if="studioKind!=='subtitle'" class="creation-side-head"><b>制作设置</b><small>点击卡片修改对应设置</small></div>
-<div class="setting-summaries creation-settings-top"><button v-if="studioKind!=='subtitle'" @click="studioDrawer='声音设置'"><span>◉</span><div><small>配音</small><b>{{ttsEngine==='cluster'?'集群 GPU · IndexTTS-2.5':ttsEngine==='qwen'?'Qwen TTS':'IndexTTS-2.5'}} · {{form.tts_emotion?emotionLabel(form.tts_emotion):'参考原音频'}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='作品风格'"><span>▧</span><div><small>作品风格</small><b>{{styleName||contentModeOptions.find(m=>m.key===form.content_mode)?.label||'自定义'}}{{styleDirty?' · 已修改':''}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='画面编排'"><span>⊞</span><div><small>画面编排 · {{form.video_orientation==='portrait'?'竖屏 9:16':'横屏 16:9'}}</small><b>{{visualPacingSummary}} · {{form.dynamic_video?(form.video_generation_backend==='cloud_h3'?'集群 H3':form.video_generation_backend==='comfyui'?(form.comfyui_profile_id?.startsWith('ocv-h3-')?'本地 Tela '+(['ocv-h3-tela-63','ocv-h3-aiwood-v1'].includes(form.comfyui_profile_id)?'6+3':'4+2'):'外部 ComfyUI'):'视频 API')+' · '+dynamicTextModeLabel(form.dynamic_text_mode):form.director_strategy==='enhanced_beta'?'叙事增强':'稳健还原'}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='字幕样式'"><span>字</span><div><small>字幕样式</small><b>{{form.video_render_variant==='raw'?'仅无字幕版':form.video_render_variant==='subtitles'?'仅字幕版':'字幕版 + 无字幕版'}}</b></div><span>›</span></button></div>
+<div class="setting-summaries creation-settings-top"><button v-if="studioKind!=='subtitle'" @click="studioDrawer='声音设置'"><span>◉</span><div><small>配音</small><b v-if="ttsEngine==='qwen'">{{qwenSelectedVoiceSupportsInstructions?'Qwen Audio 3.1 Flash':'Qwen3 Flash'}} · {{qwenSelectedVoice?.label || '请检查音色'}}</b><b v-else>{{ttsEngine==='cluster'?'集群 GPU · IndexTTS-2.5':'IndexTTS-2.5'}} · {{form.tts_emotion?emotionLabel(form.tts_emotion):'参考原音频'}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='作品风格'"><span>▧</span><div><small>作品风格</small><b>{{styleName||contentModeOptions.find(m=>m.key===form.content_mode)?.label||'自定义'}}{{styleDirty?' · 已修改':''}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='画面编排'"><span>⊞</span><div><small>画面编排 · {{form.video_orientation==='portrait'?'竖屏 9:16':'横屏 16:9'}}</small><b>{{visualPacingSummary}} · {{form.dynamic_video?(form.video_generation_backend==='cloud_h3'?'集群 H3':form.video_generation_backend==='comfyui'?(form.comfyui_profile_id?.startsWith('ocv-h3-')?'本地 Tela '+(['ocv-h3-tela-63','ocv-h3-aiwood-v1'].includes(form.comfyui_profile_id)?'6+3':'4+2'):'外部 ComfyUI'):'视频 API')+' · '+dynamicTextModeLabel(form.dynamic_text_mode):form.director_strategy==='enhanced_beta'?'叙事增强':'稳健还原'}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='字幕样式'"><span>字</span><div><small>字幕样式</small><b>{{form.video_render_variant==='raw'?'仅无字幕版':form.video_render_variant==='subtitles'?'仅字幕版':'字幕版 + 无字幕版'}}</b></div><span>›</span></button></div>
     <LanguageModelPresets v-if="studioKind!=='subtitle'" :disabled="studioBusy" :cloud-pool="form.use_cloud_image_pool"/>
       <div class="creation-side-actions">
     <div v-if="studioKind==='video'" class="create-footer dynamic-create-footer">
@@ -484,7 +484,7 @@
       <label v-else class="one-click-video-option"><input v-model="form.dynamic_auto_advance" type="checkbox"/><span><b>一键出视频</b><small>仍使用完整分步流程；阶段成功后由 OCV 自动确认并继续，异常时停下等待处理。</small></span></label>
       <button class="primary" :disabled="studioBusy||studioHasRunning||!canSubmitGeneration" @click="launch">{{studioBusy?'正在提交…':form._rerun_source_project?'重新运行 →':form.dynamic_video?(form.dynamic_auto_advance?'一键开始制作 →':'生成配音与字幕 →'):'开始生成 →'}}</button>
     </div>
-    <div v-else-if="studioKind==='audio'" class="create-footer"><span class="muted">生成后可以逐句精修、断句与添加停顿。</span><button class="primary" :disabled="studioBusy||studioHasRunning||!canSubmitModule1" @click="launch">生成配音 →</button></div>
+    <div v-else-if="studioKind==='audio'" class="create-footer"><span v-if="ttsEngine==='qwen' && qwenFormWarning" class="qwen-voice-warning">{{ qwenFormWarning }}</span><span v-else class="muted">生成后可以逐句精修、断句与添加停顿。</span><button class="primary" :disabled="studioBusy||studioHasRunning||!canSubmitModule1" @click="launch">生成配音 →</button></div>
     <div v-else class="create-footer"><span class="muted">识别完成后，可以校对文字并导出字幕。</span><button class="primary" :disabled="studioBusy||studioHasRunning||!canSubmitSubtitle" @click="launch">开始识别 →</button></div>
     <p v-if="studioHasRunning" class="studio-notice">已有任务正在执行，可先保存草稿，待当前任务结束后开始。</p><p v-if="studioKind==='video'&&generationBlockReason" class="muted">{{generationBlockReason.message}}</p>
       </div>
@@ -679,8 +679,7 @@
                       </select>
                     </label>
                     <div v-else-if="ttsEditor.engine === 'qwen'" class="form-grid tts-refine-qwen-grid">
-                      <label><span>Qwen 系统音色</span><select v-model="ttsRefineForm.qwen_voice"><optgroup v-for="group in qwenVoiceGroups" :key="`refine-${group.label}`" :label="group.label"><option v-for="voice in group.voices" :key="`refine-${voice.value}`" :value="voice.value">{{ voice.label }}</option></optgroup></select></label>
-                      <label><span>配音描述</span><textarea v-model="ttsRefineForm.qwen_instructions" rows="3" maxlength="1600"></textarea></label>
+                      <QwenVoiceControls compact v-model:voice="ttsRefineForm.qwen_voice" v-model:instructions="ttsRefineForm.qwen_instructions" />
                     </div>
 
                     <div class="form-grid tts-refine-grid">
@@ -889,36 +888,12 @@
                   <button type="button" title="重新输入 Qwen-TTS API Key" @click="editApiKey('qwen_tts')">✏️</button>
                   <button type="button" :disabled="deletingApiKey" @click="deleteConfiguredApiKey('qwen_tts', 0)">删除密钥</button>
                 </div>
-                <div class="qwen-voice-controls">
-                  <label>
-                    <span>系统音色</span>
-                    <select v-model="form.qwen_tts_voice">
-                      <optgroup v-for="group in qwenVoiceGroups" :key="group.label" :label="group.label">
-                        <option v-for="voice in group.voices" :key="voice.value" :value="voice.value">
-                          {{ voice.label }}
-                        </option>
-                      </optgroup>
-                    </select>
-                    <small v-if="!qwenSelectedVoiceSupportsInstructions && form.qwen_tts_instructions.trim()" class="qwen-voice-warning">
-                      当前音色仅支持基础合成；请清空“配音描述”，或换用“支持配音描述”的音色。
-                    </small>
-                  </label>
-                </div>
-                <label class="qwen-instruction-field">
-                  <span>配音描述（指令控制）</span>
-                  <textarea
-                    v-model="form.qwen_tts_instructions"
-                    rows="7"
-                    maxlength="1600"
-                    placeholder="例如：沉稳的中年女性，语速偏慢，吐字清晰，带有克制而渐进的悬疑感，适合都市怪谈叙述。"
-                  ></textarea>
-                </label>
+                <QwenVoiceControls v-model:voice="form.qwen_tts_voice" v-model:instructions="form.qwen_tts_instructions" />
                 <div v-if="apiKeyFieldOpen('qwen_tts')" class="qwen-tts-actions">
                   <button class="primary-btn qwen-save-btn" type="button" :disabled="savingQwenTtsKey" @click="saveQwenTtsKey">
                     {{ savingQwenTtsKey ? '保存中...' : '保存 API Key' }}
                   </button>
                 </div>
-                <small class="muted">系统会严格、原样执行配音描述：整篇文案固定音色、模型、语言与描述，并采用长分段合成后统一响度。</small>
                 <small v-if="qwenTtsKeyMessage" class="api-key-message">{{ qwenTtsKeyMessage }}</small>
               </div>
             </div>
@@ -1663,6 +1638,7 @@ import VideoStudio from './components/VideoStudio.vue'
 import VibeModelSettings from './components/VibeModelSettings.vue'
 import ImageProfileSelector from './components/ImageProfileSelector.vue'
 import TtsBoundaryEditor from './components/TtsBoundaryEditor.vue'
+import QwenVoiceControls from './components/QwenVoiceControls.vue'
 import SubtitleStyleEditor from './components/SubtitleStyleEditor.vue'
 import VideoBookends from './components/VideoBookends.vue'
 import { visualPresentation } from './videoPresentation'
@@ -1674,7 +1650,7 @@ import DynamicTextModeSelector from './components/DynamicTextModeSelector.vue'
 import ResizableShotWorkspace from './components/ResizableShotWorkspace.vue'
 import WorkspacePanels from './components/WorkspacePanels.vue'
 import { dynamicTextModeLabel } from './dynamicTextMode'
-export default { components: { GuidedPromptReview, AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, IcanChannelHint, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
+export default { components: { GuidedPromptReview, AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, IcanChannelHint, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, QwenVoiceControls, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
 
 // 任务时间：列表里显示相对时间，悬停显示完整时间。后端时间戳为秒。
 function formatJobTime(seconds, full = false) {

@@ -12,6 +12,7 @@ and deleted immediately after upload.
 from __future__ import annotations
 
 import argparse
+import ast
 import getpass
 import hashlib
 import json
@@ -117,6 +118,39 @@ def wait_for_channel(label: str, url: str, expected: dict[str, Any], *, attempts
     raise RuntimeError(str(last_error))
 
 
+def _check_voice_design_payload(root: Path) -> None:
+    """Old Launchers do not fingerprint these modules. Check the archive, not the checkout."""
+    app = root / "backend" / "app"
+    main = app / "main.py"
+    source = main.read_bytes() if main.is_file() else b""
+    if b"agent_voice_design" not in source:
+        return  # Older releases did not register this router.
+    for node in ast.walk(ast.parse(source, filename=str(main))):
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        names = [alias.name for alias in node.names]
+        if isinstance(node, ast.ImportFrom) and node.module:
+            names.append(node.module)
+        if any(name.split(".")[-1] == "agent_voice_design" for name in names):
+            required = (app / "agent_voice_design.py", app / "qwen_voice_design.py")
+            missing = [path.name for path in required if not path.is_file() or not path.stat().st_size]
+            if missing:
+                raise RuntimeError("更新包缺少音色设计模块：" + ", ".join(missing))
+            return
+
+
+def _check_standalone_h3_payload(root: Path) -> None:
+    app = root / "backend" / "app"
+    video = app / "agent_video_tool.py"
+    if not video.is_file() or b"agent_cloud_h3" not in video.read_bytes():
+        return
+    required = ("agent_cloud_h3.py", "agent_h3_batch.py", "agent_h3_examples.py",
+                "agent_h3_protocol.py", "agent_h3_media.py")
+    missing = [n for n in required if not (app / n).is_file() or not (app / n).stat().st_size]
+    if missing:
+        raise RuntimeError("更新包缺少独立集群 H3 模块：" + ", ".join(missing))
+
+
 def verify_archive(archive: Path, expected_fingerprint: str) -> None:
     with tempfile.TemporaryDirectory(prefix="ocv-release-verify-") as directory:
         target = Path(directory)
@@ -134,6 +168,8 @@ def verify_archive(archive: Path, expected_fingerprint: str) -> None:
         roots = [path for path in target.iterdir() if path.is_dir()]
         if len(roots) != 1:
             raise RuntimeError("更新包应只包含一个顶层目录")
+        _check_voice_design_payload(roots[0])
+        _check_standalone_h3_payload(roots[0])
         validate_ca_payload(roots[0])
         actual, missing = fingerprint(roots[0])
         if missing:

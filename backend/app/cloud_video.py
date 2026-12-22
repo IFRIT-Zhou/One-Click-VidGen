@@ -4,12 +4,15 @@ import copy
 import hashlib
 import json
 import math
+from pathlib import Path
+import tempfile
 import threading
 import time
 import uuid
 from decimal import Decimal, ROUND_CEILING
 from fastapi import HTTPException
 from .cloud_client import cloud_client_for, CloudApiError
+from . import agent_h3_protocol as tela
 from . import video_studio as studio
 from .h3_limits import fits_dimensions, validate_dimensions
 
@@ -94,7 +97,8 @@ def accept_quote(saved, quote, spec):
         raise ValueError('集群 H3 报价不符合服务端费率，本次未提交，请刷新价格') from None
     normalized=quote.get('normalized_spec',quote.get('spec',spec))
     fields = ('prompt', 'reference_image_asset_id', 'reference_audio_asset_id', 'width', 'height', 'duration_seconds', 'seed')
-    if any(normalized.get(key) != spec.get(key) for key in fields):
+    if (_tela_route(normalized) or 'reference_audio_lipsync' in normalized
+            or any(normalized.get(key) != spec.get(key) for key in fields)):
         raise ValueError('云端报价更改了生成参数，本次未提交，请刷新配置')
     saved.update(spec=spec,quote_id=quote['quote_id'],normalized_spec=normalized)
 
@@ -124,11 +128,95 @@ def create_or_renew(client, saved, persist):
 
 
 def workflow(capabilities):
+    # Do not let a partial/disabled new declaration silently select h3-fast.
+    if _tela_route(capabilities):
+        caps = tela.capabilities(capabilities)
+        if not caps['pricing']:
+            raise ValueError('集群 Tela 未公布可核对的费率，请刷新后再生成。')
+        return dict(caps, workflow_id='h3-fast', audio_supported=capabilities.get('audio_supported') is True,
+                    default_resolutions=capabilities.get('default_resolutions'))
     candidates = capabilities.get('workflows') or [{**capabilities, 'workflow_id': 'h3-fast', 'available': capabilities.get('enabled', False)}]
     result = next((row for row in candidates if (row.get('workflow_id') or row.get('id')) == 'h3-fast'), None)
     if not result or result.get('available', capabilities.get('available', False)) is not True:
         raise ValueError('集群 H3 暂不可用，请稍后刷新')
     return {'audio_supported': capabilities.get('audio_supported', False), **result}
+
+
+def _tela_route(row):
+    return ('protocol' in row or row.get('engine') == 'tela' or row.get('recipe') == '4+2'
+            or str(row.get('workflow_revision', '')).startswith('h3-tela42-'))
+
+
+def _mode(audio, lip):
+    return ('lip' if lip else 'rhythm') if audio else 'image'
+
+
+def _tela_plan(saved):
+    # Project video covers the requested timeline; the voice can be shorter.
+    # Unlike standalone lip clips, final audio comes from the project master.
+    lip = saved.get('reference_audio_lipsync')
+    mode = _mode(saved.get('reference_audio_file'), lip)
+    if (type(lip) is not bool or (lip and mode == 'image')
+            or saved.get('prompt_format') != 'h3_ref2va'
+            or any(saved.get(k) != v for k, v in tela._ROUTE.items())):
+        raise ValueError('原集群 Tela 请求的协议、提示词或口型模式不完整，请核实原单。')
+    seconds = saved['duration']
+    rates = saved['tela_rates']
+    return dict(tela._ROUTE, mode=mode, workflow_revision=saved['workflow_revision'],
+                width=saved['width'], height=saved['height'], seed=saved['seed'], prompt=saved['prompt'],
+                duration_seconds=seconds, fps=24, num_frames=5 + 17 * math.ceil((24 * seconds - 5) / 17),
+                unit='积分', pricing=rates, pricing_version=rates['version'], max_points=None)
+
+
+def _tela_assets(client, path, saved, plan):
+    from . import agent_h3_media as media, video_generation as vg
+    picture = vg._asset(path, saved['reference_files'][0])
+    voice = vg._asset(path, saved['reference_audio_file']) if saved.get('reference_audio_file') else None
+    ids = {}
+    with tempfile.TemporaryDirectory() as temp:
+        folder = Path(temp)
+        info = media.prepare(folder, picture.read_bytes(), voice.read_bytes() if voice else None, plan['mode'])
+        if info['audio_samples'] > plan['duration_seconds'] * 48000:
+            raise ValueError('本镜配音长于请求时长，不会截断配音。')
+        for kind in (('image', 'audio') if voice else ('image',)):
+            asset = client.video_asset(folder / ('image.png' if kind == 'image' else 'audio.wav'), kind=kind)
+            digest = info[kind + '_sha256']
+            if asset.get('kind') != kind or asset.get('sha256', digest) != digest:
+                raise ValueError('集群返回素材类型或摘要不匹配。')
+            ids[kind] = asset['asset_id']
+    return tela.spec_for(plan, ids['image'], ids.get('audio', ''))
+
+
+def _prepare_tela_order(client, path, saved, plan):
+    # Only called before the first create. Even an expired quote must never
+    # lead to another create if the previous response might have been lost.
+    caps = workflow(client.video_capabilities())
+    if (caps.get('protocol') != plan['protocol'] or caps['workflow_revision'] != plan['workflow_revision']
+            or caps['pricing'] != plan['pricing'] or plan['mode'] not in caps['modes']
+            or {'width': plan['width'], 'height': plan['height']} not in caps['resolutions']
+            or not caps['duration_seconds']['min'] <= plan['duration_seconds'] <= caps['duration_seconds']['max']):
+        raise ValueError('集群 Tela 工作流、音频模式、尺寸或费率已变化，未改用其他引擎。')
+    spec = saved.get('spec') or _tela_assets(client, path, saved, plan)
+    offer = client.video_quote(spec)
+    available = client.account_summary().get('credits', {}).get('available')
+    offer.setdefault('available_credits', available)
+    checked = tela.check_quote(offer, spec, plan)
+    tela.check_balance(available, checked['points'])
+    saved.update(spec=spec, quote_id=checked['quote_id'], tela_quote=checked, credits=checked['points'],
+                 pricing=offer['pricing'], normalized_spec=offer.get('normalized_spec', offer.get('spec')))
+
+
+def _download_tela(client, output, receipt, plan):
+    from . import agent_h3_media as media
+    # Keep the project master and the untrimmed validated picture separate.
+    # video_export discards generated audio for all cloud reference-audio shots.
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        target = Path(temp) / 'incoming.mp4'
+        client.download_to('/cloud/video/jobs/' + receipt['job_id'] + '/result', target,
+                           max_bytes=media.MAX_RAW_BYTES)
+        if media.validate_raw(target, plan)['sha256'] != receipt['sha256']:
+            raise ValueError('集群视频下载摘要不符，请重取原单。')
+        target.replace(output)
 
 
 def cloud_audio_policy(record, shot):
@@ -220,10 +308,14 @@ def handles(identity, data, user_id):
 def generate_cloud(identity, data, user_id, *, replace_api=False):
     from . import video_generation as vg, h3_terms
     client = cloud_client_for(user_id)
+    owner = None
+    capability_error = None
     try:
         capabilities = client.video_capabilities()
     except CloudApiError as exc:
-        raise HTTPException(exc.status_code or 503,str(exc)) from exc
+        # A maintenance outage of new-order admission must not disable
+        # existing order lookup, cancellation or retrieval.
+        capabilities, capability_error = {}, exc
     with studio.LOCK:
         path = studio.directory(user_id, identity)
         record = studio.read(path)
@@ -264,12 +356,24 @@ def generate_cloud(identity, data, user_id, *, replace_api=False):
                     frozen_dimensions=(previous.get('width'),previous.get('height'))
                     if options.get('resolution')=='custom' and (options.get('width'),options.get('height'))!=frozen_dimensions:
                         raise ValueError('原任务尚未结束，不能更换尺寸，请先查询原任务')
-                    resolved[shot['id']] = (options, {'workflow_revision':previous.get('workflow_revision'),'model':previous.get('model')}, frozen_dimensions)
+                    resolved[shot['id']] = (options, {'workflow_revision':previous.get('workflow_revision'),
+                                                       'model':previous.get('model'),
+                                                       'lookup_only':capability_error is not None}, frozen_dimensions)
                     continue
                 needs_generation = True
+                if capability_error is not None:
+                    raise HTTPException(capability_error.status_code or 503, str(capability_error))
                 validate_duration(shot, workflow(capabilities))
                 selected, dimensions = dimensions_for(capabilities, options, record['settings'].get('ratio','16:9'), shot['generation_duration'])
-                if cloud_audio_policy(record, shot)[0]:
+                reference_audio, lipsync = cloud_audio_policy(record, shot)
+                if _tela_route(selected):
+                    if _mode(reference_audio, lipsync) not in selected['modes']:
+                        raise ValueError('当前集群 Tela 不支持所选镜头模式，请刷新集群能力；不会改成其他模式。')
+                    if owner is None:
+                        from .agent_cloud_h3 import _account
+                        _, owner = _account(user_id)
+                    selected['owner_hash'] = owner['owner_hash']
+                if reference_audio:
                     if selected.get('audio_supported') is not True:
                         raise ValueError('当前集群 H3 暂未开启参考音频，请联系管理员')
                     if not vg._asset(path, record.get('audio') or 'assets/audio.wav').is_file():
@@ -307,7 +411,7 @@ def _worker(path,user_id,identities,resolved,event):
             record=studio.read(path);shot=studio._find_shot(record,identity)
             shot.update(values);record['revision']+=1;studio.save(path,record)
     try:
-        client=cloud_client_for(user_id)
+        shared=cloud_client_for(user_id)
         for identity in identities:
             if event.is_set(): break
             current_id=identity
@@ -319,9 +423,19 @@ def _worker(path,user_id,identities,resolved,event):
                 update(identity,video_queued=False,video_status='running',video_started_at=time.time(),video_finished_at=None,video_error='',video_progress_message='正在准备集群 H3 请求')
                 record=studio.read(path);shot=copy.deepcopy(studio._find_shot(record,identity))
             saved=shot.get('video_request') or {}
-            if not saved or shot.get('video_terminal'):
+            fresh = not saved or shot.get('video_terminal')
+            route = selected if fresh else saved
+            is_tela = _tela_route(route) or 'reference_audio_lipsync' in (route.get('spec') or {})
+            client = shared
+            if is_tela:
+                from .agent_cloud_h3 import _account
+                client, _ = _account(user_id, route['owner_hash'])
+            if fresh:
                 prompt=vg.enforce_no_auto_subtitles(shot['video_prompt']) if options['h3_prompt_agent'] else shot['video_prompt']
                 reference_audio, lipsync = cloud_audio_policy(record, shot)
+                mode = _mode(reference_audio, lipsync)
+                if is_tela and (mode not in selected['modes'] or not options['h3_prompt_agent']):
+                    raise ValueError('集群 Tela 需要已支持的模式和转换完成的 H3 提示词。')
                 if reference_audio:
                     if selected.get('audio_supported') is not True:
                         raise ValueError('当前集群 H3 暂未开启参考音频，请联系管理员')
@@ -335,17 +449,26 @@ def _worker(path,user_id,identities,resolved,event):
                     prompt,source,reused=vg._prepare_h3(path,record,shot,prompt,reference_audio,lipsync,user_id)
                     update(identity,h3_prompt=prompt,h3_prompt_source=source,h3_prompt_skill=vg.H3_SKILL_SOURCE,
                            h3_cache_version=2,video_progress_message='已复用 H3 提示词' if reused else '已缓存 H3 提示词')
+                if is_tela:
+                    prompt = tela._prompt(prompt, shot['generation_duration'], mode)
+                    if len(vg.enforce_no_auto_subtitles(prompt)) > 12000:
+                        raise ValueError('规范化后的 H3 提示词超过集群 12000 字符上限。')
                 if event.is_set(): break
                 stage='本地请求准备'
                 with studio.LOCK:
                     record=studio.read(path);live=studio._find_shot(record,identity)
                     vg._freeze_local_request(path,record,live,'h3-fast',prompt=prompt,prompt_format='h3_ref2va' if options['h3_prompt_agent'] else 'generic',dimensions=dimensions,resolution=options['resolution'],include_reference_audio=reference_audio)
                     saved=live['video_request'];saved.update(backend='cloud_h3',seed=int(saved['seed']) % (2**32),client_job_id='ocv-h3-'+uuid.uuid4().hex,workflow_revision=selected['workflow_revision'],model=selected.get('model','minimax-h3'))
+                    if is_tela:
+                        saved.update(protocol=selected['protocol'], engine=selected['engine'], recipe=selected['recipe'],
+                                     reference_audio_lipsync=mode == 'lip', tela_rates=selected['pricing'],
+                                     owner_hash=selected['owner_hash'])
                     live.update(video_backend='cloud_h3',video_terminal=False,video_resume_available=True,video_execution_started=False,video_not_submitted=True,video_status='running')
                     request_file=vg._asset(path,live['video']).parent/'request.json'
                     request_file.write_text(json.dumps(saved,ensure_ascii=False,indent=2),encoding='utf-8')
                     studio.save(path,record);shot=copy.deepcopy(live)
             client_id=saved['client_job_id']
+            plan = _tela_plan(saved) if is_tela else None
             remote=None
             stage='原任务查询'
             try:
@@ -355,6 +478,10 @@ def _worker(path,user_id,identities,resolved,event):
                 if shot.get('video_task_id'): raise ValueError('已保存的云端任务不存在，请联系管理员核实；不会重新提交') from exc
             if remote is None:
                 if event.is_set(): break
+                if is_tela and not not_submitted(shot):
+                    raise ValueError('集群 Tela 原单暂未查到，不能确认未扣费；只允许继续查询，不会重投。')
+                if selected.get('lookup_only'):
+                    raise ValueError('暂时无法核实集群接单能力，仅查询原单，未发起生成。')
                 from . import h3_terms
                 stage='MiniMax H3 使用条件确认'
                 h3_terms.require(user_id)
@@ -366,7 +493,11 @@ def _worker(path,user_id,identities,resolved,event):
                     update(identity, video_status='failed', video_terminal=True, video_resume_available=False,
                            video_error=str(exc), video_progress_message='原任务不存在，保存的参数超出当前限制，请修改后重新生成')
                     continue
-                if not saved.get('quote_id'):
+                if is_tela:
+                    stage='集群 Tela 素材与报价核对'
+                    _prepare_tela_order(client, path, saved, plan)
+                    update(identity,video_request=saved)
+                elif not saved.get('quote_id'):
                     stage='参考图上传'
                     asset=client.video_asset(vg._asset(path,saved['reference_files'][0]))
                     spec=dict(prompt=saved['prompt'],reference_image_asset_id=asset['asset_id'],width=saved['width'],height=saved['height'],duration_seconds=saved['duration'],seed=saved['seed'])
@@ -380,36 +511,63 @@ def _worker(path,user_id,identities,resolved,event):
                     update(identity,video_request=saved)
                 if event.is_set(): break
                 stage='集群任务提交'
+                if is_tela:
+                    client, _ = _account(user_id, saved['owner_hash'])
                 update(identity,video_execution_started=True,video_not_submitted=False)
-                remote=create_or_renew(client,saved,lambda value:update(identity,video_request=value))
+                if is_tela:
+                    try:
+                        remote=client.create_video_job(saved['quote_id'],client_id)
+                    except CloudApiError as exc:
+                        details = exc.details if isinstance(exc.details, dict) else {}
+                        if (exc.status_code in {400,402,422,429} and details.get('job_created') is False
+                                and details.get('charged') is False and exc.code in {
+                                    'QUEUE_FULL', 'CONCURRENCY_FULL', 'INSUFFICIENT_CREDITS', 'QUOTE_EXPIRED'}):
+                            update(identity,video_terminal=True, video_execution_started=False, video_resume_available=False)
+                        raise
+                else:
+                    remote=create_or_renew(client,saved,lambda value:update(identity,video_request=value))
             else:
                 # Even a malformed response is evidence of an existing task.
                 update(identity,video_execution_started=True,video_not_submitted=False)
-            remote_id=str(remote.get('id') or remote.get('job_id') or '')
-            if not remote_id: raise ValueError('云端返回缺少任务编号，已保留幂等键')
-            update(identity,video_task_id=remote_id)
+            remote_id=shot.get('video_task_id')
+            if not is_tela:
+                remote_id=str(remote.get('id') or remote.get('job_id') or '')
+                if not remote_id: raise ValueError('云端返回缺少任务编号，已保留幂等键')
+                update(identity,video_task_id=remote_id)
             deadline=time.monotonic()+max(7200,client.config.max_wait_seconds)
             cancel_sent=False
             while True:
                 stage='集群任务查询'
+                if is_tela:
+                    receipt = tela.check_job(remote, client_id, saved['spec'], job_id=remote_id,
+                                             plan=plan, quote=saved['tela_quote'])
+                    remote_id=receipt['job_id']
+                    saved['tela_receipt'] = receipt
+                    update(identity, video_task_id=remote_id, video_request=saved)
                 state=remote.get('status')
                 update(identity,video_progress_message=str(remote.get('message') or remote.get('stage') or state),video_resume_available=True)
                 if state in {'succeeded','completed'}:
                     stage='视频结果下载与校验'
                     output=vg._asset(path,shot['video'])
-                    client.download_to('/cloud/video/jobs/'+remote_id+'/result',output,max_bytes=1024*1024*1024)
-                    from .pipeline import probe_media_duration
-                    try:
-                        duration=probe_media_duration(output)
-                        if not math.isfinite(duration) or duration <= 0:
-                            raise ValueError('集群返回的视频无法解码，请继续查询或联系管理员')
-                        expected=(remote.get('result') or {}).get('sha256')
-                        if expected and hashlib.sha256(output.read_bytes()).hexdigest()!=expected:
-                            raise ValueError('视频下载校验失败，请继续查询并重新下载原结果')
-                    except Exception:
-                        output.unlink(missing_ok=True)
-                        raise
-                    update(identity,video_status='completed',video_terminal=False,video_resume_available=False,video_version=vg._video_version(output),video_design_changed=False,video_finished_at=time.time(),video_progress_message='集群视频已完成并下载')
+                    message = '集群视频已完成并下载'
+                    if is_tela:
+                        _download_tela(client, output, receipt, plan)
+                        if receipt['settlement']['status'] == 'unknown':
+                            message += '，积分结算待核实'
+                    else:
+                        client.download_to('/cloud/video/jobs/'+remote_id+'/result',output,max_bytes=1024*1024*1024)
+                        from .pipeline import probe_media_duration
+                        try:
+                            duration=probe_media_duration(output)
+                            if not math.isfinite(duration) or duration <= 0:
+                                raise ValueError('集群返回的视频无法解码，请继续查询或联系管理员')
+                            expected=(remote.get('result') or {}).get('sha256')
+                            if expected and hashlib.sha256(output.read_bytes()).hexdigest()!=expected:
+                                raise ValueError('视频下载校验失败，请继续查询并重新下载原结果')
+                        except Exception:
+                            output.unlink(missing_ok=True)
+                            raise
+                    update(identity,video_status='completed',video_terminal=False,video_resume_available=False,video_version=vg._video_version(output),video_design_changed=False,video_finished_at=time.time(),video_progress_message=message)
                     break
                 if state in {'failed','cancelled','expired'}:
                     error=remote.get('error')

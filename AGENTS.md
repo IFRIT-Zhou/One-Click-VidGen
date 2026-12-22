@@ -13,8 +13,9 @@ contribution by task ID or result reference, separately from external edits.
 
 ## Set up (do this, do not skip)
 
-1. Get OCV running: the Windows portable package (Releases page) already contains Python, Node and FFmpeg.
-   From source, follow README.md.
+1. For setup, see [Windows packages](README.md#windows) or [source instructions](README.md#安装).
+   The portable package includes Python, Node and FFmpeg; the source ZIP and the optional
+   [OCV video skill](skills/ocv-video/SKILL.md) do not. For tool selection only, no installation is needed.
 2. Manual use only needs the Launcher. For AI access on Windows, if the connector is missing,
    run once from the portable OCV root folder (requires the bundled `runtime/python/python.exe`):
 

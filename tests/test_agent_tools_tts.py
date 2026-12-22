@@ -26,14 +26,18 @@ from backend.app import agent_tools as tools
 from backend.app import qwen_tts
 
 
-def tone(seconds=0.6, rate=24000) -> bytes:
+def pcm_wav(samples, rate=24000):
     buffer = io.BytesIO()
     with wave.open(buffer, 'wb') as audio:
         audio.setnchannels(1)
         audio.setsampwidth(2)
         audio.setframerate(rate)
-        audio.writeframes(b''.join(struct.pack('<h', int(8000 * math.sin(i / 8))) for i in range(int(seconds * rate))))
+        audio.writeframes(samples)
     return buffer.getvalue()
+
+
+def tone(seconds=0.6, rate=24000) -> bytes:
+    return pcm_wav(b''.join(struct.pack('<h', int(8000 * math.sin(i / 8))) for i in range(int(seconds * rate))), rate)
 
 
 def write_wav(path: Path, seconds: float):
@@ -101,6 +105,8 @@ class FakeQwen:
             raise requests.ReadTimeout('download timed out https://audio.invalid/a.wav?signature=secret')
         if step == 'expired':
             return Response(403)
+        if isinstance(step, bytes):
+            return Response(200, content=step)
         if step == 'partial':
             whole = tone(2.0)
             return Response(200, content=whole[:len(whole) // 5])  # the process died mid-download
@@ -179,6 +185,35 @@ class FakeCloud:
 
 
 class PureTests(unittest.TestCase):
+    def test_qwen_onset_only_trims_whole_leading_zero_frames_and_keeps_pauses(self):
+        from module1_agent_director import _normalize_qwen_audio
+
+        with tempfile.TemporaryDirectory() as directory:
+            src, out = Path(directory) / 'raw.wav', Path(directory) / 'processed.wav'
+            for lead_ms, first in ((0, 1), (10, -1), (300, 64), (1040, 256)):
+                with self.subTest(lead_ms=lead_ms, first=first):
+                    # 45 ms weak burst, 250 ms pause, 480 ms strong burst, 420 ms tail.
+                    # 256 has a zero low byte and must not be counted as a silent frame.
+                    rest = (struct.pack('<hh', first, -first) * (45 * 12) + bytes(250 * 48)
+                            + struct.pack('<hh', 6000, -6000) * (480 * 12) + bytes(420 * 48))
+                    src.write_bytes(pcm_wav(bytes(lead_ms * 48) + rest))
+                    _normalize_qwen_audio(src, out, preserve_onset=True)
+                    with wave.open(str(out), 'rb') as result:
+                        self.assertEqual(result.getparams()[:3], (1, 2, 24000))
+                        self.assertEqual(result.readframes(result.getnframes()), bytes(min(lead_ms, 30) * 48) + rest)
+
+    def test_qwen_legacy_default_keeps_original_ffmpeg_filter(self):
+        from module1_agent_director import _normalize_qwen_audio
+
+        with tempfile.TemporaryDirectory() as directory:
+            src, out = Path(directory) / 'raw.wav', Path(directory) / 'processed.wav'
+            src.write_bytes(tone())
+            with patch('module1_agent_director.subprocess.run', wraps=subprocess.run) as run:
+                _normalize_qwen_audio(src, out)
+            args = run.call_args.args[0]
+            self.assertEqual(args[args.index('-af') + 1],
+                             'silenceremove=start_periods=1:start_duration=0.10:start_threshold=-45dB:stop_periods=0')
+
     def test_progress_write_failure_keeps_monitoring_local_child(self):
         with patch.object(tools.subprocess, 'Popen') as popen, \
                 patch.object(tools, 'write_state', side_effect=[PermissionError('locked'), None]) as write:
@@ -568,6 +603,16 @@ class ApiTests(unittest.TestCase):
         return (patch.dict('os.environ', {'DASHSCOPE_API_KEY': 'k'}),
                 patch.object(qwen_tts.requests, 'post', fake.post), patch.object(qwen_tts.requests, 'get', fake.get))
 
+    def test_qwen_reject_retired_voice_before_task_or_billing(self):
+        fake = FakeQwen()
+        a, b, c = self.qwen_patches(fake)
+        with a, b, c:
+            for voice in ('Maia', 'Vincent', 'Nofish', 'Ethan'):
+                result = self.post(engine='qwen', text='测试。', qwen_voice=voice, qwen_instructions='慢一点')
+                self.assertEqual(result.status_code, 422)
+                self.assertIn('已下线', result.json()['detail'])
+        self.assertEqual((fake.posts, fake.gets), (0, 0))
+
     def test_qwen_end_to_end_one_request_per_chunk(self):
         fake = FakeQwen(get_script=['timeout'])
         a, b, c = self.qwen_patches(fake)
@@ -577,6 +622,42 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(state['status'], 'completed', state)
         self.assertTrue(state['paid'])
         self.assertEqual(fake.posts, 2)  # two sentences, the failed download was fetched again, not re-synthesized
+
+    def test_qwen_weak_onset_survives_loudness_controls_and_final_assembly(self):
+        def signal(ms, peak):
+            return b''.join(struct.pack('<h', int(peak * math.cos(math.tau * i / 60))) for i in range(ms * 24))
+
+        # -54 dBFS RMS followed by a much louder tone. Reject either a clipped
+        # onset or padding with silence in place of the original weak signal.
+        raw = bytes(300 * 48) + signal(180, 92) + signal(480, 5800) + bytes(420 * 48)
+        fake = FakeQwen(get_script=[pcm_wav(raw)])
+        a, b, c = self.qwen_patches(fake)
+        with a, b, c:
+            task = self.post(text='仅合成测试。', engine='qwen').json()['task_id']
+            state = self.wait(task)
+        self.assertEqual(state['status'], 'completed', state)
+        self.assertAlmostEqual(state['result']['duration'], 1.110, delta=0.01)
+        with wave.open(str(self.folder(task) / 'audio.wav'), 'rb') as audio:
+            audio.setpos(60 * 24)
+            weak_peak = max(abs(x[0]) for x in struct.iter_unpack('<h', audio.readframes(100 * 24)))
+            audio.setpos(320 * 24)
+            main_peak = max(abs(x[0]) for x in struct.iter_unpack('<h', audio.readframes(100 * 24)))
+        self.assertGreater(weak_peak, 5)
+        self.assertGreater(main_peak, weak_peak * 10)
+        self.assertEqual((fake.posts, fake.gets), (1, 1))
+
+    def test_qwen_digital_silence_is_not_success_and_resume_cannot_rebill(self):
+        fake = FakeQwen(get_script=[pcm_wav(bytes(1200 * 48))])
+        a, b, c = self.qwen_patches(fake)
+        with a, b, c:
+            task = self.post(text='仅合成测试。', engine='qwen').json()['task_id']
+            state = self.wait(task)
+            self.assertEqual(state['status'], 'failed', state)
+            self.assertIn('全静音', state['error'])
+            self.assertTrue((self.folder(task) / 'work/qwen/chunk_001.source.wav').is_file())
+            self.client.post(f'/api/agent/tools/tts/{task}/resume', json={})
+            self.assertEqual(self.wait(task)['status'], 'failed')
+        self.assertEqual((fake.posts, fake.gets), (1, 1))
 
     def test_qwen_unknown_outcome_needs_explicit_resend(self):
         fake = FakeQwen(post_script=['ok', 'read_timeout'])
@@ -615,11 +696,12 @@ class ApiTests(unittest.TestCase):
         original = director._normalize_qwen_audio
         calls = [0]
 
-        def flaky(source, destination):
+        def flaky(source, destination, **kwargs):
+            self.assertIs(kwargs.get('preserve_onset'), True)
             calls[0] += 1
             if calls[0] == 1:
                 raise RuntimeError('ffmpeg busy')
-            return original(source, destination)
+            return original(source, destination, **kwargs)
         a, b, c = self.qwen_patches(fake)
         with a, b, c, patch.object(director, '_normalize_qwen_audio', side_effect=flaky):
             task_id = self.post(text='只有一句话。', engine='qwen').json()['task_id']
@@ -1132,6 +1214,9 @@ class ApiTests(unittest.TestCase):
         qwen = {v['id']: v for v in body['engines']['qwen']['voices']}
         self.assertIn('新闻主持男声', qwen['Neil']['description'])
         self.assertFalse(qwen['Jennifer']['supports_instructions'])
+        self.assertFalse(qwen['Vincent']['supports_instructions'])
+        self.assertTrue(qwen['longshu_v3.1']['supports_instructions'])
+        self.assertEqual(qwen['longshu_v3.1']['model'], 'qwen-audio-3.1-tts-flash')
 
     def test_uploaded_voices_newest_first_paginated_and_exact_even_beyond_first_page(self):
         root = self.root / 'editor' / 'user_7' / 'uploads'

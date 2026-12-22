@@ -44,6 +44,7 @@ tools/*
 !tools/setup_ocv_mcp.ps1
 !tools/setup_ocv_mcp.ps1
 !tools/portable_release_audit.py
+!tools/diagnose_qwen_onset.py
 !tools/publish_launcher_release.py
 !tools/deploy_indextts25.ps1
 !tools/build_comfyui_component.py

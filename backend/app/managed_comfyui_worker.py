@@ -182,8 +182,10 @@ def render(profile_id, *, prompt, image_path, duration, dimensions, output_path,
         # carry the unpadded recording, never the model's generated voice.
         video_filter = f"crop={width}:{height},setsar=1"
         if deliver_original_voice:
+            # FFmpeg 7 can write a zero-duration last frame after trim. Keep the
+            # native Tela 24 fps so the picture covers the entire unpadded voice.
             audio_args = ["-i", str(audio_path.resolve()), "-map", "0:v:0", "-map", "1:a:0",
-                          "-c:a", "aac", "-b:a", "192k"]
+                          "-c:a", "aac", "-b:a", "192k", "-r:v", "24", "-fps_mode:v", "cfr"]
             video_filter += f",trim=duration={duration:.8f},setpts=PTS-STARTPTS"
         else:
             audio_args = ["-map", "0:v:0", "-map", "0:a?", "-c:a", "copy"]

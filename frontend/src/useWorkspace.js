@@ -9,6 +9,7 @@ import { normalizeDynamicTextMode } from './dynamicTextMode'
 import { planningPreferences } from './shotPlanningLimit'
 import { readCloudPoolPreference, saveCloudPoolPreference, readCloudChannelPreference, workspaceParameters } from './cloudPoolPreference'
 import { imageChoice, imageSize } from './icanImageSizes'
+import { qwenVoice, qwenVoiceGroups, qwenVoiceWarning, qwenCostNote } from './qwenVoices.js'
 
 // Shared task state: each mounted workspace owns one polling lifecycle.
 export function useWorkspace() {
@@ -336,78 +337,6 @@ let cloudRechargePollDeadline = 0
 let cloudRechargeCheckoutWindow = null
 let cloudRechargePreviousBodyOverflow = ''
 const CLOUD_RECHARGE_STORAGE_KEY = 'one_click_vidgen_pending_recharge_v1'
-// Qwen 官方非实时 TTS 系统音色。原生 select 在选项较多时会自动提供滚动，
-// 分组同时明确哪些声音可搭配 qwen3-tts-instruct-flash 的“配音描述”。
-const qwenVoiceGroups = [
-  {
-    label: '推荐叙述 · 支持配音描述',
-    voices: [
-      { value: 'Elias', label: '墨讲师 · 女性讲述感（默认）', supportsInstructions: true },
-      { value: 'Eldric Sage', label: '沧明子 · 沉稳睿智老者', supportsInstructions: true },
-      { value: 'Vincent', label: '田叔 · 沙哑烟嗓男声', supportsInstructions: true },
-      { value: 'Neil', label: '阿闻 · 新闻主持男声', supportsInstructions: true },
-      { value: 'Arthur', label: '徐大爷 · 沧桑老者', supportsInstructions: true },
-      { value: 'Seren', label: '小婉 · 舒缓女声', supportsInstructions: true },
-      { value: 'Maia', label: '四月 · 知性温柔女声', supportsInstructions: true },
-      { value: 'Serena', label: '苏瑶 · 温柔自然女声', supportsInstructions: true },
-    ],
-  },
-  {
-    label: '其他普通话 · 支持配音描述',
-    voices: [
-      { value: 'Cherry', label: '芊悦 · 阳光亲切女声', supportsInstructions: true },
-      { value: 'Ethan', label: '晨煦 · 温暖活力男声', supportsInstructions: true },
-      { value: 'Chelsie', label: '千雪 · 二次元女友', supportsInstructions: true },
-      { value: 'Momo', label: '茉兔 · 撒娇搞怪女声', supportsInstructions: true },
-      { value: 'Vivian', label: '十三 · 可爱小暴躁女声', supportsInstructions: true },
-      { value: 'Moon', label: '月白 · 率性帅气男声', supportsInstructions: true },
-      { value: 'Kai', label: '凯 · 温柔耳语男声', supportsInstructions: true },
-      { value: 'Nofish', label: '不吃鱼 · 设计师男声', supportsInstructions: true },
-      { value: 'Bella', label: '萌宝 · 萝莉女声', supportsInstructions: true },
-      { value: 'Mia', label: '乖小妹 · 温顺女声', supportsInstructions: true },
-      { value: 'Mochi', label: '沙小弥 · 小大人男声', supportsInstructions: true },
-      { value: 'Bellona', label: '燕铮莺 · 洪亮鲜活女声', supportsInstructions: true },
-      { value: 'Bunny', label: '萌小姬 · 小萝莉女声', supportsInstructions: true },
-      { value: 'Nini', label: '邻家妹妹 · 亲切女声', supportsInstructions: true },
-      { value: 'Pip', label: '顽屁小孩 · 男童声', supportsInstructions: true },
-      { value: 'Stella', label: '少女阿月 · 少女声', supportsInstructions: true },
-    ],
-  },
-  {
-    label: '国际音色 · 仅基础合成（不填配音描述）',
-    voices: [
-      { value: 'Jennifer', label: '詹妮弗 · 电影感美语女声', supportsInstructions: false },
-      { value: 'Ryan', label: '甜茶 · 戏感美语男声', supportsInstructions: false },
-      { value: 'Katerina', label: '卡捷琳娜 · 成熟御姐', supportsInstructions: false },
-      { value: 'Aiden', label: '艾登 · 美语大男孩', supportsInstructions: false },
-      { value: 'Bodega', label: '博德加 · 西班牙语男声', supportsInstructions: false },
-      { value: 'Sonrisa', label: '索尼莎 · 拉美女声', supportsInstructions: false },
-      { value: 'Alek', label: '阿列克 · 俄语男声', supportsInstructions: false },
-      { value: 'Dolce', label: '多尔切 · 意大利语男声', supportsInstructions: false },
-      { value: 'Sohee', label: '素熙 · 韩语女声', supportsInstructions: false },
-      { value: 'Ono Anna', label: '小野杏 · 日语女声', supportsInstructions: false },
-      { value: 'Lenn', label: '莱恩 · 德语男声', supportsInstructions: false },
-      { value: 'Emilien', label: '埃米尔安 · 法语男声', supportsInstructions: false },
-      { value: 'Andre', label: '安德雷 · 磁性沉稳男声', supportsInstructions: false },
-      { value: 'Radio Gol', label: '拉迪奥·戈尔 · 男声', supportsInstructions: false },
-    ],
-  },
-  {
-    label: '方言音色 · 仅基础合成（不填配音描述）',
-    voices: [
-      { value: 'Jada', label: '上海-阿珍 · 上海女声', supportsInstructions: false },
-      { value: 'Dylan', label: '北京-晓东 · 北京男声', supportsInstructions: false },
-      { value: 'Li', label: '南京-老李 · 南京男声', supportsInstructions: false },
-      { value: 'Marcus', label: '陕西-秦川 · 陕西男声', supportsInstructions: false },
-      { value: 'Roy', label: '闽南-阿杰 · 闽南男声', supportsInstructions: false },
-      { value: 'Peter', label: '天津-李彼得 · 天津男声', supportsInstructions: false },
-      { value: 'Sunny', label: '四川-晴儿 · 四川女声', supportsInstructions: false },
-      { value: 'Eric', label: '四川-程川 · 四川男声', supportsInstructions: false },
-      { value: 'Rocky', label: '粤语-阿强 · 粤语男声', supportsInstructions: false },
-      { value: 'Kiki', label: '粤语-阿清 · 粤语女声', supportsInstructions: false },
-    ],
-  },
-]
 let apiKeyStatusLoaded = false
 let timer = null
 let visualEditorTaskTimer = null
@@ -865,10 +794,9 @@ const videoAssets = computed(() => editorAssets.value.filter((asset) => asset.ki
 const audioAssets = computed(() => editorAssets.value.filter((asset) => asset.kind === 'audio'))
 const subtitleAssets = computed(() => editorAssets.value.filter((asset) => asset.kind === 'subtitle'))
 const selectedVideoAsset = computed(() => videoAssets.value.find((asset) => asset.id === editorForm.video_id))
-const qwenSelectedVoice = computed(() => qwenVoiceGroups
-  .flatMap((group) => group.voices)
-  .find((voice) => voice.value === form.qwen_tts_voice))
-const qwenSelectedVoiceSupportsInstructions = computed(() => qwenSelectedVoice.value?.supportsInstructions !== false)
+const qwenSelectedVoice = computed(() => qwenVoice(form.qwen_tts_voice))
+const qwenSelectedVoiceSupportsInstructions = computed(() => qwenSelectedVoice.value?.supportsInstructions === true)
+const qwenFormWarning = computed(() => qwenVoiceWarning(form.qwen_tts_voice, form.qwen_tts_instructions))
 const ttsEngineLabel = computed(() => ({
   indextts25: 'IndexTTS-2.5 · 本地 GPU', drama3: 'Drama 3 · 本地试验',
   cluster: '集群 GPU',
@@ -1082,8 +1010,8 @@ const generationBlockReason = computed(() => {
   if (ttsEngine.value === 'qwen' && !apiKeyStatus.value.qwen_tts?.configured) {
     return block('QWEN_API_KEY_REQUIRED', '请先保存 Qwen-TTS API Key。')
   }
-  if (ttsEngine.value === 'qwen' && !qwenSelectedVoiceSupportsInstructions.value && form.qwen_tts_instructions.trim()) {
-    return block('QWEN_INSTRUCTIONS_UNSUPPORTED', '当前 Qwen 音色不支持配音描述，请清空描述或更换音色。')
+  if (ttsEngine.value === 'qwen' && qwenFormWarning.value) {
+    return block('QWEN_INSTRUCTIONS_UNSUPPORTED', qwenFormWarning.value)
   }
   if (ttsEngine.value === 'cluster' && !cloudSession.value.authenticated) {
     return block('CLUSTER_LOGIN_REQUIRED', '使用集群配音前，请先登录云端账户。')
@@ -1100,7 +1028,7 @@ const canSubmitModule1 = computed(() => Boolean(
   && (
     (ttsEngine.value === 'indextts25' && health.value.tts25_online) || (ttsEngine.value === 'drama3' && health.value.drama3_online)
     || (ttsEngine.value === 'cluster' && cloudReady.value)
-    || (ttsEngine.value === 'qwen' && apiKeyStatus.value.qwen_tts?.configured)
+    || (ttsEngine.value === 'qwen' && apiKeyStatus.value.qwen_tts?.configured && !qwenFormWarning.value)
   )
   && form.project_name.trim()
   && (ttsEngine.value !== 'drama3' || form.drama3_reference_text.trim())
@@ -1144,7 +1072,7 @@ const submitButtonText = computed(() => {
   if (form.skip_tts && !form.source_audio_id) return '请先上传配音'
   if (form.skip_tts) return '从已有配音生成视频'
   if (ttsEngine.value === 'qwen' && !apiKeyStatus.value.qwen_tts?.configured) return '请先保存 Qwen-TTS API Key'
-  if (ttsEngine.value === 'qwen' && !qwenSelectedVoiceSupportsInstructions.value && form.qwen_tts_instructions.trim()) return '该音色不支持配音描述'
+  if (ttsEngine.value === 'qwen' && qwenFormWarning.value) return '请检查 Qwen 音色和配音描述'
   if (ttsEngine.value === 'cluster' && !cloudSession.value.authenticated) return '请先登录集群云端账户'
   if (ttsEngine.value === 'cluster' && !cloudReady.value) return '请选择可用的集群音色'
   return '一键生成视频'
@@ -3605,6 +3533,7 @@ function ttsBoundaryOverLimit() {
 
 async function submitTtsBoundary() {
   if (!visualEditorProjectId.value || ttsBoundaryBusy.value || ttsBoundary.checking) return
+  if (ttsEditor.value.engine === 'qwen' && !checkQwenRefineVoice()) return
   if (!confirmTtsHistoryCapacity()) return
   // When the user moves unchanged wording between the two reading boxes,
   // that edit is also the intended visible sentence boundary. Previously the
@@ -3628,7 +3557,8 @@ async function submitTtsBoundary() {
       ]
   if (parts.some((part) => !String(part.text).trim() || !String(part.tts_text).trim())) return
   if (['cluster', 'qwen'].includes(ttsEditor.value.engine)) {
-    if (!window.confirm('这次操作会重配调整后的句子，可能产生配音费用。是否继续？')) return
+    const fee = ttsEditor.value.engine === 'qwen' ? qwenCostNote(ttsRefineForm.qwen_voice) : '可能产生配音费用。'
+    if (!window.confirm(`这次操作会重配调整后的句子，${fee}是否继续？`)) return
   }
   ttsBoundaryBusy.value = true
   try {
@@ -3978,8 +3908,15 @@ function startTtsEditorPolling() {
   ttsEditorTaskTimer = window.setInterval(pollTtsEditorStatus, 1600)
 }
 
+function checkQwenRefineVoice() {
+  const warning = qwenVoiceWarning(ttsRefineForm.qwen_voice, ttsRefineForm.qwen_instructions)
+  if (warning) window.alert('请检查重配参数：' + warning)
+  return !warning
+}
+
 async function regenerateSelectedTtsSegments() {
   if (!visualEditorProjectId.value || ttsBoundaryBusy.value || !selectedTtsSegmentIndices.value.length || ttsEditor.value.task?.status === 'running') return
+  if (ttsEditor.value.engine === 'qwen' && !checkQwenRefineVoice()) return
   if (!confirmTtsHistoryCapacity()) return
   const count = selectedTtsSegmentIndices.value.length
   const textOverrides = {}
@@ -4006,7 +3943,8 @@ async function regenerateSelectedTtsSegments() {
   const subtitleSyncNotice = subtitleSyncCount
     ? `\n其中 ${subtitleSyncCount} 句会在重配成功后同步修改并保存字幕。`
     : ''
-  if (!window.confirm(`重新生成选中的 ${count} 句配音？${pronunciationNotice}${subtitleSyncNotice}\n\n完成后整条音频、字幕时间戳和画面时间线会自动更新，现有视频需点击“重新渲染”才能应用。`)) return
+  const fee = ttsEditor.value.engine === 'qwen' ? '\n' + qwenCostNote(ttsRefineForm.qwen_voice) : ''
+  if (!window.confirm(`重新生成选中的 ${count} 句配音？${fee}${pronunciationNotice}${subtitleSyncNotice}\n\n完成后整条音频、字幕时间戳和画面时间线会自动更新，现有视频需点击“重新渲染”才能应用。`)) return
   // Release preview requests before the backend commits replacement audio.
   resetTtsSegmentAudio()
   if (ttsBoundaryPreviewAudio) {
@@ -5542,7 +5480,10 @@ function formatStepAudioTime(value) {
 
 async function retryTts() {
   if (!canRetryTts.value || !activeJob.value?.id || retryingTts.value) return
-  if (!window.confirm('重新配音会清理本次任务当前的中间产物，并从模块 1 重新开始。是否继续？')) return
+  const qwen = activeJob.value.request?.tts_engine === 'qwen'
+  if (qwen && qwenFormWarning.value) return window.alert(qwenFormWarning.value)
+  const fee = qwen ? qwenCostNote(form.qwen_tts_voice) : ''
+  if (!window.confirm(`重新配音会清理本次任务当前的中间产物，并从模块 1 重新开始。${fee}是否继续？`)) return
   stepAudioPlayer.value?.pause()
   stepAudioPlaying.value = false
   stepAudioCurrentTime.value = 0
@@ -5818,5 +5759,5 @@ onUnmounted(() => {
   }
 })
 
-return { guidedCanPreviewPrompts, markVoiceContext, ttsVoicePresets, drama3ReferenceBusy, drama3ReferenceMessage, selectTtsVoicePreset, transcribeDrama3Reference, saveTtsSubtitleBatch, setTtsStructureBusy, hasTtsStructureDrafts, onTtsStructureStarted, setTtsSubtitleSync, ttsDraftResolution, closeTtsDraftResolution, resolveTtsDrafts, canSaveTtsSubtitleOnly, saveTtsSubtitleOnly, cloudLoginNotice, requireCloudLogin, rebuildTtsAudio, cloudRecoveryOpen, openCloudRecovery, closeCloudRecovery, onCloudPasswordReset, computed, onMounted, onUnmounted, reactive, ref, watch, api, VISUAL_PROMPT_FULL_STORAGE_KEY, LOCKED_GENERAL_AGENT2_PROTOCOL, LEGACY_LOCKED_GENERAL_AGENT2_PROTOCOL, EDITABLE_GENERAL_AGENT2_PREFIX, AGENT2_DIRECTOR_THEME_STORAGE_KEY, AGENT2_DIRECTOR_THEME_DEFAULTS, VISUAL_PROMPT_STYLE_STORAGE_KEY, GLOBAL_CHARACTER_STORAGE_KEY, STORY_ENVIRONMENT_STORAGE_KEY, AGENT0_PROMPT_STORAGE_KEY, AGENT1_PROMPT_STORAGE_KEY, VISUAL_PROMPT_MODE_STORAGE_KEY, CONTENT_MODE_STORAGE_KEY, DIRECTOR_STRATEGY_STORAGE_KEY, VISUAL_PACING_STORAGE_KEY, VISUAL_PACING_DEFAULTS, FALLBACK_CONTENT_MODES, randomProjectName, sidebarOpen, activePage, plugins, pluginsLoading, pluginToggling, pluginNotice, pluginMessage, scriptUploadName, scriptUploadError, workspaceScriptTextarea, module1ScriptTextarea, structuralBlankSeconds, sourceAudioName, sourceAudioError, sourceAudioUploading, ttsVoiceUploadName, ttsVoiceUploadError, ttsVoiceUploading, ttsVoicePreviewUrl, ttsVoicePreviewPlaying, ttsVoicePreviewAudio, stepAudioPlayer, stepAudioPlaying, stepAudioCurrentTime, stepAudioDuration, savingStepAudio, stepAudioSaveMessage, retryingTts, guidedAdvancing, guidedCreatingNew, guidedCancelling, guidedStageMessage, guidedStageError, guidedSubtitles, guidedSubtitleDrafts, guidedSubtitleLoading, guidedSubtitleSaving, folderOpenMessage, visualEditorOpen, visualEditorLoading, visualEditor, visualEditorProjects, visualEditorProjectId, visualEditorPage, visualTimingSelectedId, selectedVisualTimingHistory, visualTimingAdjusting, selectedVisualSubtitleHistory, visualSubtitleEditingId, visualSubtitleDrafts, visualSubtitleOriginals, visualSubtitleSaving, visualSubtitleProjectKey, visualSubtitleRemoveDialog, visualBoundaryAlign, visualBoundaryApplying, visualBoundaryAudio, visualBoundaryAudioEnd, ttsEditor, ttsEditorLoading, selectedTtsSegmentIndices, ttsReadingDrafts, ttsPronunciationOpenIndices, ttsBoundary, ttsBoundaryBusy, ttsPauseDrafts, ttsBoundaryPreviewAudio, ttsBoundaryPreviewTimer, ttsRefineForm, ttsRefineVoiceName, ttsRefineVoiceUploading, ttsRefineVoiceError, ttsRefineEngineLabel, ttsRefinementActive, ttsSegmentPlayingIndex, ttsSegmentIsPlaying, ttsSegmentCurrentTime, ttsSegmentDuration, ttsSegmentAudio, visualSelfReferenceMacroId, visualReferenceUploads, visualReferenceUploading, visualReferenceOwnerMacroId, VISUAL_EDITOR_PAGE_SIZE, visualPreviewItem, visualRenderMode, visualBgmUploading, visualBgmError, visualBgm, submitting, preflightRunning, preflightOpen, preflightResult, submittingModule1, submittingSubtitle, cancellingGeneration, resumingGeneration, health, settings, session, authError, activeJob, followLiveJob, module1Job, subtitleJob, jobs, jobPage, jobTotal, jobTotalPages, JOB_PAGE_SIZE, editorAssets, editorJobs, editorJob, uploading, editing, startingTts, ttsStartMessage, showFullLogs, diagnosticExporting, diagnosticMessage, generationSubmitMessage, apiKeyStatus, apiKeyMessage, apiKeyEditing, apiKeyRuntimeErrors, savingApiKeys, deletingApiKey, savingQwenTtsKey, qwenTtsKeyMessage, ttsEngine, localTtsInstallerOpen, localTtsInstallBusy, localTtsInstallError, localTtsComponent, localTtsDownloadedGb, localTtsEstimatedGb, localTtsInstallProgress, openLocalTtsInstaller, closeLocalTtsInstaller, refreshLocalTtsComponent, startLocalTtsInstall, switchToClusterTts, handleTtsEngineChanged, cloudSession, cloudAccount, cloudVoices, cloudVoiceLimits, cloudQuote, cloudBusy, cloudQuoteLoading, cloudVoiceUploading, cloudVoiceDisplayName, cloudVoiceApiAvailable, cloudVoicePreviewLoading, cloudVoicePreviewPlayingId, cloudError, cloudMessage, cloudRechargeOpen, cloudRechargeProducts, cloudRechargeSelectedId, cloudRechargeOrder, cloudRechargePaymentUrl, cloudRechargeLoadingProducts, cloudRechargeBusy, cloudRechargeChecking, cloudRechargeError, cloudRechargeMessage, cloudRechargeSuccess, cloudLoginForm, cloudLoginOpen, cloudVoicePreviewAudio, cloudRechargePollTimer, cloudRechargePollDeadline, cloudRechargeCheckoutWindow, cloudRechargePreviousBodyOverflow, CLOUD_RECHARGE_STORAGE_KEY, qwenVoiceGroups, apiKeyStatusLoaded, timer, visualEditorTaskTimer, ttsEditorTaskTimer, completionAudioContext, completionFlashTimer, completionFlashState, completionFaviconLink, completionFaviconCreated, originalFaviconHref, originalDocumentTitle, lastCompletionAlertAt, MAX_SCRIPT_FILE_SIZE, MAX_SCRIPT_CHARACTERS, insertStructuralBlank, loginForm, registerForm, subtitleForm, subtitleAudioName, subtitleAudioError, subtitleAudioUploading, subtitleReferenceName, subtitleReferenceError, subtitleAddEnabled, subtitleFonts, subtitleFontsLoading, subtitleRenderMessage, subtitleBgmUploading, subtitleBgmError, subtitleRenderForm, subtitleStyleOptions, referenceImageNames, protagonistReferenceImageError, protagonistReferenceUploading, apiKeyForm, savingImageConcurrency, imageConcurrencyPreview, languageProviderOptions, visibleLanguageProviderOptions, currentLanguageProvider, currentLanguageProviderLabel, customLanguageProvider, currentLanguageModels, currentLanguageModelLabel, parameterPresets, selectedParameterPreset, loadingParameterPresets, savingParameterPreset, deletingParameterPreset, parameterPresetMessage, agentPromptPresets, selectedAgentPromptPreset, loadingAgentPromptPresets, savingAgentPromptPreset, bgmUploading, bgmError, bgmPreviewTrack, bgmPreviewAudio, form, contentModeOptions, visualMediumWarning, defaultAgentPromptPresets, userAgentPromptPresets, activeAgent2LockedProtocol, editableVisualPromptSystem, agent2DirectorThemeModel, agent2DirectorThemePlaceholder, visualEditorPageCount, visibleVisualEditorItems, selectedVisualTimingItem, visualSubtitleDirtyIds, visualSubtitleDirtyCount, visualReferenceSummary, contentModeDefaults, modeStorageKey, visualPacingDefaults, applyVisualPacing, visualPacingSummary, editorForm, steps, importantLogPattern, streamingFramePattern, compactStreamingFrameLogs, visibleJobLogs, logText, editorLogText, videoAssets, audioAssets, subtitleAssets, selectedVideoAsset, qwenSelectedVoice, qwenSelectedVoiceSupportsInstructions, ttsEngineLabel, ttsEngineProviderLabel, activeRemoteCloudVoices, cloudPresetVoiceOptions, cloudUploadedVoiceOptions, activeCloudVoices, firstDefaultCloudVoice, selectedCloudVoice, effectiveCloudVoice, previewableCloudPresetVoice, cloudVoicePreviewPlaying, cloudReady, cloudDisplayName, cloudAvailableCredits, cloudRechargeSelectedProduct, cloudRechargeStatusLabel, cloudRechargeStatusDescription, cloudVoiceModel, isGuidedWorkflowJob, guidedStage, guidedRunning, guidedCanStop, guidedCanResume, guidedHasExistingWorkflow, guidedStageSteps, guidedStageGroup, guidedStageOrder, guidedStageChipClass, guidedStageEyebrow, guidedStageTitle, guidedStageDescription, guidedWorkspaceClass, guidedSubtitleDirtyCount, guidedVisualEstimate, pendingGenerationJob, hasPendingGeneration, generationBlockReason, canSubmitGeneration, canSubmitModule1, scriptCharacterCount, scriptTooLong, module1JobRunning, module1ArtifactEntries, module1AudioPreviewUrl, module1LogText, subtitleJobRunning, canSubmitSubtitle, canRenderSubtitleVideo, subtitleLogText, submitButtonText, preflightPassedCount, scriptPlaceholder, canCancelGeneration, canResumeGeneration, canContinueStepMode, stepModeContinueLabel, stepModeAudioUrl, canRetryTts, ttsStatusText, COMPLETION_FAVICON_BLUE, COMPLETION_FAVICON_GREEN, prepareCompletionAlerts, playCompletionSound, stopCompletionFlash, startCompletionFlash, notifyVideoCompleted, handleActiveJobCompletion, apiFailureReason, apiJobKinds, syncApiRuntimeErrors, refresh, refreshEditor, login, register, logout, refreshCloudState, openCloudLogin, loginCloud, registerCloud, logoutCloud, formatCloudRechargeAmount, cloudRechargeProductLabel, stopCloudRechargePolling, clearStoredCloudRecharge, storePendingCloudRecharge, restorePendingCloudRecharge, loadCloudRechargeProducts, openCloudRecharge, closeCloudRecharge, continueCloudRecharge, finishCloudRecharge, openCloudPaymentPage, closeCloudRechargeCheckoutWindow, handleCloudRechargeReturnFocus, scheduleCloudRechargePoll, beginCloudRechargePolling, checkCloudRechargeOrder, startCloudRecharge, selectCloudVoice, stopCloudVoicePreview, toggleCloudVoicePreview, uploadCloudVoice, deleteSelectedCloudVoice, refreshCloudQuote, apiKeyFieldOpen, unlockProtectedInput, editApiKey, onLanguageProviderChanged, onLanguageSourceChanged, onLanguageModelChanged, addApiKeyAccount, deleteConfiguredApiKey, loadApiKeySettings, saveApiKeySettings, saveQwenTtsKey, startTts, loadSettings, openPluginsPage, loadPlugins, togglePlugin, openPluginsFolder, refreshParameterPresets, refreshAgentPromptPresets, loadSelectedAgentPromptPreset, saveCurrentAgentPromptPreset, saveCurrentParameterPreset, loadSelectedParameterPreset, deleteSelectedParameterPreset, formatBgmDuration, readAudioDuration, readAudioUrlDuration, hydrateBgmTrackDurations, bgmTrackUrl, isBgmPreviewing, stopBgmPreview, toggleBgmPreview, moveBgmTrack, clearBgmTracks, uploadVisualBgmTrack, removeVisualBgmTrack, uploadBgmTrack, removeBgmTrack, uploadLocalScript, handleSkipTtsChange, resetVisualPrompt, resetSimpleVisualPrompt, setContentMode, setDirectorStrategy, setVisualPromptMode, rememberVisualPrompt, rememberVisualPacing, uploadTtsVoice, restoreSavedTtsVoiceLabel, stopTtsVoicePreview, toggleTtsVoicePreview, restoreSavedProtagonistReferenceImageLabel, exportDiagnosticPackage, openArtifactFolder, openSubtitleOutputFolder, openProjectOutputFolder, openStepModeVisualPreviewFolder, hydrateVisualBgm, loadVisualEditor, visualSubtitleSentences, hydrateVisualSubtitleDrafts, loadTtsEditor, saveImageConcurrencySettings, hydrateTtsRefineSettings, uploadTtsRefineVoice, resetTtsSegmentAudio, prepareTtsSegmentAudio, toggleTtsSegmentAudio, seekTtsSegmentAudio, isTtsPronunciationOpen, toggleTtsPronunciationEditor, updateTtsReadingDraft, resetTtsReadingDraft, isTtsReadingModified, closeTtsBoundaryEditor, openTtsBoundaryEditor, updateTtsBoundaryParts, confirmTtsHistoryCapacity, refreshTtsBoundaryTokenCounts, ttsBoundaryOverLimit, submitTtsBoundary, saveTtsPause, undoLastTtsEdit, previewTtsBoundary, stopTtsEditorPolling, pollTtsEditorStatus, startTtsEditorPolling, regenerateSelectedTtsSegments, formatTimingRange, formatSubtitleTiming, isVisualSubtitleModified, visualSubtitlePaceWarning, toggleVisualSubtitleEdit, finishVisualSubtitleEdit, resetVisualSubtitleDraft, visualSubtitleHiddenModeLabel, canMergeHiddenSubtitle, openVisualSubtitleRemove, closeVisualSubtitleRemove, hideVisualSubtitle, restoreHiddenVisualSubtitle, saveVisualSubtitles, restoreSelectedVisualSubtitleHistory, hasNextVisualSubtitle, closeVisualBoundaryAlign, previewVisualSubtitleBoundary, formatBoundaryOffset, formatBoundaryDelta, playVisualBoundaryRange, applyVisualSubtitleBoundary, adjustEditedTiming, resetEditedTiming, commitEditedTiming, restoreSelectedVisualTimingHistory, removeEditedTimingPicture, stopVisualEditorTaskPolling, pollVisualEditorTaskStatus, startVisualEditorTaskPolling, selectVisualEditorProject, toggleVisualEditor, redrawVisualImage, beginVisualReferenceSelection, toggleVisualSelfReferenceImage, clearVisualReferenceImages, uploadVisualReferenceImages, uploadVisualImage, undoVisualImage, resetVisualImagePrompt, commitVisualBaseline, commitAllVisualBaselines, renderEditedVideo, cancelVisualRender, uploadSourceAudio, uploadReferenceImages, removeReferenceImage, generationRequestPayload, guidedVisualParameters, guidedRenderParameters, hydrateGuidedForm, loadGuidedAudioReview, loadGuidedSubtitles, saveGuidedSubtitles, formatGuidedTimestamp, openGuidedVisualEditor, advanceGuidedWorkflow, continueGuidedJob, clearGuidedEditingState, returnToFreshGuidedSetup, finishGuidedCancellation, cancelGuidedWorkflow, handleStepModeToggle, enterGuidedPostProduction, runManualPreflight, closePreflight, submit, selectJob, cancelGeneration, deleteGenerationJob, submitModule1, cancelModule1, uploadSubtitleAudio, loadSubtitleReference, loadSubtitleFonts, uploadSubtitleBgmTrack, removeSubtitleBgmTrack, renderSubtitleVideo, submitSubtitleJob, cancelSubtitleJob, syncStepAudioMetadata, syncStepAudioProgress, toggleStepAudioPlayback, seekStepAudio, saveStepAudioAs, formatStepAudioTime, retryTts, resumeGeneration, changeJobPage, uploadAsset, renderEdit, selectEditorJob, stepClass, statusLabel, statusClass, voiceLabel, emotionLabel, artifactLabel, kindLabel }
+return { guidedCanPreviewPrompts, markVoiceContext, ttsVoicePresets, drama3ReferenceBusy, drama3ReferenceMessage, selectTtsVoicePreset, transcribeDrama3Reference, saveTtsSubtitleBatch, setTtsStructureBusy, hasTtsStructureDrafts, onTtsStructureStarted, setTtsSubtitleSync, ttsDraftResolution, closeTtsDraftResolution, resolveTtsDrafts, canSaveTtsSubtitleOnly, saveTtsSubtitleOnly, cloudLoginNotice, requireCloudLogin, rebuildTtsAudio, cloudRecoveryOpen, openCloudRecovery, closeCloudRecovery, onCloudPasswordReset, computed, onMounted, onUnmounted, reactive, ref, watch, api, VISUAL_PROMPT_FULL_STORAGE_KEY, LOCKED_GENERAL_AGENT2_PROTOCOL, LEGACY_LOCKED_GENERAL_AGENT2_PROTOCOL, EDITABLE_GENERAL_AGENT2_PREFIX, AGENT2_DIRECTOR_THEME_STORAGE_KEY, AGENT2_DIRECTOR_THEME_DEFAULTS, VISUAL_PROMPT_STYLE_STORAGE_KEY, GLOBAL_CHARACTER_STORAGE_KEY, STORY_ENVIRONMENT_STORAGE_KEY, AGENT0_PROMPT_STORAGE_KEY, AGENT1_PROMPT_STORAGE_KEY, VISUAL_PROMPT_MODE_STORAGE_KEY, CONTENT_MODE_STORAGE_KEY, DIRECTOR_STRATEGY_STORAGE_KEY, VISUAL_PACING_STORAGE_KEY, VISUAL_PACING_DEFAULTS, FALLBACK_CONTENT_MODES, randomProjectName, sidebarOpen, activePage, plugins, pluginsLoading, pluginToggling, pluginNotice, pluginMessage, scriptUploadName, scriptUploadError, workspaceScriptTextarea, module1ScriptTextarea, structuralBlankSeconds, sourceAudioName, sourceAudioError, sourceAudioUploading, ttsVoiceUploadName, ttsVoiceUploadError, ttsVoiceUploading, ttsVoicePreviewUrl, ttsVoicePreviewPlaying, ttsVoicePreviewAudio, stepAudioPlayer, stepAudioPlaying, stepAudioCurrentTime, stepAudioDuration, savingStepAudio, stepAudioSaveMessage, retryingTts, guidedAdvancing, guidedCreatingNew, guidedCancelling, guidedStageMessage, guidedStageError, guidedSubtitles, guidedSubtitleDrafts, guidedSubtitleLoading, guidedSubtitleSaving, folderOpenMessage, visualEditorOpen, visualEditorLoading, visualEditor, visualEditorProjects, visualEditorProjectId, visualEditorPage, visualTimingSelectedId, selectedVisualTimingHistory, visualTimingAdjusting, selectedVisualSubtitleHistory, visualSubtitleEditingId, visualSubtitleDrafts, visualSubtitleOriginals, visualSubtitleSaving, visualSubtitleProjectKey, visualSubtitleRemoveDialog, visualBoundaryAlign, visualBoundaryApplying, visualBoundaryAudio, visualBoundaryAudioEnd, ttsEditor, ttsEditorLoading, selectedTtsSegmentIndices, ttsReadingDrafts, ttsPronunciationOpenIndices, ttsBoundary, ttsBoundaryBusy, ttsPauseDrafts, ttsBoundaryPreviewAudio, ttsBoundaryPreviewTimer, ttsRefineForm, ttsRefineVoiceName, ttsRefineVoiceUploading, ttsRefineVoiceError, ttsRefineEngineLabel, ttsRefinementActive, ttsSegmentPlayingIndex, ttsSegmentIsPlaying, ttsSegmentCurrentTime, ttsSegmentDuration, ttsSegmentAudio, visualSelfReferenceMacroId, visualReferenceUploads, visualReferenceUploading, visualReferenceOwnerMacroId, VISUAL_EDITOR_PAGE_SIZE, visualPreviewItem, visualRenderMode, visualBgmUploading, visualBgmError, visualBgm, submitting, preflightRunning, preflightOpen, preflightResult, submittingModule1, submittingSubtitle, cancellingGeneration, resumingGeneration, health, settings, session, authError, activeJob, followLiveJob, module1Job, subtitleJob, jobs, jobPage, jobTotal, jobTotalPages, JOB_PAGE_SIZE, editorAssets, editorJobs, editorJob, uploading, editing, startingTts, ttsStartMessage, showFullLogs, diagnosticExporting, diagnosticMessage, generationSubmitMessage, apiKeyStatus, apiKeyMessage, apiKeyEditing, apiKeyRuntimeErrors, savingApiKeys, deletingApiKey, savingQwenTtsKey, qwenTtsKeyMessage, ttsEngine, localTtsInstallerOpen, localTtsInstallBusy, localTtsInstallError, localTtsComponent, localTtsDownloadedGb, localTtsEstimatedGb, localTtsInstallProgress, openLocalTtsInstaller, closeLocalTtsInstaller, refreshLocalTtsComponent, startLocalTtsInstall, switchToClusterTts, handleTtsEngineChanged, cloudSession, cloudAccount, cloudVoices, cloudVoiceLimits, cloudQuote, cloudBusy, cloudQuoteLoading, cloudVoiceUploading, cloudVoiceDisplayName, cloudVoiceApiAvailable, cloudVoicePreviewLoading, cloudVoicePreviewPlayingId, cloudError, cloudMessage, cloudRechargeOpen, cloudRechargeProducts, cloudRechargeSelectedId, cloudRechargeOrder, cloudRechargePaymentUrl, cloudRechargeLoadingProducts, cloudRechargeBusy, cloudRechargeChecking, cloudRechargeError, cloudRechargeMessage, cloudRechargeSuccess, cloudLoginForm, cloudLoginOpen, cloudVoicePreviewAudio, cloudRechargePollTimer, cloudRechargePollDeadline, cloudRechargeCheckoutWindow, cloudRechargePreviousBodyOverflow, CLOUD_RECHARGE_STORAGE_KEY, qwenVoiceGroups, apiKeyStatusLoaded, timer, visualEditorTaskTimer, ttsEditorTaskTimer, completionAudioContext, completionFlashTimer, completionFlashState, completionFaviconLink, completionFaviconCreated, originalFaviconHref, originalDocumentTitle, lastCompletionAlertAt, MAX_SCRIPT_FILE_SIZE, MAX_SCRIPT_CHARACTERS, insertStructuralBlank, loginForm, registerForm, subtitleForm, subtitleAudioName, subtitleAudioError, subtitleAudioUploading, subtitleReferenceName, subtitleReferenceError, subtitleAddEnabled, subtitleFonts, subtitleFontsLoading, subtitleRenderMessage, subtitleBgmUploading, subtitleBgmError, subtitleRenderForm, subtitleStyleOptions, referenceImageNames, protagonistReferenceImageError, protagonistReferenceUploading, apiKeyForm, savingImageConcurrency, imageConcurrencyPreview, languageProviderOptions, visibleLanguageProviderOptions, currentLanguageProvider, currentLanguageProviderLabel, customLanguageProvider, currentLanguageModels, currentLanguageModelLabel, parameterPresets, selectedParameterPreset, loadingParameterPresets, savingParameterPreset, deletingParameterPreset, parameterPresetMessage, agentPromptPresets, selectedAgentPromptPreset, loadingAgentPromptPresets, savingAgentPromptPreset, bgmUploading, bgmError, bgmPreviewTrack, bgmPreviewAudio, form, contentModeOptions, visualMediumWarning, defaultAgentPromptPresets, userAgentPromptPresets, activeAgent2LockedProtocol, editableVisualPromptSystem, agent2DirectorThemeModel, agent2DirectorThemePlaceholder, visualEditorPageCount, visibleVisualEditorItems, selectedVisualTimingItem, visualSubtitleDirtyIds, visualSubtitleDirtyCount, visualReferenceSummary, contentModeDefaults, modeStorageKey, visualPacingDefaults, applyVisualPacing, visualPacingSummary, editorForm, steps, importantLogPattern, streamingFramePattern, compactStreamingFrameLogs, visibleJobLogs, logText, editorLogText, videoAssets, audioAssets, subtitleAssets, selectedVideoAsset, qwenSelectedVoice, qwenFormWarning, qwenSelectedVoiceSupportsInstructions, ttsEngineLabel, ttsEngineProviderLabel, activeRemoteCloudVoices, cloudPresetVoiceOptions, cloudUploadedVoiceOptions, activeCloudVoices, firstDefaultCloudVoice, selectedCloudVoice, effectiveCloudVoice, previewableCloudPresetVoice, cloudVoicePreviewPlaying, cloudReady, cloudDisplayName, cloudAvailableCredits, cloudRechargeSelectedProduct, cloudRechargeStatusLabel, cloudRechargeStatusDescription, cloudVoiceModel, isGuidedWorkflowJob, guidedStage, guidedRunning, guidedCanStop, guidedCanResume, guidedHasExistingWorkflow, guidedStageSteps, guidedStageGroup, guidedStageOrder, guidedStageChipClass, guidedStageEyebrow, guidedStageTitle, guidedStageDescription, guidedWorkspaceClass, guidedSubtitleDirtyCount, guidedVisualEstimate, pendingGenerationJob, hasPendingGeneration, generationBlockReason, canSubmitGeneration, canSubmitModule1, scriptCharacterCount, scriptTooLong, module1JobRunning, module1ArtifactEntries, module1AudioPreviewUrl, module1LogText, subtitleJobRunning, canSubmitSubtitle, canRenderSubtitleVideo, subtitleLogText, submitButtonText, preflightPassedCount, scriptPlaceholder, canCancelGeneration, canResumeGeneration, canContinueStepMode, stepModeContinueLabel, stepModeAudioUrl, canRetryTts, ttsStatusText, COMPLETION_FAVICON_BLUE, COMPLETION_FAVICON_GREEN, prepareCompletionAlerts, playCompletionSound, stopCompletionFlash, startCompletionFlash, notifyVideoCompleted, handleActiveJobCompletion, apiFailureReason, apiJobKinds, syncApiRuntimeErrors, refresh, refreshEditor, login, register, logout, refreshCloudState, openCloudLogin, loginCloud, registerCloud, logoutCloud, formatCloudRechargeAmount, cloudRechargeProductLabel, stopCloudRechargePolling, clearStoredCloudRecharge, storePendingCloudRecharge, restorePendingCloudRecharge, loadCloudRechargeProducts, openCloudRecharge, closeCloudRecharge, continueCloudRecharge, finishCloudRecharge, openCloudPaymentPage, closeCloudRechargeCheckoutWindow, handleCloudRechargeReturnFocus, scheduleCloudRechargePoll, beginCloudRechargePolling, checkCloudRechargeOrder, startCloudRecharge, selectCloudVoice, stopCloudVoicePreview, toggleCloudVoicePreview, uploadCloudVoice, deleteSelectedCloudVoice, refreshCloudQuote, apiKeyFieldOpen, unlockProtectedInput, editApiKey, onLanguageProviderChanged, onLanguageSourceChanged, onLanguageModelChanged, addApiKeyAccount, deleteConfiguredApiKey, loadApiKeySettings, saveApiKeySettings, saveQwenTtsKey, startTts, loadSettings, openPluginsPage, loadPlugins, togglePlugin, openPluginsFolder, refreshParameterPresets, refreshAgentPromptPresets, loadSelectedAgentPromptPreset, saveCurrentAgentPromptPreset, saveCurrentParameterPreset, loadSelectedParameterPreset, deleteSelectedParameterPreset, formatBgmDuration, readAudioDuration, readAudioUrlDuration, hydrateBgmTrackDurations, bgmTrackUrl, isBgmPreviewing, stopBgmPreview, toggleBgmPreview, moveBgmTrack, clearBgmTracks, uploadVisualBgmTrack, removeVisualBgmTrack, uploadBgmTrack, removeBgmTrack, uploadLocalScript, handleSkipTtsChange, resetVisualPrompt, resetSimpleVisualPrompt, setContentMode, setDirectorStrategy, setVisualPromptMode, rememberVisualPrompt, rememberVisualPacing, uploadTtsVoice, restoreSavedTtsVoiceLabel, stopTtsVoicePreview, toggleTtsVoicePreview, restoreSavedProtagonistReferenceImageLabel, exportDiagnosticPackage, openArtifactFolder, openSubtitleOutputFolder, openProjectOutputFolder, openStepModeVisualPreviewFolder, hydrateVisualBgm, loadVisualEditor, visualSubtitleSentences, hydrateVisualSubtitleDrafts, loadTtsEditor, saveImageConcurrencySettings, hydrateTtsRefineSettings, uploadTtsRefineVoice, resetTtsSegmentAudio, prepareTtsSegmentAudio, toggleTtsSegmentAudio, seekTtsSegmentAudio, isTtsPronunciationOpen, toggleTtsPronunciationEditor, updateTtsReadingDraft, resetTtsReadingDraft, isTtsReadingModified, closeTtsBoundaryEditor, openTtsBoundaryEditor, updateTtsBoundaryParts, confirmTtsHistoryCapacity, refreshTtsBoundaryTokenCounts, ttsBoundaryOverLimit, submitTtsBoundary, saveTtsPause, undoLastTtsEdit, previewTtsBoundary, stopTtsEditorPolling, pollTtsEditorStatus, startTtsEditorPolling, regenerateSelectedTtsSegments, formatTimingRange, formatSubtitleTiming, isVisualSubtitleModified, visualSubtitlePaceWarning, toggleVisualSubtitleEdit, finishVisualSubtitleEdit, resetVisualSubtitleDraft, visualSubtitleHiddenModeLabel, canMergeHiddenSubtitle, openVisualSubtitleRemove, closeVisualSubtitleRemove, hideVisualSubtitle, restoreHiddenVisualSubtitle, saveVisualSubtitles, restoreSelectedVisualSubtitleHistory, hasNextVisualSubtitle, closeVisualBoundaryAlign, previewVisualSubtitleBoundary, formatBoundaryOffset, formatBoundaryDelta, playVisualBoundaryRange, applyVisualSubtitleBoundary, adjustEditedTiming, resetEditedTiming, commitEditedTiming, restoreSelectedVisualTimingHistory, removeEditedTimingPicture, stopVisualEditorTaskPolling, pollVisualEditorTaskStatus, startVisualEditorTaskPolling, selectVisualEditorProject, toggleVisualEditor, redrawVisualImage, beginVisualReferenceSelection, toggleVisualSelfReferenceImage, clearVisualReferenceImages, uploadVisualReferenceImages, uploadVisualImage, undoVisualImage, resetVisualImagePrompt, commitVisualBaseline, commitAllVisualBaselines, renderEditedVideo, cancelVisualRender, uploadSourceAudio, uploadReferenceImages, removeReferenceImage, generationRequestPayload, guidedVisualParameters, guidedRenderParameters, hydrateGuidedForm, loadGuidedAudioReview, loadGuidedSubtitles, saveGuidedSubtitles, formatGuidedTimestamp, openGuidedVisualEditor, advanceGuidedWorkflow, continueGuidedJob, clearGuidedEditingState, returnToFreshGuidedSetup, finishGuidedCancellation, cancelGuidedWorkflow, handleStepModeToggle, enterGuidedPostProduction, runManualPreflight, closePreflight, submit, selectJob, cancelGeneration, deleteGenerationJob, submitModule1, cancelModule1, uploadSubtitleAudio, loadSubtitleReference, loadSubtitleFonts, uploadSubtitleBgmTrack, removeSubtitleBgmTrack, renderSubtitleVideo, submitSubtitleJob, cancelSubtitleJob, syncStepAudioMetadata, syncStepAudioProgress, toggleStepAudioPlayback, seekStepAudio, saveStepAudioAs, formatStepAudioTime, retryTts, resumeGeneration, changeJobPage, uploadAsset, renderEdit, selectEditorJob, stepClass, statusLabel, statusClass, voiceLabel, emotionLabel, artifactLabel, kindLabel }
 }

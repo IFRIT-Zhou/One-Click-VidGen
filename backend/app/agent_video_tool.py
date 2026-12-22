@@ -35,6 +35,9 @@ from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
 from .agent_tools import WORK_ROOT, _user
+from . import agent_cloud_h3 as cloud
+from . import agent_h3_batch as batch
+from .cloud_client import CloudApiError
 from .agent_tools import read_json as _read, read_state as _state, write_state as _write
 
 router = APIRouter(prefix='/api/agent/tools/video')
@@ -477,6 +480,7 @@ def options(request: Request):
     user = _user(request)
     access = _tela_access(user)
     result = {'ratios_api': list(API_RATIOS), 'resolutions': ['480p', '720p', '1080p'], 'h3_access': access}
+    result['cloud_h3'] = cloud.options(user, access)
     with _LOCK:
         result['tela_queue'] = _tela_capacity()
     try:
@@ -517,19 +521,94 @@ def options(request: Request):
     return result
 
 
+def _cloud_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except (CloudApiError, cloud.tools.ClusterAccountChanged):
+        raise HTTPException(409, '无法在当前账号核实集群能力或原订单，未重新发单。请核对登录和网络。') from None
+
+
+async def _cloud_input(request, user, file, reference_audio, mode, resolution, duration, prompt, seed, quote_only,
+                       *, preflight=False):
+    image = await file.read(MAX_IMAGE + 1)
+    audio = await reference_audio.read(MAX_VOICE + 1) if reference_audio is not None else None
+    return await run_in_threadpool(_cloud_call, cloud.prepare, user, _folder, None if preflight else request.headers,
+                                   image=image, audio=audio, mode=mode, resolution=resolution, duration=duration,
+                                   prompt=prompt, seed=seed, quote_only=quote_only)
+
+
+@router.post('/cloud-preflight', include_in_schema=False)
+async def cloud_preflight(request: Request, file: UploadFile = File(...), prompt: str = Form(...),
+                          backend: Literal['cloud_h3'] = Form(...), mode: str = Form(...),
+                          reference_audio: UploadFile | None = File(None), resolution: str = Form(''),
+                          duration: float | None = Form(None), seed: int = Form(42), quote_only: bool = Form(False),
+                          ratio: Literal['auto'] = Form('auto'), profile_id: Literal[''] = Form('')):
+    return await _cloud_input(request, _user(request), file, reference_audio, mode, resolution, duration, prompt,
+                              seed, quote_only, preflight=True)
+
+
+@router.post('/batch/preflight', include_in_schema=False)
+def batch_preflight(request: Request, body: batch.Batch):
+    return _cloud_call(batch.prepare, _user(request), _folder, body)
+
+
+@router.post('/batch/confirm')
+def batch_confirm(request: Request, body: batch.Batch):
+    return _cloud_call(batch.prepare, _user(request), _folder, body, request.headers)
+
+
+@router.get('/batch/{batch_id}')
+def batch_status(request: Request, batch_id: str):
+    return _cloud_call(batch.action, _user(request), _folder, batch_id)
+
+
+@router.post('/batch/{batch_id}/resume')
+def batch_resume(request: Request, batch_id: str):
+    return _cloud_call(batch.action, _user(request), _folder, batch_id, 'resume')
+
+
+@router.post('/batch/{batch_id}/cancel')
+def batch_cancel(request: Request, batch_id: str):
+    return _cloud_call(batch.action, _user(request), _folder, batch_id, 'cancel')
+
+
+@router.get('/{task_id}/cloud-confirmation', include_in_schema=False)
+def cloud_confirmation(request: Request, task_id: str):
+    user = _user(request)
+    return _cloud_call(cloud.confirmation, _folder(user, task_id), user)
+
+
+@router.post('/{task_id}/cloud-confirm')
+def cloud_confirm(request: Request, task_id: str):
+    user = _user(request)
+    return _cloud_call(cloud.confirmation, _folder(user, task_id), user, request.headers)
+
+
 @router.post('')
 async def create(request: Request, file: UploadFile = File(...),
-                 backend: Literal['api', 'comfyui'] = Form(..., description='api＝用户自己的视频 API（计费）；comfyui＝本地 Tela 或外部工作流（OCV 不收费）'),
+                 backend: Literal['api', 'comfyui', 'cloud_h3'] = Form(..., description='api 个人付费；comfyui 本机或外部工作流；cloud_h3 集群积分，仅在能力就绪时使用'),
+                 mode: Literal['image', 'rhythm', 'lip'] | None = Form(None, description='集群必填：无声参考图、节奏、原声口型'),
+                 seed: int = Form(42, ge=0, le=4294967295, description='集群种子'),
+                 quote_only: bool = Form(False, description='集群仅授权上传询价，不发单；再用 cloud_confirm 确认'),
                  prompt: str = Form(..., description='主体动作、镜头运动与节奏。Tela 需调用方提供 H3 六段式提示词，图片作参考，不锁定首帧。'),
                  duration: float | None = Form(None, description='仅对口型可省略（按原声时长）。api 为 4–30 的整数秒；本地 Tela 为 1–14，外部工作流为 1–30'),
-                 reference_audio: UploadFile | None = File(None, description='本地 Tela 独立对口型配音，1–14 秒，最多 30 MB'),
+                 reference_audio: UploadFile | None = File(None, description='本地 Tela 配音或集群 rhythm/lip 音频，最多 30 MiB'),
                  ratio: str = Form('auto', description='auto＝按首帧图选最接近的比例；api 只支持 16:9/9:16/4:3/3:4/1:1/21:9，comfyui 任意如 5:4'),
-                 resolution: str = Form('', description='480p/720p/1080p，留空用设置里的默认'),
+                 resolution: str = Form('', description='集群按 options 指定宽x高，如 1664x936；其他 480p/720p/1080p'),
                  profile_id: str = Form('', description='comfyui 必填：ocv_agent_video_options 里的预设 profile_id')):
     user = _user(request)
     prompt, ratio, resolution = prompt.strip(), ratio.strip() or 'auto', resolution.strip()
+    if backend == 'cloud_h3':
+        if profile_id or ratio != 'auto':
+            raise HTTPException(422, '集群请用 resolution 指定尺寸，不能套用本机预设或比例。')
+        return await _cloud_input(request, user, file, reference_audio, mode, resolution, duration, prompt,
+                                  seed, quote_only)
+    if mode is not None or quote_only:
+        raise HTTPException(422, '集群专属参数不可用于本地或个人 API。')
     if backend not in {'api', 'comfyui'}:  # exact values only, same rule as the MCP cost check
-        raise HTTPException(422, 'backend 只能是 api（个人视频 API）或 comfyui；集群 H3 请走项目流程')
+        raise HTTPException(422, 'backend 只能是 api、comfyui 或 cloud_h3')
     if reference_audio is not None:
         from .local_tela import RECIPES
         if backend != 'comfyui' or profile_id not in RECIPES:
@@ -640,6 +719,8 @@ def _live_state(user: int, task_id: str) -> tuple[Path, dict]:
                 state.update(cancel_requested=True, progress='正在停止本地 Tela 任务')
     if not state:
         raise HTTPException(404, '视频任务不存在')
+    if state.get('backend') == 'cloud_h3':
+        return folder, cloud.snapshot(folder, state)
     if state.get('status') in {'queued', 'running'} and not active:
         # OCV restarted while waiting. Never resubmit here; say what can be done.
         if state.get('backend') == 'api':
@@ -679,6 +760,8 @@ def video_file(task_id: str, request: Request):
 def cancel(task_id: str, request: Request):
     user = _user(request)
     folder, state = _live_state(user, task_id)
+    if state.get('backend') == 'cloud_h3':
+        return _cloud_call(cloud.recover, folder, user, cancel=True)
     with _LOCK:
         task = _ACTIVE.get((user, task_id))
         if task is None:
@@ -712,6 +795,10 @@ def cancel(task_id: str, request: Request):
 def resume(task_id: str, request: Request, data: VideoResume | None = None):
     user = _user(request)
     folder, state = _live_state(user, task_id)
+    if state.get('backend') == 'cloud_h3':
+        if data and data.start_generation:
+            raise HTTPException(409, '集群 H3 继续只查原单，不允许发单。')
+        return _cloud_call(cloud.recover, folder, user)
     if (user, task_id) in _ACTIVE:
         raise HTTPException(409, '该任务正在运行')
     if state.get('status') == 'completed':
@@ -737,6 +824,7 @@ def resume(task_id: str, request: Request, data: VideoResume | None = None):
 # Read-only inventory across the standalone tools. Use the same task IDs and
 # download operations as the individual tools; never trust a recorded path.
 _OUTPUTS = {
+    'voice_design': ('preview.wav', 'ocv_agent_voice_design_audio'),
     'tts': ('audio.wav', 'ocv_agent_tts_audio'),
     'video': ('clip.mp4', 'ocv_agent_video_file'),
     'image': ('result.png', 'ocv_image_studio_file'),
@@ -752,7 +840,10 @@ def _asset_file(root: Path, path: Path) -> bool:
 
 
 def _asset_input(kind, root, folder, state, include_text):
-    if kind == 'image':
+    if kind == 'voice_design':
+        source = {'text': state.get('preview_text')}
+        summary = {}
+    elif kind == 'image':
         source = state
         summary = {k: source[k] for k in ('provider', 'method', 'rh_model', 'ratio', 'resolution',
                                           'transparent_background') if k in source}
@@ -762,7 +853,7 @@ def _asset_input(kind, root, folder, state, include_text):
         fields = ('engine', 'sentence_count', 'chunk_count', 'retake_of') if kind == 'tts' else (
             'backend', 'runtime', 'profile_id', 'ratio', 'resolution', 'duration', 'lipsync')
         summary = {k: state[k] for k in fields if k in state}
-    text = source.get('text' if kind == 'tts' else 'prompt')
+    text = source.get('text' if kind in ('tts', 'voice_design') else 'prompt')
     if isinstance(text, str):
         summary['characters'] = len(text)
         if include_text:
@@ -771,6 +862,8 @@ def _asset_input(kind, root, folder, state, include_text):
 
 
 def _asset_output(kind, root, folder, state):
+    if kind == 'voice_design' and not state.get('preview_available'):
+        return None
     name, operation = _OUTPUTS[kind]
     path = folder / name
     if state.get('status') != 'completed' or not _asset_file(root, path):
@@ -787,8 +880,8 @@ def _asset_output(kind, root, folder, state):
     keys = ('width', 'height', 'duration', 'has_audio', 'lipsync', 'voice_duration', 'sample_rate', 'duration_delta',
             'fps', 'frame_count', 'requested_duration')
     meta = {k: result[k] for k in keys if isinstance(result.get(k), (int, float))}
-    if kind == 'video' and result.get('audio_source') == 'original':
-        meta['audio_source'] = 'original'
+    if kind == 'video' and result.get('audio_source') in ('original', 'generated', 'none'):
+        meta['audio_source'] = result['audio_source']
     trim = result.get('recommended_trim')
     if isinstance(trim, dict) and all(isinstance(trim.get(k), (int, float)) for k in ('start', 'end')):
         meta['recommended_trim'] = {k: trim[k] for k in ('start', 'end')}
@@ -798,15 +891,17 @@ def _asset_output(kind, root, folder, state):
 
 
 @router.get('/assets/list')
-def assets(request: Request, kind: Literal['all', 'tts', 'image', 'video'] = 'all',
+def assets(request: Request, kind: Literal['all', 'tts', 'image', 'video', 'voice_design'] = 'all',
            ids: str = '', offset: int = 0, limit: int = 20, include_text: bool = False):
     """List only this user's saved tasks. Explicit ID batches preserve the caller's order."""
-    from . import agent_tools, image_studio
+    from . import agent_tools, agent_voice_design, image_studio
     user = _user(request)
     if not 1 <= limit <= 50 or offset < 0:
         raise HTTPException(422, 'limit 需在 1–50 之间，offset 不得为负')
     sources = {
         'tts': (agent_tools.WORK_ROOT, Path(str(user), 'tools', 'tts'), agent_tools._TASK_ID),
+        'voice_design': (agent_tools.WORK_ROOT, Path(str(user), 'tools', 'voice_design'),
+                         agent_voice_design._TASK_ID),
         'image': (image_studio.ROOT, Path(str(user)), re.compile(r'[a-f0-9]{32}')),
         'video': (WORK_ROOT, Path(str(user), 'tools', 'video'), _TASK_ID),
     }
@@ -835,7 +930,9 @@ def assets(request: Request, kind: Literal['all', 'tts', 'image', 'video'] = 'al
                     if state.get('status') in ('queued', 'running') and (user, task_id) not in image_studio.ACTIVE:
                         state['status'] = 'failed'  # Same restart behavior as Image Studio history.
             else:
-                lookup = agent_tools._live_state if media == 'tts' else _live_state
+                # Use only the local snapshot: browsing assets must never refresh a cloud review.
+                lookup = {'tts': agent_tools._live_state, 'video': _live_state,
+                          'voice_design': agent_voice_design.asset_state}[media]
                 try:
                     _, state = lookup(user, task_id)
                 except HTTPException as exc:
@@ -855,12 +952,24 @@ def assets(request: Request, kind: Literal['all', 'tts', 'image', 'video'] = 'al
     items = []
     for task_id in order[offset:offset + limit]:
         media, root, folder, state = found[task_id]
+        result = _asset_output(media, root, folder, state)
+        extra = {}
+        if media == 'video' and state.get('backend') == 'cloud_h3':
+            extra.update({key: state[key] for key in ('mode', 'quote', 'billing', 'budget_shots',
+                          'resume_kind', 'resume_available', 'remote_status', 'job_id',
+                          'dispatched', 'batch_id') if key in state})
+        if media == 'voice_design':
+            extra = {k: state[k] for k in ('name', 'voice_ref', 'review_status') if k in state}
+            extra['preview_available'] = result is not None
+            extra['qwen_available'] = bool(state.get('qwen_available'))
+            extra['drama3_reference_available'] = bool(result and state.get('drama3_reference_available'))
         items.append({'task_id': task_id, 'kind': media, 'status': state.get('status'),
                       'created_at': state.get('created_at'),
+                      **extra,
                       **{k: state[k] for k in ('phase', 'queue_position', 'queue_ahead', 'elapsed_seconds',
                                                'heartbeat_at', 'last_progress_at', 'cancel_requested')
                          if media == 'video' and k in state},
                       'input': _asset_input(media, root, folder, state, include_text),
-                      'result': _asset_output(media, root, folder, state)})
+                      'result': result})
     return {'items': items, 'total': len(found), 'offset': offset, 'limit': limit,
             'missing_ids': [i for i in wanted if i not in found]}

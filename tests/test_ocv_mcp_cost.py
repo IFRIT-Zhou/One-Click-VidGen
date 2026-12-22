@@ -226,11 +226,32 @@ class AgentVideoToolCostTests(unittest.TestCase):
 
     def test_unknown_video_backend_is_refused(self):
         op = OPS['ocv_agent_video_create']
-        for backend in (' api', 'API', 'cloud_h3', None):
+        for backend in (' api', 'API', 'cloud_H3', None):
             with self.subTest(backend=backend):
                 with self.assertRaises(ValueError):
                     estimate_units(op, {'form': {'backend': backend}}, None)
         self.assertIn('外部 ComfyUI', operation_cost(op, {'form': {'backend': 'comfyui'}}))
+
+    def test_cloud_h3_uses_explicit_intent_and_separates_quote_from_generation(self):
+        op = OPS['ocv_agent_video_create']
+        with self.assertRaisesRegex(ValueError, 'mode'):
+            estimate_units(op, {'form': {'backend': 'cloud_h3'}}, None)
+        form = {'backend': 'cloud_h3', 'mode': 'image', 'duration': 4}
+        args = {'form': form}
+        self.assertEqual(estimate_units(op, args, None)[0], {'paid_video_shots': 1})
+        self.assertIn('上限未知', operation_cost(op, args))
+        self.assertNotIn('本地 Tela', operation_cost(op, args))
+        form['quote_only'] = True
+        self.assertEqual(estimate_units(op, args, None)[0], {})
+        self.assertIn('不建单', operation_cost(op, args))
+        self.assertEqual(estimate_units(OPS['ocv_agent_video_cloud_confirm'], {}, None)[0],
+                         {'paid_video_shots': 1})
+        task = dict(backend='cloud_h3', runtime='tela', resume_kind='cloud_recover')
+        op = OPS['ocv_agent_video_resume']
+        self.assertIn('不重新提交', operation_cost(op, {}, task=task))
+        self.assertEqual(estimate_units(op, {}, task)[0], {})
+        with self.assertRaisesRegex(ValueError, '不能付费'):
+            operation_cost(op, {'body': {'start_generation': True}}, task=task)
 
     def test_explicit_null_body_is_accepted(self):
         for name in ('ocv_agent_video_resume', 'ocv_agent_tts_resume'):
@@ -239,6 +260,13 @@ class AgentVideoToolCostTests(unittest.TestCase):
                 args = {'path': {'task_id': 'x'}, 'body': None}
                 self.assertEqual(estimate_units(op, args, None)[0], {})
                 self.assertTrue(operation_cost(op, args))
+
+    def test_qwen_pricing_follows_voice_even_without_direction(self):
+        op = OPS['ocv_agent_tts_create']
+        for voice, label in [('Vincent', '按字符'), ('longshu_v3.1', '输入和输出 Token')]:
+            arguments = {'body': {'engine': 'qwen', 'qwen_voice': voice}}
+            self.assertIn(label, operation_cost(op, arguments))
+            self.assertEqual(estimate_units(op, arguments, None)[0], {'paid_tts_requests': 1})
 
     def test_tts_resume_costs_follow_the_real_task(self):
         op = OPS['ocv_agent_tts_resume']

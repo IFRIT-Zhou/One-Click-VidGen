@@ -54,7 +54,7 @@ from .indextts25_local import (
     voice_presets,
 )
 from .local_tts_component import component_status as local_tts_component_status, start_install as start_local_tts_install
-from .qwen_tts import DEFAULT_VOICE as DEFAULT_QWEN_VOICE, voice_supports_instructions
+from .qwen_tts import DEFAULT_VOICE as DEFAULT_QWEN_VOICE, UNSUPPORTED_DIRECTION, voice_supports_instructions
 from .drama3_local import ready as drama3_ready, validate_reference_audio as validate_drama3_reference_audio
 from .editor import (
     edit_store,
@@ -575,6 +575,8 @@ from .seam_review import router as seam_review_router
 app.include_router(seam_review_router)
 from .agent_tools import router as agent_tools_router
 app.include_router(agent_tools_router)
+from .agent_voice_design import router as agent_voice_design_router
+app.include_router(agent_voice_design_router)
 from .agent_video_tool import router as agent_video_tool_router
 app.include_router(agent_video_tool_router)
 from .voice_reference_text import router as voice_reference_router
@@ -2557,7 +2559,7 @@ def create_job(payload: GenerateRequest, request: Request) -> dict[str, Any]:
     elif data.get("tts_engine") == "qwen" and not os.getenv("DASHSCOPE_API_KEY", "").strip():
         raise HTTPException(status_code=400, detail="Qwen-TTS 尚未配置 API Key，请先在语音参数中保存 DASHSCOPE_API_KEY")
     elif data.get("tts_engine") == "qwen" and str(data.get("qwen_tts_instructions") or "").strip() and not voice_supports_instructions(str(data.get("qwen_tts_voice") or "")):
-        raise HTTPException(status_code=400, detail="所选 Qwen 系统音色仅支持基础合成；请清空配音描述，或改选支持配音描述的音色")
+        raise HTTPException(status_code=400, detail=UNSUPPORTED_DIRECTION)
     elif data.get("tts_engine") == "drama3":
         if not str(data.get('drama3_reference_text') or '').strip():
             raise HTTPException(status_code=400, detail='Drama 3 需要参考音频对应的文字稿')

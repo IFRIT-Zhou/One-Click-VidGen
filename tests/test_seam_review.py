@@ -72,6 +72,48 @@ class SeamTests(unittest.TestCase):
         self.assertEqual(self.client.get(url).status_code, 404)
         self.assertEqual(self.check(cuts_s=[.5]).status_code, 404)
 
+    def test_incoming_top_band_on_encoded_video_scan_only(self):
+        subprocess.run([seams.ffmpeg_binary(), '-v', 'error', '-nostdin', '-f', 'lavfi',
+                        '-i', 'color=yellow:size=160x96:rate=24:duration=1.1',
+                        '-vf', r'drawbox=x=0:y=0:w=iw:h=10:c=black:t=fill:enable=gte(n\,12)',
+                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(self.path)], check=True)
+        before = self.path.read_bytes()
+        response = self.check(cuts_s=[.5])
+        self.assertEqual(response.status_code, 200, response.text)
+        cut = response.json()['seams'][0]
+        self.assertIn('上沿连续黑边', cut['note'])
+        band, = cut['edge_bands']
+        self.assertEqual((band['edge'], band['phase'], band['first_s']), ('top', 'in', .5))
+        self.assertAlmostEqual(band['depth_pct'], 10.4, delta=1.1)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(seams._ROOT.exists())
+
+    def test_stable_letterbox_is_only_measured_not_flagged(self):
+        import numpy as np
+        times = [i * 40000 for i in range(20)]
+        frames = np.full((20, 100, 160, 3), 120, dtype=np.uint8)
+        frames[10:] = 200
+        frames[:, :10] = frames[:, -10:] = 0
+        with patch.object(seams, '_decode', return_value=(times, frames)):
+            report, _ = seams._measure(self.path, .4, 0, False)
+        self.assertEqual(report['warnings'], [])
+        self.assertEqual([(b['edge'], b['phase'], b['depth_pct']) for b in report['edge_bands']],
+                         [('top', 'steady', 10), ('bottom', 'steady', 10)])
+
+    def test_dark_fields_black_fade_and_isolated_edges_are_not_continuous_bands(self):
+        import numpy as np
+        times = [i * 40000 for i in range(20)]
+        frames = np.zeros((20, 160, 100, 3), dtype=np.uint8)
+        frames[:10, :, 10:] = 32  # dark low-contrast shot before cut
+        frames[10:12] = 120
+        frames[10:12, :, -8:] = 0  # too brief, followed by black field
+        self.assertEqual(seams._edge_bands(times, frames, 10, 10), [])
+        frames[:] = 180
+        frames[:10, :, :8] = 0
+        frames[10:, :, -10:] = 0
+        bands = seams._edge_bands(times, frames, 10, 10)
+        self.assertEqual([(b['edge'], b['phase']) for b in bands], [('left', 'out'), ('right', 'in')])
+
     def test_all_suspect_frames_remain_available_beyond_the_short_note(self):
         import numpy as np
         times = [i * 100000 for i in range(10)]

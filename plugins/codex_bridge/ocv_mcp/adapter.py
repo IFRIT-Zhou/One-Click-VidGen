@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 import webbrowser
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -25,11 +26,104 @@ UPLOAD_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.wav', '.mp3', '.m4a', '
 MAX_BYTES = 256 * 1024 * 1024
 SETTINGS_UI = 'http://127.0.0.1:5173/'
 TOOL_ASSETS = '/api/agent/tools/video/assets/list'
-TOOL_TASK = re.compile(r'(?:(?:tts|vid)_[0-9a-f]{16}|[0-9a-f]{32})')
+TOOL_TASK = re.compile(r'(?:(?:tts|vid|vd)_[0-9a-f]{16}|[0-9a-f]{32})')
 # backend=comfyui is not itself proof of local processing. Keep the
 # built-in names in sync with local_tela.canonical; check the live preset too.
 TELA_RECIPES = {'ocv-h3-tela-42': '均衡 4+2', 'ocv-h3-tela-63': '高品质 6+3'}
 TELA_LEGACY = {'ocv-h3-managed-v1': 'ocv-h3-tela-42', 'ocv-h3-aiwood-v1': 'ocv-h3-tela-63'}
+CLOUD_H3_MODES = {'image': '普通图生视频', 'rhythm': '仅节奏参考（不对口型）', 'lip': '原声对口型'}
+CLOUD_CONFIRM = 'ocv_agent_video_cloud_confirm'
+BATCH_CONFIRM = 'ocv_agent_video_batch_confirm'
+BATCH_RESUME = 'ocv_agent_video_batch_resume'
+BATCH_CANCEL = 'ocv_agent_video_batch_cancel'
+H3_APPROVALS = {'ocv_agent_video_create', CLOUD_CONFIRM, BATCH_CONFIRM}
+
+
+def _cloud_video_mode(arguments):
+    """Do not infer lipsync from a file, or silently route a premium preset to the cluster."""
+    form = arguments['form']
+    mode = form.get('mode')
+    if mode not in CLOUD_H3_MODES:
+        raise ValueError('集群 H3 需明确 form.mode：image 普通、rhythm 仅节奏、lip 原声口型')
+    if (mode != 'image') != ('audio_path' in arguments):
+        raise ValueError('image 不接受音频；rhythm 和 lip 必须在 local_path 同级提供 audio_path')
+    if mode != 'lip' and form.get('duration') is None:
+        raise ValueError('普通和仅节奏模式须填写 form.duration')
+    if form.get('profile_id'):
+        raise ValueError('集群 H3 仅提供 4+2，不接受本地或外部预设')
+    return mode
+
+
+def _multipart_fields(arguments):
+    return {k: (json.dumps(v) if not isinstance(v, str) else v)
+            for k, v in arguments.get('form', {}).items() if v is not None}
+
+
+def _h3_scope(reply, *, quote):
+    """Pin stable consent fields. The local binding also covers account, files and spec."""
+    if (not isinstance(reply, dict)
+            or not isinstance(reply.get('binding'), str)
+            or not re.fullmatch('[a-f0-9]{64}', reply['binding'])
+            or reply.get('unit') != '积分'
+            or not all(isinstance(reply.get(k), str) and reply[k].strip() for k in ('service', 'account'))):
+        raise ValueError('集群 H3 预检信息不完整或协议不匹配，未授权发单，请重新检查云端能力')
+    expiry = reply.get('expires_at')
+    if quote and not (type(expiry) in (int, float) and time.time() < expiry < 1e11):
+        raise ValueError('集群 H3 正式报价已过期或缺少有效期，未提交')
+    fields = ('service', 'account', 'unit', 'pricing_version', 'expires_at')
+    return {k: reply[k] for k in fields if k in reply}
+
+
+def _points(value):
+    if not re.fullmatch(r'[0-9]{1,16}(?:\.[0-9]{1,16})?', str(value)) or Decimal(str(value)) <= 0:
+        raise ValueError('无法确认集群 H3 积分上限，未提交；请先单独授权 quote_only=true 上传取报价')
+    return Decimal(str(value))
+
+
+def _cloud_guard(reply, arguments, *, confirm=False):
+    scope = _h3_scope(reply, quote=confirm)
+    form = arguments.get('form', {})
+    mode = reply.get('mode')
+    if (not isinstance(mode, str) or mode not in CLOUD_H3_MODES
+            or (not confirm and mode != form.get('mode'))
+            or any(reply.get(k) is None for k in ('width', 'height', 'duration_seconds', 'seed', 'num_frames'))):
+        raise ValueError('集群 H3 预检规格不完整或模式不匹配，未提交')
+    fields = ('mode', 'width', 'height', 'duration_seconds', 'seed', 'num_frames', 'upload', 'audio_samples')
+    scope.update({k: reply[k] for k in fields if k in reply})
+    amount_field = 'points' if confirm else 'max_points'
+    amount = reply.get(amount_field)
+    quote_only = not confirm and form.get('quote_only') is True
+    if not confirm and reply.get('quote_only') is not quote_only:
+        raise ValueError('仅报价与发单授权不一致，未提交')
+    if not (quote_only and amount is None):
+        _points(amount)
+    scope.update({amount_field: amount, 'quote_only': quote_only})
+    return {'h3_binding': reply['binding'], 'cloud_h3': clean(scope)}
+
+
+def _batch_guard(reply, body):
+    scope = _h3_scope(reply, quote=True)
+    shots = reply.get('shots')
+    if not isinstance(shots, list) or not shots or len(shots) != len(body['shots']):
+        raise ValueError('批次与待确认镜头数量不符，未提交')
+    preview = []
+    seen = set()
+    total = Decimal(0)
+    fields = ('task_id', 'mode', 'points', 'after', 'width', 'height', 'duration_seconds', 'seed', 'num_frames',
+              'expires_at', 'pricing_version')
+    for shot, requested in zip(shots, body['shots']):
+        if (not isinstance(shot, dict) or shot.get('task_id') != requested['task_id']
+                or shot['task_id'] in seen or shot.get('after', []) != requested.get('after', [])
+                or not isinstance(shot.get('mode'), str) or shot['mode'] not in CLOUD_H3_MODES):
+            raise ValueError('批次任务、模式或依赖与预览不符，未提交')
+        total += _points(shot.get('points'))
+        seen.add(shot['task_id'])
+        preview.append({k: shot[k] for k in fields if k in shot})
+    if (total != _points(reply.get('points')) or total > _points(body['max_points'])
+            or reply.get('max_points', body['max_points']) != body['max_points']):
+        raise ValueError('批次正式报价合计不符或超过积分上限，未提交')
+    scope.update(shots=preview, points=reply['points'], max_points=body['max_points'])
+    return {'h3_binding': reply['binding'], 'cloud_h3': clean(scope)}
 
 
 def _tela_profile(form):
@@ -56,8 +150,15 @@ def _task_summary(payload):
               'done_chunks', 'total_chunks', 'last_chunk_at', 'resource', 'gpu_task_id',
               'queue_position', 'queue_ahead', 'elapsed_seconds', 'heartbeat_at', 'last_progress_at',
               'cancel_requested', 'resume_available', 'resume_kind', 'total', 'offset', 'limit',
-              'missing_ids', 'tela_queue')
+              'missing_ids', 'tela_queue', 'voice_ref', 'review_status', 'preview_available',
+              'preview_warning', 'qwen_available', 'drama3_reference_available',
+              'mode', 'billing', 'quote', 'quote_only', 'max_points', 'client_job_id',
+              'batch_id', 'task_ids', 'counts', 'points', 'unit', 'expires_at')
     summary = {k: payload[k] for k in fields if k in payload}
+    if 'batch_id' in payload and isinstance(payload.get('shots'), list):
+        summary['task_ids'] = [s['task_id'] for s in payload['shots'] if isinstance(s, dict) and s.get('task_id')]
+        summary['shots_pointer'] = '/shots'
+        summary.update({k: payload[k] for k in ('completed', 'assets') if k in payload})
     engines = payload.get('engines')
     engine = engines.get('indextts25') if isinstance(engines, dict) else None
     page = engine.get('uploaded_page') if isinstance(engine, dict) else None
@@ -74,7 +175,7 @@ def _task_summary(payload):
     if isinstance(result, dict) and result.get('uri'):
         output = ('file', 'uri', 'asset_id', 'http_download', 'duration', 'duration_delta',
                   'width', 'height', 'bytes', 'has_audio', 'lipsync', 'voice_duration', 'audio_source',
-                  'requested_duration', 'fps', 'frame_count', 'recommended_trim')
+                  'requested_duration', 'fps', 'frame_count', 'recommended_trim', 'mode', 'frames')
         summary['result'] = {k: result[k] for k in output if k in result}
     return summary
 
@@ -137,7 +238,8 @@ def _video_targets(arguments, status, queued_only=False):
 
 PAID_VIDEO = {'api', 'cloud_h3'}
 # Resume calls are priced from the task they continue (engine, resume_kind), not from the flags alone.
-AGENT_TASK_STATUS = {'ocv_agent_tts_resume': '/api/agent/tools/tts/'}
+AGENT_TASK_STATUS = {'ocv_agent_tts_resume': '/api/agent/tools/tts/',
+                     'ocv_agent_video_resume': '/api/agent/tools/video/'}
 LANGUAGE_TASK_OPS = {'ocv_video_plan', 'ocv_video_refresh_prompts', 'ocv_video_auto_split', 'ocv_video_presenter',
                      'ocv_video_vibe_cloud_continue_review', 'ocv_video_vibe_cloud_continue_steps'}
 
@@ -225,20 +327,36 @@ def estimate_units(op, arguments, status):
         return units, '续接沿用原剩余图片额度，按剩余张数计', [path.get('shot_id')] if path.get('shot_id') else []
     if name in LANGUAGE_TASK_OPS:
         return {'language_tasks': 1}, '按 1 次任务计（一次规划可能包含多次模型调用）', [path.get('shot_id')] if path.get('shot_id') else []
+    if name == 'ocv_agent_voice_design_create':
+        return {}, '免费创建一个候选，占一个百炼自定义音色名额；不计付费配音', []
     if name == 'ocv_agent_tts_create':
         engine = body.get('engine')
         if engine in {'qwen', 'cluster'}:
             return {'paid_tts_requests': 1}, f'{engine} 配音 1 次', []
         return {}, '本机配音，不计费', []
+    if name == CLOUD_CONFIRM:
+        return {'paid_video_shots': 1}, '集群 H3 正式发单 1 镜，积分按已确认报价结算', []
+    if name == BATCH_CONFIRM:
+        shots = [s['task_id'] for s in body['shots']]
+        if not shots or len(set(shots)) != len(shots):
+            raise ValueError('请提供不重复的待确认镜头')
+        return {'paid_video_shots': len(shots)}, f'集群 H3 批次授权 {len(shots)} 镜，按各镜结算', shots
+    if name == BATCH_RESUME:
+        return {}, '继续已授权批次，可能派发尚未提交的付费镜头；不重复计入 AI 预算', []
     if name == 'ocv_agent_video_create':
         backend = (arguments.get('form') or {}).get('backend')
+        if backend == 'cloud_h3':
+            mode = _cloud_video_mode(arguments)
+            if arguments['form'].get('quote_only') is True:
+                return {}, '集群 H3 仅上传获取报价，不建单、不计付费视频预算', []
+            return {'paid_video_shots': 1}, f'集群 H3 {CLOUD_H3_MODES[mode]} 1 镜；预算次数不是积分', []
         if backend == 'api':
             return {'paid_video_shots': 1}, '个人视频 API 1 镜', []
         if backend == 'comfyui':
             if _tela_profile(arguments['form']):
                 return {}, '本地 Tela，OCV 不收费', []
             return {}, '外部 ComfyUI，OCV 不收费，外部服务可能另计费', []
-        raise ValueError('backend 只能是 api 或 comfyui')
+        raise ValueError('backend 只能是 api、comfyui 或 cloud_h3')
     if name == 'ocv_agent_tts_resume':
         action = tts_resume_action(arguments, status)
         if action == 'local_retake':
@@ -249,6 +367,8 @@ def estimate_units(op, arguments, status):
             return {}, '集群重新投递沿用创建时已计入的 1 次付费配音', []
         return {}, '继续原任务，已在创建时计入', []
     if name == 'ocv_agent_video_resume':
+        if (status or {}).get('backend') == 'cloud_h3':
+            return {}, '仅恢复集群原任务，不重新提交、不新增付费视频预算', []
         return {}, '继续原任务，已在创建时计入', []
     if name in SIMPLE_UNITS:
         units, note = SIMPLE_UNITS[name]
@@ -349,12 +469,50 @@ def operation_cost(op, arguments, schema=None, task=None):
         else:
             return UNPRICED
         return cost + '；提示词和所选参考图将发送至该渠道，计入 AI 预算出图 1 张'
+    if op.name == 'ocv_agent_voice_design_create':
+        return ('费用：免费创建一个候选，占一个百炼自定义音色名额；只发送声音描述、试音词及必要参数。'
+                '返回原始试听，不另合成。审核通过后换词用 Qwen 按输入和输出 Token 另计。')
     if op.name == 'ocv_agent_tts_create':
-        return {'qwen': '费用：使用你自己的阿里云 Qwen 配音 API，按字数由服务商计费；计入 AI 预算的付费配音 1 次',
+        voice = str(body.get('qwen_voice') or '').strip()
+        if body.get('engine') == 'drama3' and str(body.get('tts_voice_id')).startswith('designed:'):
+            return '费用：Drama 3 本地复配，不外发、不计费；使用已保存的试听与原话，须确认授权及服务条款，效果可能与云端不同'
+        qwen_rate = ('3.1 Flash 按输入和输出 Token' if voice.endswith('_v3.1') or voice.startswith('designed:')
+                     else '基础合成按字符')
+        return {'qwen': f'费用：使用你自己的阿里云 Qwen 配音 API，{qwen_rate}由服务商计费；计入 AI 预算的付费配音 1 次',
                 'cluster': '费用：使用 OCV 集群配音，按字数扣号池积分（每开始的 200 字为一个计费单位，单价及结算以服务端为准）；计入 AI 预算的付费配音 1 次'}.get(
                     body.get('engine'), '费用：本机显卡配音，不计费；不写入任何项目')
+    if op.name in {BATCH_CONFIRM, CLOUD_CONFIRM}:
+        route = task or {}
+        if not route.get('points'):
+            return UNPRICED
+        expiry = time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(route['expires_at']))
+        count = len(route['shots']) if op.name == BATCH_CONFIRM else 1
+        scope = (f"批量 {count} 镜，上限 {route['max_points']} 积分，逐镜核对依赖"
+                 if op.name == BATCH_CONFIRM else CLOUD_H3_MODES[route['mode']])
+        window = (f'最早报价到期 {expiry}，与确认计划准备后 10 分钟取较早者；过期后未发镜头须重新询价和确认。'
+                  if op.name == BATCH_CONFIRM else f'报价到期 {expiry}，确认计划最长 10 分钟。')
+        return (f"费用：集群 H3 4+2，{route['service']} {route['account']}，{scope}。"
+                f"正式报价 {route['points']} 积分。{window}确认后才发单；"
+                f"计入 AI 预算的付费动态视频 {count} 镜。实扣或退回以结算记录为准。")
+    if op.name == BATCH_RESUME:
+        return ('费用：可能派发原批次中尚未提交、已授权且报价仍有效的付费镜头，不重复计入 AI 预算。'
+                '仅查进度请用 ocv_agent_video_batch_status。')
+    if op.name == BATCH_CANCEL:
+        return '只停止后续派发；在途镜头仍可能完成并扣积分，逐镜查状态与结算。'
     if op.name == 'ocv_agent_video_create':
         form = arguments.get('form') or {}
+        if form.get('backend') == 'cloud_h3':
+            mode = _cloud_video_mode(arguments)
+            route = task or {}
+            target = f"{route['service']} {route['account']}" if route.get('account') else '原授权的集群账号'
+            sound = '、单声道音频副本' if mode != 'image' else ''
+            scope = (f'费用：集群 H3 4+2，{CLOUD_H3_MODES[mode]}。预检不向集群上传；确认后向 {target} '
+                     f'发送参考图副本{sound}、H3 提示词和参数。')
+            if form.get('quote_only') is True:
+                return scope + '仅授权上传取报价，不建单，不扣生成积分；发单须按正式报价另行确认。'
+            price = f"授权上限 {route['max_points']} 积分" if route.get('max_points') else '上限未知，不可直接发单'
+            return (scope + price + '。正式报价、规格与授权相符才发单；计入 AI 预算的付费动态视频 1 镜。'
+                    '预算次数不是积分，实扣或退回以结算记录为准。')
         if form.get('backend') == 'api':
             return '费用：图片与提示词将发往你自己的视频 API，1 次付费请求，按服务商计费（OCV 不知道单价）；计入 AI 预算的付费动态视频 1 镜；提交后停止不会撤销远端任务'
         profile = _tela_profile(form)
@@ -379,6 +537,11 @@ def operation_cost(op, arguments, schema=None, task=None):
                 'cluster_lookup': '费用：只在发单账号的集群任务列表里按原请求号查找原单，找不到也不会新建任务（查不到不代表没有扣费）'}.get(
                     action, '费用：只继续原任务（Qwen 跳过已完成段落、本机引擎不计费），不重复付费')
     if op.name == 'ocv_agent_video_resume':
+        if (task or {}).get('backend') == 'cloud_h3':
+            if body.get('start_generation') is True:
+                raise ValueError('集群 H3 继续不能付费提交，请查原任务和正式报价')
+            return ('费用：只查原集群任务、取回或重新封装，不重新提交，不新增生成费用。'
+                    '查不到原单不代表未扣积分；结果不明先核对账单。')
         if body.get('start_generation') is True:
             return '费用：这条此前从未提交，现在开始第一次付费生成（创建时已计入预算，不再重复计入）'
         return '费用：只查询并取回服务商已受理的原任务，不重新提交，不新增费用'
@@ -633,6 +796,19 @@ class Adapter:
             return self.upload_roots
         return tuple(dict.fromkeys((*self.upload_roots, *self.app_uploads())))
 
+    def _fixed_upload_hint(self, owner):
+        if owner is None:
+            return '尚未确认 OCV 连接或登录状态，只有启动时指定的授权可用。请先用 ocv_connection 检查连接，再重新预检。'
+        with self.auth_lock:
+            auth = self.auth_cache
+        if not auth or auth[0] != owner or not auth[3]:
+            return '当前不是已确认的本地用户会话，不读取本机页面的素材授权。请核对登录方式与连接参数。'
+        if self.read_only:
+            return '当前为只读固定连接，不会自动升级，请用户核对该客户端的授权。'
+        return ('当前连接使用固定授权，单独保存目录或重启 OCV 无效。请用户在「AI 助手 → 本机直连 → '
+                '素材授权未生效？检查旧连接」确认升级，完全重启 AI 工具，在新对话验证 live_uploads。'
+                '未授权的文件仍需用户手选导入或保存专用目录。')
+
     def _agent_work_dir(self, owner):
         # A concurrent login must not lend its auto-authorized folder to an
         # already prepared request, including uploads on a submit worker.
@@ -677,6 +853,7 @@ class Adapter:
         bound = self.bound
         for key, check, create in (
             ('voice', 'ocv_agent_tts_voices', 'ocv_agent_tts_create'),
+            ('voice_design', 'ocv_agent_voice_design_options', 'ocv_agent_voice_design_create'),
             ('image', 'ocv_image_studio_options', 'ocv_image_studio_create'),
             ('video', 'ocv_agent_video_options', 'ocv_agent_video_create'),
             ('project', 'ocv_creation_options', 'ocv_job_create'),
@@ -693,10 +870,22 @@ class Adapter:
                     entry['create'] = create
                     if key == 'video':
                         entry['accepts_audio_path'] = 'audio_path' in bound[create][1]['properties']
+                        form = bound[create][1]['properties'].get('form', {}).get('properties', {})
+                        if 'cloud_h3' in form.get('backend', {}).get('enum', []) and 'mode' in form:
+                            entry['cloud_h3'] = '先查 options.cloud_h3 的实时能力及 H3 许可；不是本地显卡'
+                            if CLOUD_CONFIRM in bound and self.allowed(bound[CLOUD_CONFIRM][0]):
+                                entry['cloud_confirm'] = CLOUD_CONFIRM
+                            if BATCH_CONFIRM in bound and self.allowed(bound[BATCH_CONFIRM][0]):
+                                entry['batch_confirm'] = BATCH_CONFIRM
         if 'ocv_uploads' in bound and 'ocv_agent_music_analyze' in bound:
             entries['music'] = {'check': 'ocv_uploads', 'analyze': 'ocv_agent_music_analyze'}
         if 'voice' in entries and 'ocv_agent_tts_audition' in bound:
             entries['voice']['audition'] = 'ocv_agent_tts_audition'
+        if 'voice_design' in entries:
+            for action in ('list', 'status', 'audio', 'rename'):
+                name = 'ocv_agent_voice_design_' + action
+                if name in bound and self.allowed(bound[name][0]):
+                    entries['voice_design'][action] = name
         save = 'ocv_agent_production_receipt_save'
         if 'production_receipt' in entries and save in bound and self.allowed(bound[save][0]):
             entries['production_receipt']['save'] = save
@@ -728,8 +917,8 @@ class Adapter:
                 'live_uploads': live, 'accepts_import_uri': live,
                 'upload_policy_loaded_at': time.time() if live else self.started_at,
                 'upload_policy_fingerprint': digest([sorted(map(str, roots)), sorted(map(str, self.upload_files))]),
-                'upload_policy_reload': ('AI 助手保存的上传目录在每次预检和提交时刷新。临时文件可让用户只选该文件并复制 ocv://imports/ 引用；本机导入不代表同意外发。生成权限和启动参数变更仍需重连。'
-                                         if live else '启动配置修改后需重新连接 MCP；此处显示当前连接实际生效范围，不自动扩大授权。')}
+                'upload_policy_reload': ('AI 助手保存的上传目录在预检和提交时刷新，不撤销另行指定的固定授权。可请用户手选文件并复制 ocv://imports/ 引用；本机导入不代表同意外发。启动参数变更需重连。'
+                                         if live else self._fixed_upload_hint(owner))}
 
     def open_settings(self, service):
         """Explicit tool only. Neither connecting nor reading an operation opens the browser."""
@@ -783,7 +972,7 @@ class Adapter:
             return {'allowed': False, 'reason': clean(str(exc)) if isinstance(exc, ValueError) else '文件不存在或不可读取',
                     'upload_started': False,
                     'next_action': ('先核对文件、格式和大小。缺授权时请用户在「AI 助手 → AI 权限」只选本次文件并复制引用，或保存专用目录后再次预检；不绕过白名单。'
-                                    if live else '核对 ocv_connection 中当前生效授权；由用户配置精确文件或目录后重新连接，不绕过白名单。')}
+                                    if live else self._fixed_upload_hint(owner))}
 
     def operations(self, group='', offset=0, limit=30):
         client, _ = self.connect()
@@ -840,7 +1029,13 @@ class Adapter:
             raise ValueError('模型设计将向项目语言渠道发送本镜资料，可能计费。必须先取得用户同意并传 confirm_model=true，或使用 local。')
         if operation == 'ocv_agent_video_create':
             form = arguments['form']
-            if 'audio_path' in arguments:
+            if form['backend'] == 'cloud_h3':
+                _cloud_video_mode(arguments)
+                if form.get('quote_only') is True and CLOUD_CONFIRM not in self.bound:
+                    raise ValueError('本机缺少独立集群视频报价确认接口，请先升级并重连，未上传')
+            elif form.get('mode') or form.get('quote_only'):
+                raise ValueError('mode 与 quote_only 仅适用于显式选择的 cloud_h3，不自动变更渠道')
+            elif 'audio_path' in arguments:
                 if form['backend'] != 'comfyui' or form.get('profile_id') not in TELA_RECIPES:
                     raise ValueError('独立对口型只能使用本地 Tela 4+2 或 6+3')
             elif form.get('duration') is None:
@@ -1001,12 +1196,33 @@ class Adapter:
             profile = _tela_profile(arguments['form'])
             if profile:
                 self._check_tela(client, op, profile)
+        elif op.name == CLOUD_CONFIRM:
+            endpoint = self.route(op, arguments).removesuffix('/cloud-confirm') + '/cloud-confirmation'
+            result.update(_cloud_guard(client.call('GET', endpoint), arguments, confirm=True))
+        elif op.name == BATCH_CONFIRM:
+            checked = client.call('POST', '/api/agent/tools/video/batch/preflight', json=arguments['body'])
+            result.update(_batch_guard(checked, arguments['body']))
+        elif op.name == 'ocv_agent_video_resume':
+            task = self._agent_task(client, op, arguments)
+            if (task or {}).get('backend') == 'cloud_h3':
+                if (arguments.get('body') or {}).get('start_generation') is True:
+                    raise ValueError('集群 H3 继续只恢复原任务，不支持 start_generation')
+                result['cloud_recover'] = True
         elif op.name == 'ocv_image_studio_create':
             result['image_route'] = client.call('POST', '/api/image-studio/preflight', json=arguments['body'])
+        elif op.name == 'ocv_agent_voice_design_create':
+            result['voice_binding'] = client.call('POST', '/api/agent/tools/voice-design/preflight',
+                                                  json=arguments['body'])['binding']
         elif op.name == 'ocv_agent_tts_resume' and 'retake_sentences' in (arguments.get('body') or {}):
             tts_resume_action(arguments, self._agent_task(client, op, arguments))
         if op.transfer == 'upload':
-            result['upload_sha256'] = self._upload_parts(op, arguments, owner)[1]
+            files, result['upload_sha256'] = self._upload_parts(op, arguments, owner)
+            if op.name == 'ocv_agent_video_create' and arguments['form']['backend'] == 'cloud_h3':
+                # Loopback OCV only. Neither this read-only check nor a failed commit guard
+                # may submit assets, quote or generate on the remote service.
+                checked = client.call('POST', '/api/agent/tools/video/cloud-preflight',
+                                      data=_multipart_fields(arguments), files=files)
+                result.update(_cloud_guard(checked, arguments))
         return result
 
     def compact(self, owner, payload, *, asset_list=False):
@@ -1032,8 +1248,10 @@ class Adapter:
                 'root_keys': list(payload)[:80] if isinstance(payload, dict) else None,
                 'instruction': '使用 ocv_result 按 JSON pointer 读取字段或分页列表；完整结果未丢弃。'}
 
-    def execute(self, client, owner, op, arguments, upload_sha256=None):
+    def execute(self, client, owner, op, arguments, upload_sha256=None, *, prepared_headers=None):
         kwargs = {'params': arguments.get('query', {})}
+        if prepared_headers:
+            kwargs['headers'] = prepared_headers
         if 'body' in arguments:
             kwargs['json'] = arguments['body']
         path = self.route(op, arguments)
@@ -1049,18 +1267,19 @@ class Adapter:
                 # refusal, not an unknown paid submission that holds budget.
                 reason = str(exc) if isinstance(exc, ValueError) else '无法读取已授权的文件'
                 raise ApiError(409, reason + '；未发送文件') from None
-            kwargs.update(data={k: (json.dumps(v) if not isinstance(v, str) else v)
-                                for k, v in arguments.get('form', {}).items()},
-                          files=files)
-            return self.compact(owner, client.call(op.method, path, **kwargs))
+            kwargs.update(data=_multipart_fields(arguments), files=files)
         if op.transfer == 'download':
             folder = self.state.folder / 'assets' / owner
             folder.mkdir(parents=True, exist_ok=True)
             file, mime_or_payload = client.download(op.method, path, folder, **kwargs)
             return {'asset': self.state.add_asset(owner, file, mime_or_payload)} if file else self.compact(owner, mime_or_payload)
         payload = client.call(op.method, path, **kwargs)
-        if op.name in {'ocv_agent_assets', 'ocv_agent_video_status', 'ocv_agent_tts_status'}:
-            for row in payload.get('items', []) if op.name == 'ocv_agent_assets' else [payload]:
+        asset_list = op.name in {'ocv_agent_assets', 'ocv_agent_voice_design_list'}
+        if asset_list or op.name in {'ocv_agent_video_status', 'ocv_agent_tts_status', 'ocv_agent_video_create',
+                                     'ocv_agent_video_resume', CLOUD_CONFIRM,
+                                     'ocv_agent_voice_design_create', 'ocv_agent_voice_design_status',
+                                     'ocv_agent_voice_design_rename'}:
+            for row in payload.get('items', []) if asset_list else [payload]:
                 task_id = row.get('task_id', '')
                 if row.get('status') == 'completed' and row.get('result') and TOOL_TASK.fullmatch(task_id):
                     row['result'].update(tool_asset(task_id))
@@ -1076,7 +1295,7 @@ class Adapter:
         elif op.name == 'ocv_vibe_model':
             payload = {k: payload[k] for k in ('base_url', 'model', 'max_image_requests', 'configured', 'source',
                 'generation_policy','image_generation_enabled','effective_max_image_requests') if k in payload}
-        return self.compact(owner, payload, asset_list=op.name == 'ocv_agent_assets')
+        return self.compact(owner, payload, asset_list=asset_list)
 
     def read(self, operation, arguments):
         check_operation_name(operation)
@@ -1112,14 +1331,19 @@ class Adapter:
                 raise ValueError('读取操作直接使用 ocv_read')
             guard = self.guard(client, op, arguments, owner)
             plan = self.state.prepare(owner, request_id, digest([operation, arguments]), operation, arguments, guard)
+            saved = json.loads(plan['guard'])
+            expires = plan['created'] + 600
+            if op.name in {CLOUD_CONFIRM, BATCH_CONFIRM}:
+                expires = min(expires, saved['cloud_h3']['expires_at'])
             return {**self.receipt_data(owner, plan), 'description': op.description, 'arguments': clean(arguments),
-                    'guard': json.loads(plan['guard']),
-                    'state_changed_since_prepare': guard != json.loads(plan['guard']),
+                    'guard': {k: v for k, v in saved.items()
+                              if k not in {'voice_binding', 'h3_binding'}},
+                    'state_changed_since_prepare': guard != saved,
                     'requires_confirmation': op.access in {'generate', 'delete'} or op.name in CONFIRM_FORMAL_EDITS,
-                    'cost': self.cost(client, op, arguments, cost_schema, guard),
+                    'cost': self.cost(client, op, arguments, cost_schema, saved if 'cloud_h3' in guard else guard),
                     'ai_budget': self.budget_preview(client, op, arguments),
                     'native_validation': '尚未提交原生接口；业务条件仍以提交时的 OCV 校验为准',
-                    'expires_at': plan['created'] + 600}
+                    'expires_at': expires}
         finally:
             client.close()
 
@@ -1135,6 +1359,8 @@ class Adapter:
             return None
 
     def cost(self, client, op, arguments, schema=None, guard=None):
+        if op.name in H3_APPROVALS:
+            return operation_cost(op, arguments, schema, (guard or {}).get('cloud_h3'))
         if op.name == 'ocv_image_studio_create':
             return operation_cost(op, arguments, schema, (guard or {}).get('image_route'))
         if op.name in AGENT_TASK_STATUS:
@@ -1226,15 +1452,19 @@ class Adapter:
             if result and 'ocv_agent_production_receipts' in self.bound:
                 payload = result.get('data') or result.get('summary')
                 if isinstance(payload, dict):
-                    if op.name in {'ocv_agent_tts_create', 'ocv_agent_tts_resume',
-                                   'ocv_agent_video_create', 'ocv_agent_video_resume'}:
+                    if op.name in {'ocv_agent_voice_design_create', 'ocv_agent_tts_create', 'ocv_agent_tts_resume',
+                                   'ocv_agent_video_create', 'ocv_agent_video_resume', CLOUD_CONFIRM}:
                         ref = payload.get('task_id')
                     elif op.name in {'ocv_image_studio_create', 'ocv_image_studio_resume',
                                      'ocv_job_create', 'ocv_editor_create', 'ocv_video_export'}:
                         ref = payload.get('id') or payload.get('job_id')
                     else:
                         ref = None
-                    if isinstance(ref, str) and (TOOL_TASK.fullmatch(ref) or re.fullmatch('[a-f0-9]{12}', ref)):
+                    batch_id = payload.get('batch_id')
+                    if (op.name in {BATCH_CONFIRM, BATCH_RESUME} and isinstance(batch_id, str)
+                            and re.fullmatch('batch_[a-f0-9]{16}', batch_id)):
+                        body['result_ref'] = batch_id
+                    elif isinstance(ref, str) and (TOOL_TASK.fullmatch(ref) or re.fullmatch('[a-f0-9]{12}', ref)):
                         body['result_ref'] = ref
                         if op.name == 'ocv_video_export' and type(payload.get('revision')) is int:
                             body['result_revision'] = payload['revision']
@@ -1251,7 +1481,29 @@ class Adapter:
             result['result'] = json.loads(plan['result'])
         if plan['status'] == 'submitting' and not active:
             result['warning'] = '提交结果尚未确认（可能在另一连接执行或连接已中断）；请查原生任务状态，不会自动重发。'
-        if plan['status'] == 'submitted' and plan['operation'] == 'ocv_agent_production_receipt_save':
+        if plan['operation'] == BATCH_CONFIRM and plan['status'] in {'submitting', 'submitted', 'unknown'}:
+            scope = json.loads(plan['guard'])['cloud_h3']
+            result.update(batch_id='batch_' + plan['id'][:16], cloud_h3=scope,
+                          task_ids=[row['task_id'] for row in scope['shots']],
+                          note='按 batch_id 查 ocv_agent_video_batch_status；按 task_ids 取 ocv_agent_assets。'
+                               '回执丢失不得重新建批；批次继续可能派发已授权的付费镜头。')
+        elif (plan['operation'] in {'ocv_agent_video_create', CLOUD_CONFIRM}
+                and plan['status'] in {'submitting', 'submitted', 'unknown'}
+                and 'cloud_h3' in json.loads(plan['guard'])):
+            scope = json.loads(plan['guard'])['cloud_h3']
+            result['task_id'] = (json.loads(plan['arguments'])['path']['task_id']
+                                 if plan['operation'] == CLOUD_CONFIRM else 'vid_' + plan['id'][:16])
+            result['cloud_h3'] = scope
+            result['note'] = ('仅授权上传报价，未授权生成。请查原任务的正式报价，另行确认后再发单。'
+                              if scope['quote_only'] else
+                              '按 task_id 查 ocv_agent_video_status，核对正式报价及实扣或退回。回执丢失只恢复原单；'
+                              '查不到不等于未扣费，禁止自动重投。')
+        elif (plan['operation'] == 'ocv_agent_voice_design_create'
+                and plan['status'] in {'submitting', 'submitted', 'unknown'}):
+            result['task_id'] = 'vd_' + plan['id'][:16]
+            result['note'] = ('按 task_id 查 ocv_agent_voice_design_status，query.refresh=true 只查原音色。'
+                              '提交不代表审核通过；若查不到记录请核对百炼，不自动重建。')
+        elif plan['status'] == 'submitted' and plan['operation'] == 'ocv_agent_production_receipt_save':
             result['note'] = '制作回执已保存。向用户提供 result.data.id（长结果取 result.summary.id），可在「AI 助手 → AI 制作回执」核对。仅 completed 标为 OCV 已完成；external 是自述，实扣查账单。'
         elif plan['status'] == 'submitted':
             result['note'] = '这是原生接口提交回执，不代表配音、图片、视频或渲染任务已经完成；继续查询相应 status/get/logs。'
@@ -1276,6 +1528,10 @@ class Adapter:
                 if latest['status'] != 'prepared':
                     return self.receipt_data(owner, latest)
                 if guard != json.loads(plan['guard']):
+                    if 'cloud_h3' in guard:
+                        raise ValueError('集群 H3 的账号、服务、输入、规格或报价已变化，未提交；请重新准备并确认。')
+                    if op.name == 'ocv_agent_voice_design_create':
+                        raise ValueError('百炼配音设置已变化，本次未提交。请重新准备并确认音色设计。')
                     if op.name == 'ocv_image_studio_create':
                         raise ValueError('出图渠道或配置已变化，本次未提交。请重新核对 ocv_image_studio_options 并预检。')
                     raise ValueError('项目/最终配音/上传文件在预览后已变化，请重新读取并准备；未提交')
@@ -1296,9 +1552,24 @@ class Adapter:
                 try:
                     if op.name == 'ocv_job_cancel' and guard.get('run_id'):
                         args.setdefault('query', {})['expected_run_id'] = guard['run_id']
-                    result = self.execute(client, owner, op, args, guard.get('upload_sha256'))
-                    self.state.finish(owner, plan_id, 'submitted', result)
-                    self.outcome(client, op, args, entry_id, 'submitted', result=result)
+                    extra = {}
+                    if op.name == 'ocv_agent_voice_design_create':
+                        extra['prepared_headers'] = {'X-OCV-Plan-Id': plan_id,
+                                                     'X-OCV-Voice-Scope': guard['voice_binding']}
+                    elif op.name in H3_APPROVALS and 'h3_binding' in guard:
+                        extra['prepared_headers'] = {'X-OCV-Plan-Id': plan_id,
+                                                     'X-OCV-H3-Binding': guard['h3_binding'],
+                                                     'X-OCV-Prepared-At': str(plan['created'])}
+                    result = self.execute(client, owner, op, args, guard.get('upload_sha256'), **extra)
+                    final = 'submitted'
+                    if op.name == 'ocv_agent_voice_design_create':
+                        # This synchronous route may have recorded a provider timeout or refusal
+                        # while still returning HTTP 200 and an inspectable local candidate.
+                        candidate = result.get('data') or result.get('summary') or {}
+                        if candidate.get('status') in ('unknown', 'failed'):
+                            final = candidate['status']
+                    self.state.finish(owner, plan_id, final, result)
+                    self.outcome(client, op, args, entry_id, final, result=result)
                 except ApiError as exc:
                     self.forget_auth(exc)
                     # Server 5xx can occur after side effects; never blindly retry.
@@ -1416,7 +1687,9 @@ class Adapter:
         user = (session.get('user') or {}).get('id')
         if not str(user).isdigit() or digest([self.base_url, user, session.get('auth_mode')]) != owner:
             raise ValueError('当前用户已变化，请重新查询素材')
-        if task_id.startswith('tts_'):
+        if task_id.startswith('vd_'):
+            root, sub, mime = self.work_root, Path('tools/voice_design') / task_id / 'preview.wav', 'audio/wav'
+        elif task_id.startswith('tts_'):
             root, sub, mime = self.work_root, Path('tools/tts') / task_id / 'audio.wav', 'audio/wav'
         elif task_id.startswith('vid_'):
             root, sub, mime = self.work_root, Path('tools/video') / task_id / 'clip.mp4', 'video/mp4'

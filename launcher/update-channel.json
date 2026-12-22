@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.20.1",
-  "release_order": 2026122001,
-  "display_version": "2026.12.20.1 图文转场与最终合成修复",
+  "release_id": "2026.12.23.1",
+  "release_order": 2026122301,
+  "display_version": "2026.12.23.1 集群 Tela 4+2 与 OCV-T",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.20.1/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.23.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "修复不同尺寸图片在画笔显现、铅笔排线、分块渐入及普通拼接时，因像素宽高比不一致导致的预览或最终合成失败。请等任务结束后更新并重启 OCV。分步项目若已完成出图、仅在最终合成失败，请保留原项目并点击「断点续跑」，无需重新配音或出图。仍用旧版内置 H3 的用户请先备好 Tela 组件包，原模型可迁移；仅用云端、配音或视频 API 无需安装 Tela。",
-  "content_fingerprint": "5f51502c196961d06dcbbcf24469e8963df0e20e1348b3e1d041cdcd389f2853"
+  "notes": "项目和 OCV-T 可查询集群 Tela 4+2，支持图生视频、音频节奏参考和原声对口型。使用云端要登录并确认许可，素材会上传，生成按报价消耗积分；仅用云端不用安装本地模型。旧任务请按原单恢复，切勿重复提交。新增千问音色设计与复用、AI 素材授权引导和中英文技能入口。请等任务结束再更新，重启 OCV 并在 AI 客户端新开对话。",
+  "content_fingerprint": "6f561976579bfb6d347d821aebada0ea3d80e85f16fe7fa60c0bc30d6f3ff9ef"
 }

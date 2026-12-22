@@ -111,15 +111,19 @@ def dispatch():
             save(path, record)
 
 
+ImageRatio = Literal['2:1', '16:9', '3:2', '1:1', '3:4', '2:3', '9:16', '21:9']
+ImagePreset = Literal['profile', 'sunburst_2_5', 'flare_2_6']
+
+
 class ImageRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=20000)
     provider: Literal['custom', 'pool'] = 'custom'
     method: Literal['running', 'ican'] = 'running'
-    rh_model: Literal['profile', 'sunburst_2_5', 'flare_2_6'] = 'profile'
+    rh_model: ImagePreset = 'profile'
     transparent_background: bool = False
     size: ImageSize = "2560x1440"
     profile_id: str | None = Field(default=None, max_length=80)
-    ratio: Literal['2:1', '16:9', '3:2', '1:1', '3:4', '2:3', '9:16', '21:9'] = '2:1'
+    ratio: ImageRatio = '2:1'
     resolution: Literal['', '1k', '2k', '4k'] = ''
     references: list[str] = Field(default_factory=list, max_length=4)
 
@@ -286,14 +290,63 @@ def _route_summary(user: int, data: ImageRequest) -> dict:
                 billing='号池积分' if pool else '个人图像 API，按服务商计费')
 
 
+def _recommend_route(routes, *, provider, method, profile_id, rh_model, transparent, reference_count, ratio):
+    """Advisory only. No fallbacks to another provider or a different explicit selection."""
+    specified = any(v is not None for v in (provider, method, profile_id, rh_model))
+    if provider is None:
+        provider = 'custom' if transparent or profile_id is not None or rh_model is not None else 'pool'
+    method = method or 'running'
+    if rh_model is None and (not transparent or profile_id is not None):
+        rh_model = 'profile'  # A named profile is not consent to switch to an RH preset.
+    filters = dict(provider=provider, method=method, profile_id=profile_id, rh_model=rh_model)
+    for route in routes:
+        if any(v is not None and route[k] != v for k, v in filters.items()):
+            continue
+        if rh_model == 'profile' and profile_id is None and route['profile_id'] is not None:
+            continue  # A broken personal default must not silently select another saved account.
+        if not route['available'] or (reference_count and not route['supports_references']):
+            continue
+        if transparent and not route['supports_transparency']:
+            continue
+        example = dict(route['example'])
+        if transparent:
+            example['transparent_background'] = True
+            reason = '需要原生透明背景；生成后检查实际 alpha 与边缘，仅 PNG 格式不等于透明。'
+        elif specified:
+            reason = '按指定渠道筛选，未更改用户选择。'
+        else:
+            reason = '非透明原画优先稳定版号池 GPT Image 2.0，实际模型由服务端分配，以回执为准。'
+        if ratio and route['method'] == 'ican':
+            w, h = map(int, route['size'].split('x'))
+            a, b = map(int, ratio.split(':'))
+            if w * b != h * a:
+                return None, 'ICAN 按像素尺寸出图，请明确选择匹配画幅的 size 后预检，不自动换渠道。'
+        if reference_count:
+            reason += f'预检时请按顺序补充 {reference_count} 张已授权参考图。'
+        return {**route, 'example': example, 'required_fields': list(example), 'requires_authorization': True}, reason
+    if specified:
+        return None, '指定渠道不可用或不满足要求；请核对配置和能力，未经同意不换渠道。'
+    if transparent:
+        return None, '未找到可用的原生透明渠道；请确认支持透明的配置，不用普通底图代替。'
+    return None, '稳定版号池不可用或不满足要求；请核对登录及渠道，未经同意不改用个人 API 或 ICAN。'
+
+
 @router.get('/options')
-def image_options(request: Request, offset: int = Query(0, ge=0), limit: int = Query(16, ge=1, le=16)):
+def image_options(request: Request, offset: int = Query(0, ge=0), limit: int = Query(16, ge=1, le=16),
+                  transparent_background: bool = False, reference_count: int = Query(0, ge=0, le=4),
+                  ratio: ImageRatio | None = None, provider: Literal['custom', 'pool'] | None = None,
+                  method: Literal['running', 'ican'] | None = None,
+                  profile_id: str | None = Query(None, min_length=1, max_length=80),
+                  rh_model: ImagePreset | None = None):
+    from . import agent_budget
     from .image_profiles import list_profiles
     user = int(require_user(request)['id'])
     routes = []
 
     def add(label: str, **selection):
         example = dict(prompt='蓝色图标', **selection)
+        if ratio and selection.get('method') != 'ican':
+            example['ratio'] = ratio
         data = ImageRequest(**example)
         try:
             route = _route_summary(user, data)
@@ -303,7 +356,7 @@ def image_options(request: Request, offset: int = Query(0, ge=0), limit: int = Q
             route = dict(provider=data.provider, method=data.method, profile_id=data.profile_id,
                          rh_model=data.rh_model, available=False,
                          reason=str(exc) if isinstance(exc, ValueError) else '请检查图像接口配置')
-        routes.append(dict(**route, label=label, required_fields=list(example), example=example))
+        routes.append(dict(**route, label=label, required_fields=['prompt', *selection], example=example))
 
     add('默认个人图像接口')
     for profile in list_profiles():
@@ -316,10 +369,21 @@ def image_options(request: Request, offset: int = Query(0, ge=0), limit: int = Q
                 add(f'{label} · {preset}', profile_id=profile['id'], rh_model=preset)
     add('稳定版号池', provider='pool')
     add('ICAN 号池', provider='pool', method='ican')
+    candidate, reason = _recommend_route(
+        routes, provider=provider, method=method, profile_id=profile_id, rh_model=rh_model,
+        transparent=transparent_background, reference_count=reference_count, ratio=ratio)
+    # Only read an existing budget. Discovery must not create an activity directory,
+    # refresh credentials or reserve anything. Commit still enforces the live budget.
+    if candidate and (agent_budget.ROOT / str(user) / 'budget.json').is_file():
+        remaining = agent_budget.get_budget(request)['remaining']
+        if any(period['image_requests'] == 0 for period in remaining.values()):
+            candidate, reason = None, 'AI 出图预算已用尽，请用户核对预算；不换渠道。'
     end = offset + limit
-    return {'routes': routes[offset:end], 'total': len(routes),
+    return {'recommended_route': candidate, 'recommendation_reason': reason,
+            'routes': routes[offset:end], 'total': len(routes),
             'next_offset': end if end < len(routes) else None,
-            'note': 'example 是最短请求正文。仅核对本机配置，未验证上游可用性、Key 权限或余额；未提交出图。'}
+            'note': '用户指定优先；推荐仅为候选，登录不等于授权。确认渠道、素材外发、费用及预算，按实际正文预检；'
+                    '不自动换渠道或重投。仅核对本机配置，未验证上游可用性、Key 权限或余额；未提交出图。'}
 
 
 @router.post('/preflight')

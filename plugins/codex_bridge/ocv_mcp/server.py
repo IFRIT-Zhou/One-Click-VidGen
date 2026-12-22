@@ -44,7 +44,7 @@ def tool(name, description, properties=None, required=None, *, read=True, destru
 STRING = {'type': 'string', 'minLength': 1, 'maxLength': 200}
 ARGUMENTS = {'type': 'object', 'description': '严格遵循 ocv_describe 的 input_schema。'}
 TOOLS = [
-    tool('ocv_guide', 'OCV 视频制作与独立素材：配音、出图、透明 PNG、图生视频、原声对口型，无需建项目。先读 start 并实际调用 ocv_connection，读指南不代表已连接。口播先区分人物出镜和画外音；选镜、验收读 creation，单项调用读 assets，动效、卡点和接缝读 motion；缺接口、想用号池或集群读 capabilities，不要索取密钥。离线只读，正文在 content 文本。',
+    tool('ocv_guide', 'OCV 视频制作与独立素材：按文字设计音色、试听复用、配音、出图、透明 PNG、图生视频、原声对口型，无需建项目。先读 start 并实际调用 ocv_connection，读指南不代表已连接。口播先区分人物出镜和画外音；选镜、验收读 creation，单项调用读 assets，动效、卡点和接缝读 motion；缺接口、想用号池或集群读 capabilities，不要索取密钥。离线只读，正文在 content 文本。',
          {'topic': {'type': 'string', 'enum': [*TOPICS, 'all'], 'default': 'start'}}),
     tool('ocv_connection', '只读检查连接、权限、入口与 service_readiness。不要在连接时弹窗或推介服务。connected=true 只证明已连接，不能据此声称已用 OCV 制作。已保存配置不证明接口有效，entry_points 不代表模型已就绪。先读 ocv_guide；ocv_running=false 时可用 ocv_start_app。'),
     tool('ocv_open_settings', '仅当本次确需个人 API、对应配置明确缺失且未登录云端时，调用此工具在 OCV 电脑的默认浏览器打开相应设置页，让用户自行填写。'
@@ -55,7 +55,7 @@ TOOLS = [
          'OCV 已在运行时什么也不做。不会停止、重启或替换正在运行的 OCV，也不会触发任何生成或收费。', read=False),
     tool('ocv_upload_preflight', '独立 MCP 工具，直接调用，不是 operation。检查本地文件或本人 ocv://imports/、ocv://assets/ 引用的授权、类型和大小，不上传也不创建计划。',
          {'local_path': {'type': 'string', 'minLength': 1, 'maxLength': 4096}}, ['local_path']),
-    tool('ocv_operations', '按 group 查操作：agent_tts_ 独立配音，image_studio_ 出图、抠图，agent_video_ 图生视频、人物对口型，agent_music_ 音乐卡点分析，agent_seam_ 转场接缝检查，agent_assets 找回素材；job_、visual_、video_ 用于项目。',
+    tool('ocv_operations', '按 group 查操作：agent_voice_design_ 文字设计音色、试听与复用，agent_tts_ 独立配音，image_studio_ 出图、抠图，agent_video_ 图生视频、人物对口型（无独显查 cloud_h3 实时能力），agent_music_ 音乐卡点分析，agent_seam_ 转场接缝检查，agent_assets 找回素材；job_、visual_、video_ 用于项目。',
          {'group': {'type': 'string', 'maxLength': 80}, 'offset': {'type': 'integer', 'minimum': 0},
           'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}),
     tool('ocv_describe', '取得 ocv_operations 列出操作的实时参数 JSON Schema、含义及权限。独立工具（如 ocv_upload_preflight）请直接调用，不传作 operation。', {'operation': STRING}, ['operation']),
@@ -287,7 +287,9 @@ def server_command(root: Path = OCV_ROOT, extra_args: list[str] | None = None) -
     """extra_args: the permission flags chosen at setup (e.g. --read-only); registration must keep them."""
     scripts = 'Scripts' if os.name == 'nt' else 'bin'
     python = root / 'runtime' / 'ocv_mcp' / scripts / ('python.exe' if os.name == 'nt' else 'python')
-    return str(python), [str(root / 'plugins' / 'codex_bridge' / 'mcp_server.py'), '--use-app-settings', *(extra_args or [])]
+    extra = extra_args or []
+    defaults = [] if '--use-app-uploads' in extra else ['--use-app-settings']
+    return str(python), [str(root / 'plugins' / 'codex_bridge' / 'mcp_server.py'), *defaults, *extra]
 
 
 def _permissions(args) -> list[tuple[str, str]]:
@@ -307,8 +309,8 @@ def _permissions(args) -> list[tuple[str, str]]:
     return sorted(items)
 
 
-DIFFERS = '已有的 ocv 登记权限与本次不同（含上传目录等参数值），未改动，旧权限仍然有效；如需按本次设置，请先删除该工具里的 ocv 项再登记'
-UNVERIFIED = '已有 ocv 登记，但无法读取其权限参数：原权限未核实，本次设置未应用；如需按本次设置，请先删除该工具里的 ocv 项再登记'
+DIFFERS = '已有的 ocv 登记权限与本次不同，未改动，旧权限仍然有效。'
+UNVERIFIED = '已有 ocv 登记，但无法读取其权限参数：原权限未核实，本次设置未应用；请在客户端核对。'
 
 
 def _existing(row: dict, existing_args: list[str] | None, args: list[str]) -> dict:
@@ -316,7 +318,10 @@ def _existing(row: dict, existing_args: list[str] | None, args: list[str]) -> di
     if existing_args is None:
         return {**row, 'status': 'already_registered', 'unverified': True, 'reason': UNVERIFIED}
     if _permissions(existing_args) != _permissions(args):
-        return {**row, 'status': 'already_registered', 'differs': True, 'reason': DIFFERS}
+        live = '--use-app-settings' in existing_args or '--use-app-uploads' in existing_args
+        hint = ('已含跟随页面素材授权的参数；请重连后核对实际权限。' if live else
+                '固定模式不会读取页面授权；可在「AI 助手 → 本机直连」检查旧连接。')
+        return {**row, 'status': 'already_registered', 'differs': True, 'reason': DIFFERS + hint}
     return {**row, 'status': 'already_registered'}
 
 
@@ -330,9 +335,134 @@ def _appdata() -> Path:
 
 
 def _backup(path: Path) -> str:
-    target = path.with_name(f'{path.name}.ocv-backup-{time.strftime("%Y%m%d-%H%M%S")}')
-    shutil.copy2(path, target)
-    return str(target)
+    prefix = f'{path.name}.ocv-backup-{time.strftime("%Y%m%d-%H%M%S")}-'
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=prefix, delete=False) as target:
+        with path.open('rb') as source:
+            shutil.copyfileobj(source, target)
+    return target.name
+
+
+def _codex_home() -> Path:
+    return Path(os.environ['CODEX_HOME']) if os.environ.get('CODEX_HOME') else _home() / '.codex'
+
+
+# Opt-in only. Registration itself must never grant an old connection new access.
+UPLOAD_CLIENTS = {
+    'codex': ('Codex', lambda: _codex_home() / 'config.toml'),
+    'cursor': ('Cursor', lambda: _home() / '.cursor' / 'mcp.json'),
+    'workbuddy': ('WorkBuddy', lambda: _home() / '.workbuddy' / 'mcp.json'),
+    'claude-desktop': ('Claude 桌面版', lambda: _appdata() / 'Claude' / 'claude_desktop_config.json'),
+}
+
+
+def _unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('duplicate JSON key')
+    return result
+
+
+def _local_upload_entry(entry, root):
+    """Only accept this installation's unambiguous local stdio invocation."""
+    if not isinstance(entry, dict) or entry.get('disabled', False) is not False or entry.get('enabled', True) is not True:
+        return False
+    if (entry.get('type', 'stdio') != 'stdio' or entry.get('transport', 'stdio') != 'stdio'
+            or any(k in entry for k in ('url', 'serverUrl', 'env', 'env_vars', 'headers', 'bearer_token_env_var'))):
+        return False
+    command, expected = server_command(root)
+    args = entry.get('args')
+    if (not isinstance(args, list) or not args or not all(isinstance(v, str) for v in args)
+            or not isinstance(entry.get('command'), str) or not root.is_absolute()
+            or Path(entry['command']) != Path(command) or Path(args[0]) != Path(expected[0])):
+        return False
+    flags = iter(args[1:])
+    for flag in flags:
+        if flag in ('--allow-upload-file', '--allow-upload-root'):
+            if not Path(next(flags, '')).is_absolute():
+                return False
+        elif flag not in ('--allow-generation', '--allow-delete', '--use-app-uploads', '--use-app-settings'):
+            return False  # includes read-only, custom URL, cookie and HTTP modes
+    return True
+
+
+def _insert_upload_flag(text, data, args, parse):
+    # Only insert after the first string. Re-parse the WHOLE document to prove
+    # that it's the right args array, not a comment, string or another server.
+    script = args[0]
+    args.insert(1, '--use-app-uploads')
+    start = r'''(?:^\s*args\s*=|"args"\s*:)\s*\[(?:\s|#[^\r\n]*)*("(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')'''
+    for match in re.finditer(start, text, re.MULTILINE):
+        literal = match[1]
+        try:
+            if (literal[1:-1] if literal.startswith("'") else json.loads(literal)) != script:
+                continue
+            changed = text[:match.end()] + ', "--use-app-uploads"' + text[match.end():]
+            if parse(changed) == data:
+                return changed
+        except ValueError:
+            continue
+    return None
+
+
+def _regular_config(path):
+    info = path.lstat()
+    if not path.is_absolute() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return False
+    for item in (path, *path.parents):
+        info = item.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+    return True
+
+
+def upgrade_uploads(client: str, root: Path = OCV_ROOT, *, dry_run: bool) -> dict:
+    label, config = UPLOAD_CLIENTS[client]
+
+    def result(reason, status='skipped', **fields):
+        return {'client': label, 'status': status, 'reason': reason, **fields}
+
+    path = config()
+    codex = client == 'codex'
+    if codex and _toml is None:
+        return result('缺少 TOML 解析组件，请修复连接组件后再试。')
+    try:
+        if not path.is_file():
+            return result('未找到该工具的用户配置。请先核对安装位置和登记状态。')
+        if not _regular_config(path):
+            return result('配置不是普通独立文件或路径包含链接，请在客户端手动核对。')
+        raw = path.read_bytes()
+        text = raw.decode('utf-8-sig')
+        parse = _toml.loads if codex else lambda s: json.loads(s, object_pairs_hook=_unique_keys)
+        data = parse(text)
+        servers = data.get('mcp_servers' if codex else 'mcpServers') if isinstance(data, dict) else None
+        if not isinstance(servers, dict) or REGISTER_NAME not in servers:
+            return result('此工具未找到 ocv 连接。请先登记并检查连接。')
+        entry = servers[REGISTER_NAME]
+        if not _local_upload_entry(entry, root):
+            return result('非本安装的标准直连、只读、已停用或自定义配置，未修改。请在客户端核对。')
+        args = entry['args']
+        if '--use-app-uploads' in args or '--use-app-settings' in args:
+            return result('已配置跟随素材授权；若尚未生效，请完全重启 AI 工具并检查当前连接与目录。', 'already_live')
+        changed = _insert_upload_flag(text, data, args, parse)
+        if not changed:
+            return result('无法安全定位启动参数。请手动在 ocv 的 args 中追加 --use-app-uploads。')
+        if dry_run:
+            return result('可升级为跟随 OCV 已保存的素材目录与手选导入。保留旧固定授权及生成、删除设置。', 'would_upgrade')
+        updated = changed.encode('utf-8-sig' if raw.startswith(b'\xef\xbb\xbf') else 'utf-8')
+        temp = tempfile.NamedTemporaryFile(dir=path.parent, prefix='.ocv-', delete=False)
+        tmp = Path(temp.name)
+        try:
+            with temp:
+                temp.write(updated)
+            backup = _backup(path)
+            if not _regular_config(path) or Path(backup).read_bytes() != raw or path.read_bytes() != raw:
+                return result('配置已变化，未覆盖。请重新检查。')
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return result('素材授权已升级。请完全重启 AI 工具，在新对话检查连接。', 'upgraded', backup=backup)
+    except (OSError, ValueError, RecursionError):
+        return result('无法安全读写或解析配置，请核对文件权限与格式后重试。')
 
 
 def _json_client(label: str, path: Path, present: bool, command: str, args: list[str], dry_run: bool) -> dict:
@@ -381,7 +511,7 @@ def _json_client(label: str, path: Path, present: bool, command: str, args: list
 
 
 def _codex(command: str, args: list[str], dry_run: bool) -> dict:
-    home = Path(os.environ['CODEX_HOME']) if os.environ.get('CODEX_HOME') else _home() / '.codex'
+    home = _codex_home()
     path = home / 'config.toml'
     row = {'client': 'Codex', 'config': str(path)}
     if not home.is_dir() and not shutil.which('codex'):
@@ -655,14 +785,24 @@ def main():
                         help='HTTP only: stop this entry once the OCV backend has been gone for ~10 seconds')
     parser.add_argument('--register', action='store_true',
                         help='Register this MCP server with the AI tools installed here (Claude Code, Codex, Cursor, WorkBuddy, Claude Desktop) and exit')
-    parser.add_argument('--dry-run', action='store_true', help='With --register: only report what would change')
-    parser.add_argument('--json', action='store_true', help='With --register: print JSON instead of a summary')
+    parser.add_argument('--upgrade-uploads', choices=tuple(UPLOAD_CLIENTS),
+                        help='Opt in one existing local connection to OCV upload settings without changing other permissions')
+    parser.add_argument('--dry-run', action='store_true', help='With registration or upload upgrade: only report changes')
+    parser.add_argument('--json', action='store_true', help='With registration or upload upgrade: print JSON')
     parser.add_argument('--start-app', action='store_true',
                         help='Start OCV hidden if it is not running (same as the ocv_start_app tool), print JSON and exit')
     args = parser.parse_args()
+    if args.upgrade_uploads:
+        if args.register or args.start_app or args.check or args.transport != 'stdio' or args.read_only:
+            parser.error('--upgrade-uploads must be run separately')
+        result = upgrade_uploads(args.upgrade_uploads, root, dry_run=args.dry_run)
+        print(json.dumps(result, ensure_ascii=False) if args.json else result['reason'])
+        return
     if args.register:
         extra = [*(['--read-only'] if args.read_only else []), *(['--allow-generation'] if args.allow_generation else []),
                  *(['--allow-delete'] if args.allow_delete else [])]
+        if args.use_app_uploads and not args.use_app_settings:
+            extra.append('--use-app-uploads')
         for folder in args.allow_upload_root:
             extra += ['--allow-upload-root', str(folder)]
         for file in args.allow_upload_file:

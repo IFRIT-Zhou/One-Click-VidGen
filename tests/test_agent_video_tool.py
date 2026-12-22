@@ -201,9 +201,32 @@ class ApiBackendTests(Base):
         self.assertEqual(state['status'], 'completed', state)
         self.assertEqual(provider.submits, 1)
 
+    def test_independent_h3_needs_explicit_intent_and_new_capabilities(self):
+        from agent_h3_fixtures import mock_caps
+        from types import SimpleNamespace
+        capable = mock_caps()
+        config = SimpleNamespace(base_url='https://synthetic.invalid/api/v1')
+        sessions = SimpleNamespace(get=lambda _: SimpleNamespace(user={'id':'mock'}))
+        client = SimpleNamespace(config=config, sessions=sessions, video_capabilities=lambda: capable)
+        with patch.dict(os.environ, OCV_T_CLOUD_H3_ENABLED='1'), \
+             patch.object(video.cloud, 'cloud_client_for', return_value=client), \
+             patch.object(video, '_tela_access', return_value={'accepted': True}):
+            endpoint = '/api/agent/tools/video/options'
+            self.assertEqual(self.create(backend='cloud_h3').status_code, 422)
+            options = self.client.get(endpoint).json()['cloud_h3']
+            self.assertTrue(options['available'])
+            self.assertEqual(set(options['examples']), {'lip', 'rhythm', 'image'})
+            capable.update(node_ready=False)
+            self.assertIn('节点未就绪', self.client.get(endpoint).json()['cloud_h3']['reason'])
+            capable.clear()
+            capable.update(audio_supported=True)
+            self.assertFalse(self.client.get(endpoint).json()['cloud_h3']['available'])
+            self.assertEqual(self.create(backend='cloud_h3', mode='lip').status_code, 422)
+        self.assertFalse(list(self.root.rglob('vid_*')))
+
     def test_rejected_inputs_leave_nothing(self):
         for form in ({'backend': 'api', 'ratio': '5:4'}, {'backend': 'api', 'duration': '4.5'},
-                     {'backend': 'api', 'duration': '3'}, {'backend': 'cloud_h3'}, {'backend': ' api'},
+                     {'backend': 'api', 'duration': '3'}, {'backend': ' api'},
                      {'backend': 'API'}):
             with self.subTest(form=form):
                 self.assertEqual(self.create(**form).status_code, 422)

@@ -54,18 +54,25 @@ test('unknown personal API: switching to H3 is a distinct, quoted, single-shot c
  const shot={id:'s',kind:'video',video_request:{},video_backend:'api',video_status:'unknown'}
  const project={value:{id:'p',revision:3,settings:{},shots:[shot]}}
  const posted=[],prompts=[]
- let consent=false
- const code=studioSource.slice(studioSource.indexOf('async function submitVideoBatch('),studioSource.indexOf('const selectedOptions='))
+ let consent=false,terms=false,checks=0,pricingReads=0
+ const code=studioSource.slice(studioSource.indexOf('async function checkH3Terms('),studioSource.indexOf('const selectedOptions='))
  const submit=new Function('env', 'with(env){'+code+';return submitVideoBatch}')({
   usesVideoModel:()=>true,unresolvedApi:()=>true,project,selectedShot:{value:shot},optionsFor:()=>({backend:'cloud_h3'}),
   normalizedOptions:x=>x,shotConfigured:()=>true,confirmLongApiShots:()=>true,generationSummary:()=>'H3',requestedSeconds:()=>10,
-  requestJSON:async()=>({pricing:{threshold_seconds:10,first_10_seconds_rate:1,additional_seconds_rate:1}}),
+  ensureH3Terms:async()=>{checks++;return terms},
+  requestJSON:async()=>{pricingReads++;return {pricing:{threshold_seconds:10,first_10_seconds_rate:1,additional_seconds_rate:1}}},
   confirm:m=>{prompts.push(m);return consent},call:async(...args)=>{posted.push(args);return project.value},run:f=>f(),
   shotOptionDrafts:{value:{}},videoLogsOpen:{value:false},
  })
  await submit([shot],{replaceApi:true,automated:true})
  await submit([shot,shot],{replaceApi:true})
+ assert.equal(checks,0)
+ await submit([shot],{replaceApi:true})
+ assert.equal(checks,1)
+ assert.equal(pricingReads,0)
  assert.equal(prompts.length,0)
+ assert.equal(posted.length,0)
+ terms=true
  await submit([shot],{replaceApi:true})
  assert.equal(posted.length,0)
  assert.match(prompts[0],/10\.00 元/)
@@ -150,6 +157,53 @@ test('switching API720 to cluster clears preset but retains unrelated settings',
  state.chooseRoute('cloud_h3')
  assert.equal(events[0].backend,'cloud_h3');assert.equal(events[0].resolution,'');assert.equal(events[0].profile_id,'h3-fast')
 })
+const telaReady={enabled:true,protocol:'ocv-h3/1',engine:'tela',recipe:'4+2',node_ready:true,accepting_jobs:true,audio_supported:true,modes:['image','lip']}
+async function cloudService(caps){
+ const state=setup('CloudH3Options.vue',{modelValue:{}},async()=>caps)
+ await state.refresh()
+ return state.service.value
+}
+test('only a declared Tela lip mode promises lip sync; legacy and rhythm stay distinct',async()=>{
+ const legacy=await cloudService({enabled:true,audio_supported:true})
+ assert.deepEqual(legacy,{status:'可用',voice:'支持参考配音'})
+ for(const [modes,voice] of [
+  [['image'],''],[['rhythm'],'配音仅作节奏参考'],[['lip'],'支持讲解员原声对口型'],
+  [['image','rhythm','lip'],'支持讲解员原声对口型和节奏参考'],
+ ]){
+  assert.deepEqual(await cloudService({...telaReady,modes}),{status:'Tela 4+2 可用',voice})
+ }
+ for(const audio_supported of [false,'true',1,undefined]){
+  assert.equal((await cloudService({...telaReady,audio_supported})).voice,'')
+ }
+})
+test('disabled, unready, saturated or incomplete Tela declarations never promise a working service',async()=>{
+ for(const override of [{enabled:false},{test_mode:true},{node_ready:false},{accepting_jobs:false},
+  {node_ready:undefined},{accepting_jobs:undefined},{protocol:undefined},{engine:'comfyui'},{recipe:'6+3'},{modes:'lip'},{modes:[]}]){
+  const service=await cloudService({...telaReady,...override})
+  assert.doesNotMatch(service.status,/^(Tela 4\+2 )?可用$/)
+  assert.ok(!service.voice)
+ }
+})
+test('refresh drops stale permissions on failure and ignores delayed capability responses',async()=>{
+ const calls=[]
+ const state=setup('CloudH3Options.vue',{modelValue:{}},(url,options)=>new Promise((resolve,reject)=>calls.push({options,resolve,reject})))
+ const first=state.refresh()
+ assert.equal(calls[0].options.cache,'no-store')
+ calls[0].resolve(telaReady)
+ await first
+ assert.match(state.service.value.voice,/对口型/)
+ const delayed=state.refresh()
+ assert.ok(!state.service.value.voice)
+ const latest=state.refresh()
+ calls[2].reject(new Error('读取失败'))
+ await latest
+ calls[1].resolve(telaReady)
+ await delayed
+ assert.equal(state.error.value,'读取失败')
+ assert.equal(state.capabilities.value,null)
+ assert.ok(!state.service.value.voice)
+})
+
 test('cloud size control preserves unsupported saved preset and shows capability default',async()=>{
  const props={modelValue:{backend:'cloud_h3',resolution:'720p'},ratio:'9:16',seconds:2}
  const state=setup('CloudH3Options.vue',props,async()=>({enabled:true,fps:24,frame_divisor:17,frame_remainder:5,resolutions:[{width:640,height:384},{width:384,height:640}],duration_seconds:{min:2,max:10}}))

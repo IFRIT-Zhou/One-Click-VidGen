@@ -54,14 +54,18 @@ WINDOWS_POWERSHELL = pathlib.Path('/mnt/c/Windows/System32/WindowsPowerShell/v1.
 LOCAL_H3_MEMORY_LIMIT = 512 * 1024 * 1024
 WINDOWS_H3_PROBE = r"""
 $ErrorActionPreference='Stop'
-$processes=@(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object {
-    $_.Name -match '^python(w)?[.]exe$' -and
-    ($_.ExecutablePath -match '(?i)(comfyui|h3[-_])' -or $_.CommandLine -match '(?i)(comfyui|h3[-_])')
+$processes=@(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='tela.exe'" | Where-Object {
+    $_.Name -eq 'tela.exe' -or ($_.Name -match '^python(w)?[.]exe$' -and
+    ($_.ExecutablePath -match '(?i)(comfyui|h3[-_])' -or $_.CommandLine -match '(?i)(comfyui|h3[-_])'))
 })
 $items=@()
 if ($processes.Count -gt 0) {
     foreach ($process in $processes) {
         $processId=[int]$process.ProcessId
+        if ($process.Name -eq 'tela.exe') {
+            $items+=@{pid=$processId;ports=@();queue_known=$true;memory_known=$false;busy=$true;dedicated_bytes=0;shared_bytes=0;launcher_for=$null}
+            continue
+        }
         $dedicated=0; $shared=0; $memoryKnown=$false
         if ($process.CommandLine -match '--port(?:[ =]+)([0-9]+)') {$ports=@([int]$Matches[1])}
         else {$ports=@(Get-NetTCPConnection -OwningProcess $processId -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort -Unique | Select-Object -First 4)}
@@ -314,7 +318,7 @@ def memory_health():
     return result
 
 
-def service_health():
+def _legacy_health():
     tts_live, h3_live = running(TTS), running(H3)
     try:
         control_ready = scheduler_owns_gpu()
@@ -395,7 +399,7 @@ def job_graph(job_id, spec):
     return g
 
 
-def dispatch(req):
+def _legacy_dispatch(req):
     action=req['action']
     if action in ('start_tts', 'stop_tts', 'start_h3', 'prepare_dedicated_h3', 'stop_all', 'stop_h3'):
         scheduler_owns_gpu()  # Reject a corrupt ownership marker before mutation.
@@ -510,6 +514,45 @@ def dispatch(req):
         raw=verified.read_bytes()
         return {'data_b64':base64.b64encode(raw).decode(),'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw),'metadata':j.get('metadata',{})}
     raise ValueError('UNKNOWN_ACTION')
+
+def _tela_router():
+    # The SSH command uses python -I. Only import from the root-owned code
+    # directory, never from a user task directory or from the model tree.
+    from types import SimpleNamespace
+    directory = str(pathlib.Path(__file__).resolve().parent)
+    if directory not in sys.path:
+        sys.path.append(directory)
+    from tela42_router import Router
+    return Router(SimpleNamespace(**globals()))
+
+
+def _tela_installed():
+    # Merely staging a runtime must not change legacy dispatch. Keep reading
+    # the journal after disabling new admissions; fail closed on state loss.
+    if (ROOT / 'tela42' / 'state').is_dir():
+        return True
+    if (ROOT / 'tela42-enabled').exists() or (ROOT / 'tela42-phase.json').exists():
+        raise RuntimeError('TELA42_STATE_MISSING')
+    return False
+
+
+def service_health():
+    report = _legacy_health()
+    if _tela_installed():
+        return _tela_router().health(report)
+    return report
+
+
+def dispatch(req):
+    if _tela_installed():
+        return _tela_router().dispatch(req)
+    spec = req.get('spec') or {}
+    if (req.get('engine') is not None
+            or 'reference_audio_lipsync' in spec or spec.get('engine') == 'tela'
+            or spec.get('workflow_revision') == 'h3-tela42-linux-v1'):
+        raise RuntimeError('TELA42_UNAVAILABLE')
+    return _legacy_dispatch(req)
+
 
 @contextmanager
 def phase_lock(path='/run/lock/ocv-gpu-phase.lock', timeout=30):

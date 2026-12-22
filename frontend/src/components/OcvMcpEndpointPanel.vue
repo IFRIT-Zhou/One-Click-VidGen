@@ -10,6 +10,9 @@ const state = ref(null), draft = ref({}), rootsText = ref('')
 const busy = ref(''), message = ref(''), error = ref(''), manualCopy = ref('')
 const promptFeedback = ref(null), permissionsSaved = ref(false)
 const web = ref(false), registered = ref(null), legacyRootsChanged = ref(false)
+const uploadClient = ref('codex'), upgradeResult = ref(null)
+const uploadClients = { codex: 'Codex', workbuddy: 'WorkBuddy', cursor: 'Cursor', 'claude-desktop': 'Claude 桌面版' }
+const checkUploads = '只读检查本次对话的 OCV 素材授权。先调用 ocv_guide(topic="start")，再实际调用 ocv_connection。确认 connected、live_uploads、accepts_import_uri 是否都为 true。缺项或工具不可用就如实说明，不要展示路径或凭据，不要上传、生成、付费或改动任何设置。'
 const running = computed(() => !!state.value?.running)
 const otherEntries = computed(() => (state.value?.entries || []).filter(e => e.port !== state.value?.settings?.port))
 const current = computed(() => (state.value?.entries || []).find(e => e.port === state.value?.settings?.port))
@@ -40,6 +43,7 @@ function jump(id) {
 }
 function resetFeedback() {
   message.value = ''; error.value = ''; manualCopy.value = ''
+  upgradeResult.value = null
   promptFeedback.value = null
   permissionsSaved.value = false
   importNotice.value = null
@@ -80,7 +84,7 @@ const save = () => act('save', async () => {
   if (roots && running.value && !current.value?.live_uploads) legacyRootsChanged.value = true
   permissionsSaved.value = generation || roots
   if (generation) message.value = '已保存。生成权限变更后，请重新连接 AI 工具或重启工具，再检查实际权限。'
-  else if (roots) message.value = '已保存素材文件夹。新版连接会自动刷新；旧版 AI 工具若未生效，请先重新连接。'
+  else if (roots) message.value = '已保存素材文件夹。新版连接会自动刷新；固定目录的旧连接仅重启不会生效，请到「AI 助手 → 本机直连」检查旧连接。'
   else message.value = '网址设置已保存。'
 })
 const start = (restart = false) => act('start', async () => {
@@ -99,6 +103,19 @@ const registerClients = () => act('register', async () => {
   registered.value = null
   registered.value = await requestJSON(endpoint + '/register-clients', json())
 })
+function upgradeUploads(dryRun) {
+  const client = uploadClient.value
+  if (!canImport.value || web.value || blocked.value) return
+  if (!dryRun && (upgradeResult.value?.status !== 'would_upgrade' || upgradeResult.value.target !== client)) return
+  return act('upgrade-uploads', async () => {
+    const result = await requestJSON(endpoint + '/upgrade-uploads', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-OCV-Upgrade': '1' },
+      body: JSON.stringify({ client, dry_run: dryRun })
+    })
+    if (result.status === 'upgraded') registered.value = null
+    upgradeResult.value = { ...result, target: client }
+  })
+}
 
 const importUrl = endpoint + '/imports'
 const importHeaders = { 'X-OCV-Import': '1' }
@@ -260,6 +277,37 @@ onMounted(refresh)
                 <button class="copy-mcp-json" type="button" :disabled="!!busy || !local.json" @click="copyConfig(local.json, '已复制 JSON，请合并到 MCP 设置，不要粘贴到聊天里。')">复制 WorkBuddy / 通用 JSON</button>
               </div>
             </details>
+            <details v-if="canImport" class="upgrade-uploads">
+              <summary>素材授权未生效？检查旧连接</summary>
+              <p>旧连接可能只认固定目录，重启 OCV 也不会更新。先检查一个工具，确认升级前不会修改配置。</p>
+              <div class="mcp-actions">
+                <select v-model="uploadClient" aria-label="检查哪个 AI 工具" :disabled="!!busy" @change="resetFeedback">
+                  <option v-for="(name, key) in uploadClients" :key="key" :value="key">{{ name }}</option>
+                </select>
+                <button type="button" class="check-uploads" :disabled="blocked" @click="upgradeUploads(true)">检查旧连接</button>
+              </div>
+              <p v-if="busy === 'upgrade-uploads'" role="status">正在处理 {{ uploadClients[uploadClient] }} 的素材授权…</p>
+              <div v-else-if="upgradeResult" class="reg-results" role="status">
+                <template v-if="upgradeResult.status === 'would_upgrade'">
+                  <strong>可升级 · 只备份并修改 {{ uploadClients[uploadClient] }} 的连接配置</strong>
+                  <p>升级后，还可使用「AI 权限」里手选导入的文件和已保存的文件夹，以后也会跟随这里的修改。</p>
+                  <ul v-if="state.settings.upload_roots?.length">
+                    <li v-for="folder in state.settings.upload_roots" :key="folder">{{ folder }}</li>
+                  </ul>
+                  <p>原有固定目录和单文件授权独立保留，清空本页不能撤销。生成和删除权限不变。</p>
+                  <div class="mcp-actions">
+                    <button type="button" class="primary confirm-uploads" :disabled="blocked" @click="upgradeUploads(false)">确认升级 {{ uploadClients[uploadClient] }} 素材授权</button>
+                    <button type="button" :disabled="!!busy" @click="resetFeedback">取消</button>
+                  </div>
+                </template>
+                <template v-else-if="['upgraded', 'already_live'].includes(upgradeResult.status)">
+                  <strong class="ok">{{ upgradeResult.status === 'upgraded' ? '已备份并升级配置' : '已配置为跟随素材授权' }} · 还需在 AI 里验证</strong>
+                  <p>重启 {{ uploadClients[uploadClient] }}，在新对话发送检查指令。确认 <code>live_uploads</code> 和 <code>accepts_import_uri</code> 都为 true。新文件夹仍需在下方「AI 权限」中保存。</p>
+                  <div><button type="button" class="verify-uploads" :disabled="!!busy" @click="copyConfig(checkUploads, '已复制素材检查指令，请重启 AI 工具后在新对话里发送。')">复制素材检查指令</button></div>
+                </template>
+                <p v-else class="warn">{{ upgradeResult.reason }}</p>
+              </div>
+            </details>
           </template>
           <template v-else>
             <div class="mcp-row">
@@ -316,7 +364,7 @@ onMounted(refresh)
         <label class="check-generation"><input type="checkbox" v-model="draft.allow_generation" :disabled="locked || !!busy" @change="resetFeedback">
           <strong>允许 AI 提交生成（可能产生费用）</strong>
         </label>
-        <p>只检查连接，不用勾选。关闭时仍可读取和编辑，不能提交生成。开启前建议先设好{{ onboarding ? '下方的' : '「AI 助手」页的' }}预算；这里不开放删除。</p>
+        <p>只检查连接，不用勾选。关闭时，跟随此开关的连接仍可读取和编辑，不能提交生成。仅升级素材授权的旧连接保留原生成权限。开启前建议先设好{{ onboarding ? '下方的' : '「AI 助手」页的' }}预算；这里不开放删除。</p>
         <section v-if="canImport" class="file-imports" aria-label="只给这次用的文件">
           <div class="mcp-row">
             <strong>只给这次用的文件 <small>可选</small></strong>
@@ -402,6 +450,7 @@ onMounted(refresh)
 .mcp-entry .caption{margin-top:6px}
 .reg-results,.web-fields{display:grid;gap:8px;background:var(--bg);padding:12px;border-radius:10px}
 .reg-results ul{margin:0;padding-left:18px;line-height:1.7}
+.upgrade-uploads select{width:auto;max-width:100%;min-height:34px;font:inherit}
 .mcp-entry .ok{color:var(--accent)}
 .mcp-entry .warn{color:var(--warning)}
 .mcp-entry pre,.mcp-entry code{white-space:pre-wrap;word-break:break-all;user-select:text;font-size:12px}

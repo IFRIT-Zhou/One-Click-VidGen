@@ -806,36 +806,12 @@
                   <button type="button" title="重新输入 Qwen-TTS API Key" @click="editApiKey('qwen_tts')">✏️</button>
                   <button type="button" :disabled="deletingApiKey" @click="deleteConfiguredApiKey('qwen_tts', 0)">删除密钥</button>
                 </div>
-                <div class="qwen-voice-controls">
-                  <label>
-                    <span>系统音色</span>
-                    <select v-model="form.qwen_tts_voice">
-                      <optgroup v-for="group in qwenVoiceGroups" :key="group.label" :label="group.label">
-                        <option v-for="voice in group.voices" :key="voice.value" :value="voice.value">
-                          {{ voice.label }}
-                        </option>
-                      </optgroup>
-                    </select>
-                    <small v-if="!qwenSelectedVoiceSupportsInstructions && form.qwen_tts_instructions.trim()" class="qwen-voice-warning">
-                      当前音色仅支持基础合成；请清空“配音描述”，或换用“支持配音描述”的音色。
-                    </small>
-                  </label>
-                </div>
-                <label class="qwen-instruction-field">
-                  <span>配音描述（指令控制）</span>
-                  <textarea
-                    v-model="form.qwen_tts_instructions"
-                    rows="7"
-                    maxlength="1600"
-                    placeholder="例如：沉稳的中年女性，语速偏慢，吐字清晰，带有克制而渐进的悬疑感，适合都市怪谈叙述。"
-                  ></textarea>
-                </label>
+                <QwenVoiceControls v-model:voice="form.qwen_tts_voice" v-model:instructions="form.qwen_tts_instructions" />
                 <div v-if="apiKeyFieldOpen('qwen_tts')" class="qwen-tts-actions">
                   <button class="primary-btn qwen-save-btn" type="button" :disabled="savingQwenTtsKey" @click="saveQwenTtsKey">
                     {{ savingQwenTtsKey ? '保存中...' : '保存 API Key' }}
                   </button>
                 </div>
-                <small class="muted">系统会严格、原样执行配音描述：整篇文案固定音色、模型、语言与描述，并采用长分段合成后统一响度。</small>
                 <small v-if="qwenTtsKeyMessage" class="api-key-message">{{ qwenTtsKeyMessage }}</small>
               </div>
             </div>
@@ -957,8 +933,7 @@
                     </select>
                   </label>
                   <div v-else-if="ttsEditor.engine === 'qwen'" class="form-grid tts-refine-qwen-grid">
-                    <label><span>Qwen 系统音色</span><select v-model="ttsRefineForm.qwen_voice"><optgroup v-for="group in qwenVoiceGroups" :key="`guided-refine-${group.label}`" :label="group.label"><option v-for="voice in group.voices" :key="`guided-refine-${voice.value}`" :value="voice.value">{{ voice.label }}</option></optgroup></select></label>
-                    <label><span>配音描述</span><textarea v-model="ttsRefineForm.qwen_instructions" rows="3" maxlength="1600"></textarea></label>
+                    <QwenVoiceControls compact v-model:voice="ttsRefineForm.qwen_voice" v-model:instructions="ttsRefineForm.qwen_instructions" />
                   </div>
                   <div class="form-grid tts-refine-grid">
                     <label v-if="ttsEditor.engine !== 'qwen'"><span>情绪</span><select v-model="ttsRefineForm.tts_emotion" :disabled="ttsEditor.engine === 'drama3'"><option value="">参考原音频</option><option v-for="emotion in settings.tts?.emotions || []" :key="`guided-refine-${emotion}`" :value="emotion">{{ emotionLabel(emotion) }}</option></select></label>
@@ -1720,8 +1695,7 @@
                       </select>
                     </label>
                     <div v-else-if="ttsEditor.engine === 'qwen'" class="form-grid tts-refine-qwen-grid">
-                      <label><span>Qwen 系统音色</span><select v-model="ttsRefineForm.qwen_voice"><optgroup v-for="group in qwenVoiceGroups" :key="`refine-${group.label}`" :label="group.label"><option v-for="voice in group.voices" :key="`refine-${voice.value}`" :value="voice.value">{{ voice.label }}</option></optgroup></select></label>
-                      <label><span>配音描述</span><textarea v-model="ttsRefineForm.qwen_instructions" rows="3" maxlength="1600"></textarea></label>
+                      <QwenVoiceControls compact v-model:voice="ttsRefineForm.qwen_voice" v-model:instructions="ttsRefineForm.qwen_instructions" />
                     </div>
 
                     <div class="form-grid tts-refine-grid">
@@ -2219,8 +2193,7 @@
                     <small v-if="cloudError" class="script-upload-error">{{ cloudError }}</small>
                   </div>
                   <div v-else class="module1-qwen-voice">
-                    <label><span>Qwen 系统音色</span><select v-model="form.qwen_tts_voice"><optgroup v-for="group in qwenVoiceGroups" :key="group.label" :label="group.label"><option v-for="voice in group.voices" :key="voice.value" :value="voice.value">{{ voice.label }}</option></optgroup></select></label>
-                    <label><span>配音描述</span><textarea v-model="form.qwen_tts_instructions" rows="4" maxlength="1600"></textarea></label>
+                    <QwenVoiceControls compact v-model:voice="form.qwen_tts_voice" v-model:instructions="form.qwen_tts_instructions" />
                     <small v-if="!apiKeyStatus.qwen_tts?.configured" class="script-upload-error">请先在一键生成页配置 Qwen-TTS API Key。</small>
                   </div>
                 </div>
@@ -2298,7 +2271,9 @@
                       <small v-if="ttsRefineVoiceError" class="script-upload-error">{{ ttsRefineVoiceError }}</small>
                     </div>
                     <label v-else-if="ttsEditor.engine === 'cluster'" class="tts-refine-wide-field"><span>云端音色</span><select v-model="ttsRefineForm.cluster_voice_key"><optgroup label="云端默认音色"><option v-for="voice in cloudPresetVoiceOptions" :key="`module1-refine-preset:${voice.id}`" :value="`preset:${voice.id}`">{{ voice.display_name || voice.id }}</option></optgroup><optgroup v-if="cloudUploadedVoiceOptions.length" label="我上传的音色"><option v-for="voice in cloudUploadedVoiceOptions" :key="`module1-refine-uploaded:${voice.id}`" :value="`uploaded:${voice.id}`">{{ voice.display_name || voice.id }}</option></optgroup></select></label>
-                    <div v-else-if="ttsEditor.engine === 'qwen'" class="form-grid tts-refine-qwen-grid"><label><span>Qwen 系统音色</span><select v-model="ttsRefineForm.qwen_voice"><optgroup v-for="group in qwenVoiceGroups" :key="`module1-refine-${group.label}`" :label="group.label"><option v-for="voice in group.voices" :key="`module1-refine-${voice.value}`" :value="voice.value">{{ voice.label }}</option></optgroup></select></label><label><span>配音描述</span><textarea v-model="ttsRefineForm.qwen_instructions" rows="3" maxlength="1600"></textarea></label></div>
+                    <div v-else-if="ttsEditor.engine === 'qwen'" class="form-grid tts-refine-qwen-grid">
+                      <QwenVoiceControls compact v-model:voice="ttsRefineForm.qwen_voice" v-model:instructions="ttsRefineForm.qwen_instructions" />
+                    </div>
                     <div class="form-grid tts-refine-grid">
                       <label v-if="ttsEditor.engine !== 'qwen'"><span>情绪</span><select v-model="ttsRefineForm.tts_emotion" :disabled="ttsEditor.engine === 'drama3'"><option value="">参考原音频</option><option v-for="emotion in settings.tts?.emotions || []" :key="`module1-refine-${emotion}`" :value="emotion">{{ emotionLabel(emotion) }}</option></select></label>
                       <label v-if="ttsEditor.engine !== 'qwen'" class="tts-emotion-strength"><span>情绪强度 · {{ Number(ttsRefineForm.tts_emotion_weight).toFixed(2) }}</span><input v-model.number="ttsRefineForm.tts_emotion_weight" type="range" min="0" max="1" step="0.05" :disabled="!ttsRefineForm.tts_emotion || ttsEditor.engine === 'drama3'" /></label>
@@ -2737,6 +2712,7 @@ import TtsFindReplace from './components/TtsFindReplace.vue'
 import TtsDraftResolutionDialog from './components/TtsDraftResolutionDialog.vue'
 import CloudPasswordRecovery from './components/CloudPasswordRecovery.vue'
 import TtsBoundaryEditor from './components/TtsBoundaryEditor.vue'
+import QwenVoiceControls from './components/QwenVoiceControls.vue'
 import CloudImageQuality from './components/CloudImageQuality.vue'
 import { useWorkspace } from './useWorkspace'
 import ReferenceMaterials from './components/ReferenceMaterials.vue'
@@ -2754,5 +2730,5 @@ export default {
       catch (error) { window.alert(error.message || '暂时无法重试，请查看任务日志。') }
     },
   },
-  components: { Announcements, IcanChannelHint, GuidedServiceRoutes, GuidedPromptReview, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, DynamicTextModeSelector, ReferenceMaterials }, setup: useWorkspace }
+  components: { Announcements, IcanChannelHint, GuidedServiceRoutes, GuidedPromptReview, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, QwenVoiceControls, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, DynamicTextModeSelector, ReferenceMaterials }, setup: useWorkspace }
 </script>

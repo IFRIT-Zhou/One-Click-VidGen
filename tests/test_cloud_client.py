@@ -106,6 +106,15 @@ class CloudClientTest(unittest.TestCase):
         self.assertEqual(second_call.kwargs["headers"]["Authorization"], "Bearer new-access")
         self.assertEqual(self.store.get(7).refresh_token, "new-refresh")
 
+    def test_video_capabilities_negotiates_tela_but_preserves_legacy_response(self):
+        self.store.set(7, CloudAuthSession("access", "refresh", time.time() + 900, {}))
+        for payload in ({"enabled": True}, {"enabled": True, "engine": "tela", "protocol": "ocv-h3/1"}):
+            with patch("backend.app.cloud_client.requests.request", return_value=json_response(payload)) as request:
+                self.assertEqual(self.client.video_capabilities(), payload)
+                request.assert_called_once()
+                self.assertEqual(request.call_args.args, ("GET", "https://cluster.example/api/v1/cloud/video/capabilities"))
+                self.assertEqual(request.call_args.kwargs["params"], {"tela_protocol": "ocv-h3/1"})
+
     def test_cluster_health_does_not_require_login(self) -> None:
         responses = [
             json_response({"ok": False, "control_api": True, "ray_error": "timed out"}),

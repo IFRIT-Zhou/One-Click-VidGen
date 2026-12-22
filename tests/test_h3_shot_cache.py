@@ -44,6 +44,26 @@ class H3ShotCacheTests(unittest.TestCase):
                 shot = dict(self.shot, start=10, video_generation_options={'profile_id':profile})
                 self.assertTrue(self.prepare(shot)[2])
 
+    def test_old_rhythm_prompt_drops_only_injected_speaker_without_reconversion(self):
+        with patch.object(agent, 'generate_gemini_text', return_value=json.dumps({'h3_prompt': INLINE})) as llm:
+            current, source, reused = self.prepare(self.shot, sync=False)
+        self.assertFalse(reused)
+        payload = json.loads(llm.call_args.kwargs['user_prompt'])
+        self.assertEqual(payload['spoken_text'], '')
+        self.assertIn('off-screen timing', payload['reference_assets'][1]['role'])
+        self.assertNotIn('云来了。', current)
+        self.assertNotIn(agent._SPEAKER_DEFINITION, current)
+        self.assertIn(agent._AUDIO_TIMING_DIRECTION, current)
+        old = current.replace('<Audio 1> is an off-screen timing guide.', agent._SPEAKER_DEFINITION).replace(
+            agent._AUDIO_TIMING_DIRECTION, agent._LEGACY_TIMING_DIRECTION)
+        self.assertIn(agent._SPEAKER_DEFINITION, old)
+        shot = dict(self.shot, h3_prompt=old, h3_prompt_source=source)
+        with patch.object(vg.studio, 'project_language_scope', side_effect=AssertionError('no login')):
+            self.assertEqual(self.prepare(shot, sync=False), (current, source, True))
+        self.assertEqual(shot['h3_prompt'], old)
+        self.assertIn(agent._SPEAKER_DEFINITION, self.shot['h3_prompt'])
+        self.assertIn('云来了。', self.shot['h3_prompt'])
+
     def test_old_whole_audio_fingerprint_upgrades_offline(self):
         old = dict(self.shot, reference_audio_digest=shot_audio_digest(self.root/'voice.wav',{}))
         old.pop('h3_cache_version')

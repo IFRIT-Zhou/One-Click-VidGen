@@ -52,9 +52,18 @@ _LIPSYNC_DIRECTION = (
     "performance. Do not merely use <Audio 1> as loose pacing. The supplied audio is a "
     "performance reference rather than the final soundtrack; do not visualize or transcribe it."
 )
-_AUDIO_TIMING_DIRECTION = (
+_SPEAKER_DEFINITION = (
+    "<Audio 1> is the supplied TTS performance reference. It controls the exact timing, "
+    "cadence, pauses, emotion, facial performance, and mouth movement of the visible speaker."
+)
+_LEGACY_TIMING_DIRECTION = (
     "Use <Audio 1> only for action timing, pauses, and emotional cadence. Mouth lip-sync is "
     "not required. The supplied audio is a performance reference rather than the final soundtrack."
+)
+_TIMING_DEFINITION = "<Audio 1> is an off-screen timing guide."
+_AUDIO_TIMING_DIRECTION = (
+    "Use <Audio 1> only for motion beats and pauses. Never mouth or display its words. "
+    "Keep the scene caption-free edge to edge."
 )
 
 
@@ -97,8 +106,11 @@ Follow the official h3-prompt-writing skill contract:
 7. Preserve speaker attribution and the approved order of events. A quoted belief, thought,
    stereotype, hypothetical, or example must remain visibly framed as such.
 8. Audio policy: do not invent narration, spoken dialogue, or singing. If the source explicitly asks
-   for silence and reference_audio_supplied is false, write N/A for both audio sections. When
-   reference_audio_supplied is true, define <Audio 1> as the supplied, already-final TTS segment and
+   for silence and reference_audio_supplied is false, write N/A for both audio sections. If audio
+   is supplied for timing only (reference_audio_requires_lipsync is false), define <Audio 1> as
+   off-screen timing cues. Map pauses and emphasis to the approved movements only. Do not invent a
+   speaker, quote the audio, or turn it into mouth movements or on-screen words. When
+   reference_audio_requires_lipsync is true, define <Audio 1> as the supplied, already-final TTS segment and
    use its exact timing, cadence, pauses, and emotional emphasis to drive visible performance; never
    transcribe it into visible text, invent extra speech, replace its wording, or add background music.
    Otherwise retain only requested physical/ambient sound effects. H3 tasks in OCV must never generate
@@ -269,7 +281,8 @@ def _require_action_description(prompt: str) -> None:
     """
     body = _section_body(prompt, 'detailed_description')
     for boilerplate in (
-        _SUBTITLE_POLICY, _PICTURE_APPEARANCE_ANCHOR, _LEGACY_OPENING_ANCHOR, _LIPSYNC_DIRECTION, _AUDIO_TIMING_DIRECTION,
+        _SUBTITLE_POLICY, _PICTURE_APPEARANCE_ANCHOR, _LEGACY_OPENING_ANCHOR, _LIPSYNC_DIRECTION,
+        _LEGACY_TIMING_DIRECTION, _AUDIO_TIMING_DIRECTION,
         'The approved action unfolds continuously while preserving <Picture 1>.',
         'The approved action unfolds continuously across the requested duration.',
         'Create the approved target-video action using <Picture 1> as the visual anchor.',
@@ -407,15 +420,27 @@ def _enforce_reference_audio(prompt: str, *, reference_audio: bool, lipsync: boo
     """Keep the Agent from weakening the selected per-shot audio behavior."""
     if not reference_audio:
         return prompt
-    definition = (
-        "<Audio 1> is the supplied TTS performance reference. It controls the exact timing, "
-        "cadence, pauses, emotion, facial performance, and mouth movement of the visible speaker."
-    )
-    if definition not in prompt:
-        prompt = _insert_in_section(prompt, "subject_definitions", definition)
-    direction = _LIPSYNC_DIRECTION if lipsync else _AUDIO_TIMING_DIRECTION
-    if direction not in prompt:
-        prompt = _insert_in_section(prompt, "detailed_description", direction)
+    if lipsync:
+        if _SPEAKER_DEFINITION not in prompt:
+            prompt = _insert_in_section(prompt, "subject_definitions", _SPEAKER_DEFINITION)
+        if _LIPSYNC_DIRECTION not in prompt:
+            prompt = _insert_in_section(prompt, "detailed_description", _LIPSYNC_DIRECTION)
+        return prompt
+
+    # Upgrade only OCV's boilerplate, in place. Keep an existing timing
+    # definition, the order of the shot instructions and all in-scene labels.
+    for section, old, new, marker in (
+        ("subject_definitions", _SPEAKER_DEFINITION, _TIMING_DEFINITION, "<Audio 1>"),
+        ("detailed_description", _LEGACY_TIMING_DIRECTION, _AUDIO_TIMING_DIRECTION, _AUDIO_TIMING_DIRECTION),
+    ):
+        start, end = _section_bounds(prompt)[section]
+        body = prompt[start:end]
+        if old in body:
+            replacement = "" if marker in body.replace(old, "") else new
+            body = body.replace(old, replacement, 1).replace(old, "")
+            prompt = prompt[:start] + body + prompt[end:]
+        elif marker not in body:
+            prompt = _insert_in_section(prompt, section, new)
     return prompt
 
 
@@ -551,11 +576,12 @@ def convert_for_h3(shot: dict[str, Any], duration: int, *, reference_audio: bool
         "spoken_text": '\n'.join(str(row.get('text') or '') for row in shot.get('source_subtitles', [])) if reference_audio and lipsync else '',
         "core_storyboard_image_attached": bool(image_data),
         "core_storyboard_image_sha256": image_digest,
-        "reference_assets": [
-            {"label": "<Picture 1>", "role": "core storyboard image / appearance reference"}
-        ] + ([{"label": "<Audio 1>", "role": "final TTS segment / timing and performance reference"}]
-             if reference_audio else []),
+        "reference_assets": [{"label": "<Picture 1>", "role": "core storyboard image / appearance reference"}],
     }
+    if reference_audio:
+        role = ("final TTS segment / timing and performance reference" if lipsync else
+                "off-screen timing only; use pauses and emphasis for movement, never mouth or display words")
+        payload["reference_assets"].append({"label": "<Audio 1>", "role": role})
     # One shared retry budget for malformed JSON, missing actions or invented text;
     # never fill missing creative content locally or relax
     # the approved text whitelist or submit an invalid result to generation.

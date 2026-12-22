@@ -174,6 +174,105 @@ class RegisterTests(unittest.TestCase):
         cfg.write_bytes(text.encode('utf-8'))
         return cfg
 
+    def test_codex_upload_upgrade_is_surgical_explicit_and_idempotent(self):
+        command, (script, _) = reg.server_command()
+        # Other server uses exactly the same script. Leave it, tool policy, BOM and CRLF alone.
+        script = "'" + Path(script).as_posix() + "'"
+        entry = (f"command = '{Path(command).as_posix()}'\r\nargs = [ # 旧配置\r\n  {script},\r\n"
+                 f"  '--allow-generation', '--allow-upload-file', '{self.home / '一.wav'}',\r\n"
+                 f"  '--allow-upload-root', '{self.home}',\r\n]\r\n")
+        before = '\ufeff[mcp_servers.other]\r\n' + entry + '[mcp_servers.ocv]\r\n'
+        after = '[mcp_servers.ocv.tools.ocv_commit]\r\napproval = "ask"\r\n'
+        cfg = self.codex_file(before + entry + after)
+        initial = cfg.read_bytes()
+        self.assertIn('固定模式', str(reg.register_clients()['attention']))
+        self.assertEqual(reg.upgrade_uploads('codex', dry_run=True)['status'], 'would_upgrade')
+        self.assertEqual(cfg.read_bytes(), initial)
+        self.assertEqual(list(cfg.parent.iterdir()), [cfg])
+        row = reg.upgrade_uploads('codex', dry_run=False)
+        self.assertEqual(row['status'], 'upgraded', row)
+        self.assertEqual(Path(row['backup']).read_bytes(), initial)
+        expected = before + entry.replace(script, script + ', "--use-app-uploads"') + after
+        self.assertEqual(cfg.read_bytes(), expected.encode())
+        self.assertEqual(reg.upgrade_uploads('codex', dry_run=False)['status'], 'already_live')
+        self.assertEqual(len(list(cfg.parent.iterdir())), 2)
+        self.assertEqual(cfg.read_bytes(), expected.encode())
+
+    def test_upgrade_only_the_selected_client_preserves_no_generation(self):
+        command, (script, _) = reg.server_command()
+        data = {'mcpServers': {'other': {'args': [script]}, 'ocv': {'command': command, 'args': [script]}}}
+        original = json.dumps(data).encode()
+        for client in ('cursor', 'workbuddy', 'claude-desktop'):
+            cfg = reg.UPLOAD_CLIENTS[client][1]()
+            cfg.parent.mkdir(parents=True)
+            cfg.write_bytes(original)
+        for client in ('cursor', 'workbuddy', 'claude-desktop'):
+            cfg = reg.UPLOAD_CLIENTS[client][1]()
+            self.assertEqual(cfg.read_bytes(), original)
+            self.assertEqual(reg.upgrade_uploads(client, dry_run=False)['status'], 'upgraded')
+            changed = json.loads(cfg.read_bytes())
+            self.assertEqual(changed['mcpServers']['ocv']['args'].pop(), '--use-app-uploads')
+            self.assertEqual(changed, data)
+            self.assertEqual(reg.upgrade_uploads(client, dry_run=True)['status'], 'already_live')
+
+    def test_custom_or_ambiguous_connections_skipped_without_writes(self):
+        command, (script, _) = reg.server_command()
+        cfg = self.home / '.cursor' / 'mcp.json'
+        cfg.parent.mkdir()
+        for fields in ({'command': 'other'}, {'args': ['other']}, {'type': 'http'}, {'enabled': False},
+                       {'disabled': True}, {'url': 'x'}, {'args': [script, '--allow-upload-file']},
+                       {'args': [script, '--read-only']}, {'args': [script, '--cookie-file', 'x']},
+                       {'args': [script, '--base-url', 'http://localhost:8010']}, {'env': {'X': 'secret'}},
+                       {'args': [script, '--custom']}, {'args': [script, '--allow-upload-root', '--read-only']}):
+            payload = {'command': command, 'args': [script], **fields}
+            raw = json.dumps({'mcpServers': {'ocv': payload}}).encode()
+            for original in (raw, raw.replace(b'"ocv":', b'"ocv": {}, "ocv":')):
+                cfg.write_bytes(original)
+                response = reg.upgrade_uploads('cursor', dry_run=False)
+                self.assertEqual(response['status'], 'skipped', fields)
+                self.assertNotIn('secret', str(response))
+                self.assertEqual(cfg.read_bytes(), original)
+                self.assertEqual(list(cfg.parent.iterdir()), [cfg])
+
+    def test_upload_upgrade_conflicting_edit_or_link_not_overwritten(self):
+        command, (script, _) = reg.server_command()
+        cfg = self.codex_file(f"[mcp_servers.ocv]\ncommand = '{command}'\nargs = ['{script}']\n")
+        original = cfg.read_bytes()
+        backup = reg._backup
+        def edit(path):
+            saved = backup(path)
+            path.write_bytes(original + b'# external edit')
+            return saved
+        with patch.object(reg, '_backup', side_effect=edit):
+            self.assertEqual(reg.upgrade_uploads('codex', dry_run=False)['status'], 'skipped')
+        self.assertEqual(cfg.read_bytes(), original + b'# external edit')
+        os.link(cfg, self.home / 'link')
+        self.assertEqual(reg.upgrade_uploads('codex', dry_run=False)['status'], 'skipped')
+        self.assertEqual(cfg.read_bytes(), original + b'# external edit')
+
+    def test_cli_upload_upgrade_not_global_registration_or_generation(self):
+        import io
+        command, (script, _) = reg.server_command()
+        cfg = self.codex_file(f"[mcp_servers.ocv]\ncommand = '{command}'\nargs = ['{script}']\n")
+        with patch.object(reg, 'register_clients') as register, patch.object(reg, 'Adapter') as adapter:
+            for flags, expected in [(['--dry-run'], 'would_upgrade'), ([], 'upgraded'), ([], 'already_live')]:
+                with patch.object(sys, 'argv', ['mcp_server.py', '--upgrade-uploads', 'codex', '--json', *flags]), \
+                        patch('sys.stdout', new_callable=io.StringIO) as output:
+                    reg.main()
+                self.assertEqual(json.loads(output.getvalue())['status'], expected)
+            register.assert_not_called()
+            adapter.assert_not_called()
+            args = reg._toml.loads(cfg.read_text(encoding='utf-8'))['mcp_servers']['ocv']['args']
+            with patch.object(sys, 'argv', [*args, '--check']), \
+                    patch.object(reg, 'app_settings', return_value={'allow_generation': True, 'upload_roots': [self.home]}), \
+                    patch('sys.stdout', new_callable=io.StringIO):
+                adapter.return_value.status.return_value = {}
+                reg.main()
+                self.assertEqual(adapter.call_args.kwargs['app_uploads'](), [self.home])
+            self.assertFalse(adapter.call_args.kwargs['allow_generation'])
+            self.assertFalse(adapter.call_args.kwargs['allow_delete'])
+            self.assertEqual(reg.server_command(extra_args=['--use-app-uploads'])[1], args)
+
     def test_other_legal_spellings_of_existing_ocv_are_recognised_and_left_byte_identical(self):
         for text in ("[mcp_servers.'ocv']\ncommand = 'py'\nargs = ['server.py', '--use-app-settings']\n",
                      '[mcp_servers]\nocv = { command = "py", args = ["server.py", "--use-app-settings"] }\n',
