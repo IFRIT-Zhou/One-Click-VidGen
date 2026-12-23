@@ -158,8 +158,8 @@
             <span class="switch-track"><span></span></span>
           </label>
         </div>
-        <p class="cloud-pool-price-note">无需自行配置语言和图像 API。稳定版按上游成本结算时，OCV 只收 5% 托管费；固定报价不再加收。ICAN 和集群服务分别计费，实际消耗以服务端报价和账单为准。</p>
-        <div v-if="form.use_cloud_image_pool"><label class="stack"><span>图片生成渠道</span><IcanChannelHint :active="form.method === 'ican'"><select v-model="form.method"><option value="running">稳定版</option><option value="ican">ICAN · GPT Image 2.5</option></select></IcanChannelHint></label><CloudImageQuality :form="form" /></div>
+        <p class="cloud-pool-price-note">登录 OCV 账户后，号池按积分计费，无需自行配置语言和图像 API。智纽是号池的备选渠道，无需另行开通智纽或填写 API Key。仅在你选择智纽后才会向其发送素材，不自动转发。稳定版按上游成本结算时，OCV 只收 5% 托管费；固定报价不再加收。智纽和集群服务分别计费，以服务端报价和账单为准。</p>
+        <div v-if="form.use_cloud_image_pool"><label class="stack"><span>图片生成渠道</span><CloudImageChannel v-model="form.method" /></label><CloudImageQuality :form="form" /></div>
         <div v-if="form.use_cloud_image_pool" class="cloud-pool-status" :class="cloudSession.authenticated ? 'ready' : 'warning'">
           <span v-if="cloudSession.authenticated">文本 + 图像号池已启用 · 可用积分 {{ cloudAvailableCredits }}</span>
           <button v-else type="button" @click="openCloudLogin">请先登录云端账户</button>
@@ -1603,7 +1603,7 @@
 </template>
 <script>
 import Announcements from './components/Announcements.vue'
-import IcanChannelHint from './components/IcanChannelHint.vue'
+import CloudImageChannel from './components/CloudImageChannel.vue'
 import TtsStructureControls from './components/TtsStructureControls.vue'
 import TtsEditorFeedback from './components/TtsEditorFeedback.vue'
 import TtsSentenceControls from './components/TtsSentenceControls.vue'
@@ -1650,7 +1650,7 @@ import DynamicTextModeSelector from './components/DynamicTextModeSelector.vue'
 import ResizableShotWorkspace from './components/ResizableShotWorkspace.vue'
 import WorkspacePanels from './components/WorkspacePanels.vue'
 import { dynamicTextModeLabel } from './dynamicTextMode'
-export default { components: { GuidedPromptReview, AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, IcanChannelHint, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, QwenVoiceControls, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
+export default { components: { GuidedPromptReview, AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, CloudImageChannel, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, QwenVoiceControls, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
 
 // 任务时间：列表里显示相对时间，悬停显示完整时间。后端时间戳为秒。
 function formatJobTime(seconds, full = false) {

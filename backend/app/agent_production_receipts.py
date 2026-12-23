@@ -90,7 +90,7 @@ def _route(media, source):
                 'qwen': ('个人 Qwen API', api), 'cluster': ('OCV 集群', pool)}.get(source.get('engine'), ('', ''))
     if media == 'image':
         if source.get('provider') == 'pool':
-            return ('OCV 号池 · ICAN' if source.get('method') == 'ican' else 'OCV 号池', pool)
+            return ({'ican': 'OCV 号池 · ICAN', 'apizn': 'OCV 号池 · 智纽'}.get(source.get('method'), 'OCV 号池'), pool)
         if source.get('provider') == 'custom':
             return '个人图像 API', api
     if media == 'video':

@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Zhou Ruoyu and He Yun
 # AGPL-3.0 Section 7 terms: ../../ADDITIONAL_TERMS.md
 
-from .cloud_image_channel import ImageSize
+from .cloud_image_channel import DEFAULT_IMAGE_SIZE, ImageMethod, ImageSize, apizn_canvas
 import json
 import os
 import re
@@ -21,7 +21,7 @@ from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from .auth import COOKIE_NAME, current_user_from_request, local_auth_enabled, local_user, require_user, sign_session
 from .config import _parse_env_lines, save_project_env_values
@@ -206,8 +206,8 @@ class GenerateRequest(BaseModel):
     visual_backend: str | None = "poster"
     use_cloud_image_pool: bool = False
     language_route: Literal['project', 'cloud', 'personal'] = 'project'
-    method: Literal["running", "ican"] = "running"
-    size: ImageSize = "2560x1440"
+    method: ImageMethod = "running"
+    size: ImageSize = DEFAULT_IMAGE_SIZE
     image_profile_id: str | None = Field(default=None, max_length=80)
     image_resolution: Literal["1k", "2k", "4k"] | None = '2k'
     video_render_variant: Literal["subtitles", "raw", "both"] = "both"
@@ -249,6 +249,16 @@ class GenerateRequest(BaseModel):
     visual_prompt_system: str | None = Field(default=None, max_length=4000)
     agent0_prompt_system: str | None = Field(default=None, max_length=12000)
     agent1_prompt_system: str | None = Field(default=None, max_length=12000)
+
+    @model_validator(mode='after')
+    def check_image_canvas(self):
+        if self.use_cloud_image_pool and self.method == 'apizn':
+            _, self.size = apizn_canvas(
+                '9:16' if self.video_orientation == 'portrait' else '16:9',
+                self.size if 'size' in self.model_fields_set else None,
+                self.image_resolution if 'image_resolution' in self.model_fields_set else None)
+            self.image_resolution = '1k'
+        return self
 
 
 class ParameterPresetRequest(BaseModel):

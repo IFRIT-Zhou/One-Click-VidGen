@@ -1,6 +1,6 @@
 (function () {
   "use strict";
-  const message = "ICAN 号池不稳定，如无法使用，可优先尝试稳定版。";
+  const message = "ICAN 已停用。旧任务可继续查询，新任务请重新选择画面渠道。";
   const tip = document.createElement("div");
   tip.id = "ican-channel-tooltip"; tip.className = "ican-channel-tooltip";
   tip.setAttribute("role", "tooltip"); tip.textContent = message; tip.hidden = true;

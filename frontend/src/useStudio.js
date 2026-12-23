@@ -4,6 +4,7 @@ import { DEFAULT_DYNAMIC_TEXT_MODE, normalizeDynamicTextMode } from './dynamicTe
 import { planningPreferences } from './shotPlanningLimit'
 import { readCloudChannelPreference, saveCloudChannelPreference } from './cloudPoolPreference'
 import { taskImagePoolPreference } from './taskImagePool'
+import { videoImageFields } from './cloudImageSizes'
 import { imageRouteSelection, serviceImageRouteUpdate } from './projectImageRoute'
 import { followNarration } from './narrationFollow'
 import { resolveStepMode, persistStepMode } from './stepModePreference'
@@ -444,6 +445,9 @@ export function useStudio(w) {
           const parameters={};for(const key of visualKeys)if(Object.hasOwn(w.form,key)&&changed(key))parameters[key]=w.form[key]
           const imagePoolChoice=taskImagePoolPreference(w.form)
           if(imagePoolChoice!==Boolean(base.use_cloud_image_pool))parameters.use_cloud_image_pool=imagePoolChoice
+          if(['method','size','use_cloud_image_pool','image_resolution','video_orientation'].some(key=>Object.hasOwn(parameters,key))){
+            Object.assign(parameters,videoImageFields(w.form,imagePoolChoice))
+          }
           Object.assign(parameters,planningPreferences(w.form))
           const payload={revision:Number(w.form._rerun_source_revision||0),name:w.form.project_name||'',style:w.form.visual_style_prompt||'',characters:w.form.global_character_prompt||'',world:w.form.story_environment_prompt||'',dynamic_text_mode:w.form.dynamic_text_mode||'visual_first',scene_references_enabled:w.form.scene_references_enabled!==false,video_generation_backend:w.form.video_generation_backend||'api',comfyui_profile_id:w.form.comfyui_profile_id||'',comfyui_h3_prompt_agent:Boolean(w.form.comfyui_h3_prompt_agent),comfyui_reference_audio:Boolean(w.form.comfyui_reference_audio),presenter_mode:Boolean(w.form.presenter_mode),presenter_reference_id:w.form.presenter_reference_id||'',dynamic_auto_advance:Boolean(w.form.dynamic_auto_advance),parameters}
           const updated=await requestJSON('/api/video-studio/'+encodeURIComponent(sourceId)+'/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})

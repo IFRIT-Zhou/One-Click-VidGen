@@ -235,7 +235,7 @@ def toolbox(request: Request):
         'matting': [
             {'tool': '本机 RMBG（BiRefNet）', 'how': 'cli cutout <制作包> [--box 名字:左,上,右,下]', 'cost': '免费', 'best_for': '人物、按钮、图标、插画物件；按元素抠更准'},
             {'tool': '图层包', 'how': 'ocv_video_layer_pack_create', 'cost': '免费', 'best_for': '矩形/椭圆的卡片、按钮、面板，原像素裁出并给出去掉选区的底板'},
-            {'tool': '辅助分割（ICAN Image 2.5）', 'how': 'ocv_image_studio_layer_matte', 'cost': '收费，需用户同意', 'best_for': '头发、半透明、边缘复杂的主体'},
+            {'tool': '辅助分割（智纽 Image 2.5）', 'how': 'ocv_image_studio_layer_matte', 'cost': '收费，需用户同意', 'best_for': '头发、半透明、边缘复杂的主体'},
             {'tool': '底板修补', 'how': 'ocv_image_studio_layer_plate_refine', 'cost': '收费，需用户同意', 'best_for': '图层包底板交给模型补全'},
             {'tool': '干净背景', 'how': 'ocv_video_agent_clean_background', 'cost': '1 张出图，需用户同意', 'best_for': '一次删掉多个要重建的元素并补全整张背景'},
         ],

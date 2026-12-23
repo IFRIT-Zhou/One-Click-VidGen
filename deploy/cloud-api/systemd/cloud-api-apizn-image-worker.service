@@ -1,0 +1,25 @@
+[Unit]
+Description=OCV APIZN image pool (single submission)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudapi
+Group=cloudapi
+WorkingDirectory=/opt/cloud-api
+EnvironmentFile=/etc/cloud-api.env
+EnvironmentFile=/etc/cloud-api-apizn.env
+ExecStart=/opt/cloud-api/.venv/bin/python -m app.apizn_image_worker
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=1100
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/cloud-api/apizn-images
+
+[Install]
+WantedBy=multi-user.target

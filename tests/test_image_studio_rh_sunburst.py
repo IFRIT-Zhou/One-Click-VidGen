@@ -123,7 +123,7 @@ class SunburstStudioTests(unittest.TestCase):
 
     def test_missing_profile_and_cloud_pool_rejected_before_accessing_keys(self):
         with patch('module4_video_render._provider_configs') as fallback, patch('backend.app.cloud_client.cloud_client_for') as pool:
-            for changes in (dict(profile_id=None), dict(provider='pool'), dict(method='ican')):
+            for changes in (dict(profile_id=None), dict(provider='pool'), dict(method='apizn')):
                 with self.subTest(changes=changes), self.assertRaises(studio.HTTPException):
                     self.submit(**changes)
             fallback.assert_not_called()

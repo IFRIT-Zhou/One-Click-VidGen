@@ -19,7 +19,8 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from .auth import require_user
 from .editor import upload_path
-from .cloud_image_channel import ImageSize
+from .cloud_image_channel import (APIZN_SIZES, DEFAULT_IMAGE_SIZE, ICAN_RETIRED,
+                                  ImageMethod, ImageSize, apizn_canvas)
 from . import image_request_control as image_control
 from . import layer_image_studio
 
@@ -118,10 +119,10 @@ ImagePreset = Literal['profile', 'sunburst_2_5', 'flare_2_6']
 class ImageRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=20000)
     provider: Literal['custom', 'pool'] = 'custom'
-    method: Literal['running', 'ican'] = 'running'
+    method: ImageMethod = 'running'
     rh_model: ImagePreset = 'profile'
     transparent_background: bool = False
-    size: ImageSize = "2560x1440"
+    size: ImageSize = Field(default=DEFAULT_IMAGE_SIZE, description='智纽只支持 1K，省略时按 ratio 选择尺寸；不指定画幅默认 16:9。')
     profile_id: str | None = Field(default=None, max_length=80)
     ratio: ImageRatio = '2:1'
     resolution: Literal['', '1k', '2k', '4k'] = ''
@@ -194,12 +195,19 @@ def _preview_default_configs():
 def config_for(user: int, data: ImageRequest, *, preview=False):
     import module4_video_render as visual
     client = None
+    if data.method == 'apizn':
+        if data.provider != 'pool':
+            raise ValueError('method=apizn 仅限 provider=pool；个人配置请省略 method')
+        if data.profile_id:
+            raise ValueError('智纽号池不使用个人 profile_id')
+        ratio, size = apizn_canvas(data.ratio if 'ratio' in data.model_fields_set else None,
+                                   data.size if 'size' in data.model_fields_set else None, data.resolution)
     rh_preset = data.rh_model in RH_STUDIO_MODELS
     if data.transparent_background and not rh_preset:
         raise ValueError('原生透明背景需要选择 RH 2.5 Sunburst 或 2.6 Flare')
     if rh_preset:
         if data.provider != 'custom' or data.method != 'running':
-            raise ValueError('该模型只使用个人 RunningHub API，不使用号池或 ICAN')
+            raise ValueError('该模型只使用个人 RunningHub API，不使用号池')
         if not data.profile_id:
             raise ValueError('请选择已保存的 RunningHub 官方图像配置 profile_id；不会自动借用默认渠道的密钥')
         if len(data.prompt.strip()) < 2:
@@ -224,6 +232,9 @@ def config_for(user: int, data: ImageRequest, *, preview=False):
                       cloud_base_url=base, cloud_pool='1')
         config.update({key: runtime[key] for key in ('cloud_user_id', 'cloud_session_store_path') if key in runtime})
         from .cloud_image_channel import configure_channel
+        if data.method == 'apizn':
+            config.update(ratio=ratio, resolution='1k')
+            return configure_channel(config, data.method, size), client
         config = configure_channel(config, data.method, data.size)
     else:
         if data.profile_id:
@@ -268,25 +279,25 @@ def _route_summary(user: int, data: ImageRequest) -> dict:
     if data.provider == 'pool' and data.profile_id:
         raise ValueError('号池不使用个人 profile_id；自定义图像配置请用 provider=custom')
     if data.provider == 'custom' and data.method != 'running':
-        raise ValueError('method=ican 仅限 provider=pool；个人配置请省略 method')
+        raise ValueError('method=apizn 仅限 provider=pool；个人配置请省略 method')
     if data.profile_id is not None and not data.profile_id.strip():
         raise ValueError('profile_id 不能为空；请传入完整配置编号，或省略此字段使用默认图像接口')
     config, _ = config_for(user, data, preview=True)
     if data.references and config.get('reference_images') is False:
         raise ValueError('所选图像配置未启用参考图能力')
     pool = data.provider == 'pool'
-    ican = pool and data.method == 'ican'
+    apizn = pool and data.method == 'apizn'
     flare = data.rh_model == 'flare_2_6'
     key = fingerprint(config)
     if pool:
         key = hashlib.sha256(f"{key}:{config.get('cloud_user_id', '')}".encode()).hexdigest()
     return dict(available=True, route_key=key, provider=data.provider, method=data.method,
                 profile_id=data.profile_id, rh_model=data.rh_model,
-                model=config.get('model') or ('gpt-image-2.5' if ican else ''),
+                model=config.get('model') or '',
                 supports_references=config.get('reference_images') is not False,
                 supports_transparency=data.rh_model in RH_STUDIO_MODELS,
-                resolution=None if ican or flare else config['resolution'],
-                size=data.size if ican else FLARE_SIZES[data.ratio] if flare else None,
+                resolution=None if flare else config['resolution'],
+                size=config['size'] if apizn else FLARE_SIZES[data.ratio] if flare else None,
                 billing='号池积分' if pool else '个人图像 API，按服务商计费')
 
 
@@ -316,11 +327,8 @@ def _recommend_route(routes, *, provider, method, profile_id, rh_model, transpar
             reason = '按指定渠道筛选，未更改用户选择。'
         else:
             reason = '非透明原画优先稳定版号池 GPT Image 2.0，实际模型由服务端分配，以回执为准。'
-        if ratio and route['method'] == 'ican':
-            w, h = map(int, route['size'].split('x'))
-            a, b = map(int, ratio.split(':'))
-            if w * b != h * a:
-                return None, 'ICAN 按像素尺寸出图，请明确选择匹配画幅的 size 后预检，不自动换渠道。'
+        if route['method'] == 'apizn':
+            reason += '智纽号池仅支持原生 1K；需要高清时请先确认其他渠道。'
         if reference_count:
             reason += f'预检时请按顺序补充 {reference_count} 张已授权参考图。'
         return {**route, 'example': example, 'required_fields': list(example), 'requires_authorization': True}, reason
@@ -328,14 +336,14 @@ def _recommend_route(routes, *, provider, method, profile_id, rh_model, transpar
         return None, '指定渠道不可用或不满足要求；请核对配置和能力，未经同意不换渠道。'
     if transparent:
         return None, '未找到可用的原生透明渠道；请确认支持透明的配置，不用普通底图代替。'
-    return None, '稳定版号池不可用或不满足要求；请核对登录及渠道，未经同意不改用个人 API 或 ICAN。'
+    return None, '稳定版号池不可用或不满足要求；请核对登录及渠道，未经同意不改用个人 API 或智纽。'
 
 
 @router.get('/options')
 def image_options(request: Request, offset: int = Query(0, ge=0), limit: int = Query(16, ge=1, le=16),
                   transparent_background: bool = False, reference_count: int = Query(0, ge=0, le=4),
                   ratio: ImageRatio | None = None, provider: Literal['custom', 'pool'] | None = None,
-                  method: Literal['running', 'ican'] | None = None,
+                  method: ImageMethod | None = None,
                   profile_id: str | None = Query(None, min_length=1, max_length=80),
                   rh_model: ImagePreset | None = None):
     from . import agent_budget
@@ -345,8 +353,13 @@ def image_options(request: Request, offset: int = Query(0, ge=0), limit: int = Q
 
     def add(label: str, **selection):
         example = dict(prompt='蓝色图标', **selection)
-        if ratio and selection.get('method') != 'ican':
+        if ratio:
             example['ratio'] = ratio
+        if selection.get('method') == 'apizn':
+            example['resolution'] = '1k'
+            example['ratio'] = ratio or '16:9'
+            if (ratio or '16:9') in APIZN_SIZES:
+                example['size'] = APIZN_SIZES[ratio or '16:9']
         data = ImageRequest(**example)
         try:
             route = _route_summary(user, data)
@@ -368,7 +381,7 @@ def image_options(request: Request, offset: int = Query(0, ge=0), limit: int = Q
             for preset in RH_STUDIO_MODELS:
                 add(f'{label} · {preset}', profile_id=profile['id'], rh_model=preset)
     add('稳定版号池', provider='pool')
-    add('ICAN 号池', provider='pool', method='ican')
+    add('智纽号池 · GPT Image 2.5 · 1K', provider='pool', method='apizn')
     candidate, reason = _recommend_route(
         routes, provider=provider, method=method, profile_id=profile_id, rh_model=rh_model,
         transparent=transparent_background, reference_count=reference_count, ratio=ratio)
@@ -429,6 +442,8 @@ def _execute(user: int, path: Path, record: dict, config: dict, cloud_pool_clien
     generation_attempted = False
     try:
         image_control.check()
+        if record.get('method') == 'ican' and not record.get('remote_task_id'):
+            raise ValueError(ICAN_RETIRED)
         flare = record.get('rh_model') == 'flare_2_6'
         payload = ({'prompt': record['prompt'], 'size': record['rh_size'], 'complexity': 'low'} if flare else
                    dict(prompt=record['prompt'], aspectRatio=record['ratio'], resolution=record['resolution']))
@@ -479,7 +494,8 @@ def _execute(user: int, path: Path, record: dict, config: dict, cloud_pool_clien
                 endpoint = config.get('reference_endpoint') or endpoint.replace('/text-to-image', '/image-to-image')
             endpoint = visual._runninghub_generate_url(config, endpoint)
             from .cloud_image_channel import generation_payload
-            payload = generation_payload(payload, config)
+            if not record.get('remote_task_id'):
+                payload = generation_payload(payload, config)
             headers = {'Authorization': 'Bearer '+config['api_key']}
             # Keep the same clientJobId while renewing a short-lived cloud token.
             # A 401 therefore resumes polling the original task instead of creating
@@ -528,7 +544,12 @@ def _execute(user: int, path: Path, record: dict, config: dict, cloud_pool_clien
                 save(path, record)
                 url = visual._find_image_url(result, base_url=config.get('cloud_base_url')) if not rh_preset else None
                 if status in {'FAILED','FAILURE','ERROR','CANCELLED','CANCELED','REJECTED','BLOCKED','ABORTED','TERMINATED','TIMEOUT','TIMED_OUT','EXPIRED'}:
-                    raise RuntimeError(f"{status} / {visual._runninghub_result_error_code(result)}: " + (visual._runninghub_error_message(result) or '服务端未提供详细原因'))
+                    code = visual._runninghub_result_error_code(result)
+                    if code is None:
+                        raw = str(visual._find_first_key(result, {'errorCode', 'error_code'}) or '')
+                        code = raw if re.fullmatch(r'[A-Z][A-Z0-9_]{1,63}', raw) else None
+                    prefix = f'{status} / {code}' if code is not None else status
+                    raise RuntimeError(prefix + ': ' + (visual._runninghub_error_message(result) or '服务端未提供详细原因'))
                 if rh_preset and status == 'SUCCESS':
                     url = next((row.get('url') for row in (result.get('results') or [])
                                 if isinstance(row, dict) and isinstance(row.get('url'), str) and row['url']), '')
@@ -642,22 +663,18 @@ def create(data: ImageRequest, request: Request):
             name = f'ref_{i}{source.suffix.lower()}'
             shutil.copy2(source, path/name)
             names.append(name)
+        apizn = data.provider == 'pool' and data.method == 'apizn'
         record = dict(id=identity, created_at=time.time(), status='running', message='正在提交',
                       prompt=data.prompt, provider=data.provider, method=data.method,
-                      size=data.size, ratio=data.ratio,
+                      size=config['size'] if apizn else data.size, ratio=config['ratio'] if apizn else data.ratio,
                       profile_id=data.profile_id, profile_name=config.get('profile_name') or '',
-                      resolution=data.size if data.provider == 'pool' and data.method == 'ican' else config['resolution'], references=names)
+                      resolution=config['size'] if apizn else config['resolution'], references=names)
         if data.rh_model in RH_STUDIO_MODELS:
             record.update(rh_model=data.rh_model, transparent_background=data.transparent_background,
                           rh_origin=config['_rh_origin'])
             if data.rh_model == 'flare_2_6':
-                # Neither the legacy resolution nor the ICAN-only size describes this job.
+                # Neither the legacy resolution nor the pool-only size describes this job.
                 record.update(rh_size=FLARE_SIZES[data.ratio], resolution='')
-        if data.provider == 'pool' and data.method == 'ican':
-            from math import gcd
-            width, height = map(int, data.size.split('x'))
-            divisor = gcd(width, height)
-            record['ratio'] = f'{width // divisor}:{height // divisor}'
         save(path, record)
         enqueue(user, path, record, config, cloud_pool_client)
         return record
@@ -672,13 +689,13 @@ def create(data: ImageRequest, request: Request):
 
 @router.post('/layer-matte')
 def layer_matte(data: layer_image_studio.MatteInput, request: Request):
-    """付费：通过 OCV ICAN Image 2.5 建议蒙版，只上传此裁片；原像素合成，需审图。"""
+    """付费：通过 OCV 智纽 Image 2.5 建议蒙版，只上传此裁片；原像素合成，需审图。"""
     return layer_image_studio.submit(data, request)
 
 
 @router.post('/layer-plate-refine')
 def layer_plate_refine(data: layer_image_studio.PlateInput, request: Request):
-    """付费：向 OCV ICAN 上传整张已清理底板，修补结果只采用选区内像素。"""
+    """付费：向 OCV 智纽上传整张已清理底板，修补结果只采用选区内像素。"""
     return layer_image_studio.submit(data, request)
 
 
@@ -703,12 +720,21 @@ def resume_existing(user: int, identity: str, *, query_only=False):
             return record
         if record.get('status') != 'paused' and not record.get('remote_task_id'):
             raise HTTPException(409, '原任务没有云端编号，无法继续查询；请先核对提交结果')
+        legacy = record.get('method') == 'ican'
+        if legacy and (record.get('provider') != 'pool' or not record.get('remote_task_id')):
+            raise HTTPException(409, ICAN_RETIRED)
         try:
-            config, client = config_for(user, ImageRequest(**{
-                key: record[key] for key in ('prompt', 'provider', 'method', 'profile_id', 'ratio', 'references',
-                                              'rh_model', 'transparent_background') if key in record
-            }, size=record.get('size','2560x1440') if record.get('provider')=='pool' and record.get('method')=='ican' else '2560x1440',
+            options = {key: record[key] for key in ('prompt', 'provider', 'method', 'profile_id', 'ratio',
+                       'references', 'rh_model', 'transparent_background') if key in record}
+            # Old orders only poll the shared OCV query endpoint. No new upload or generation.
+            if legacy:
+                options.pop('method')
+            elif record.get('method') == 'apizn':
+                options['size'] = record['size']
+            config, client = config_for(user, ImageRequest(**options,
                 resolution=record['resolution'] if record['resolution'] in ('1k', '2k', '4k') else ''))
+            if legacy:
+                config.update(method='ican', size=record.get('size'))
         except Exception as exc:
             if getattr(exc, 'code', '') == 'CLOUD_LOGIN_REQUIRED':
                 raise HTTPException(401, '[CLOUD_LOGIN_REQUIRED] 登录已过期，请重新登录') from exc

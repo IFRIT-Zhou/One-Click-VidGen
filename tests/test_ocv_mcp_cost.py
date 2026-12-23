@@ -178,7 +178,7 @@ class AgentVideoToolCostTests(unittest.TestCase):
     def test_studio_cost_uses_preflight_provider_and_does_not_invent_prices(self):
         op = OPS['ocv_image_studio_create']
         adapter = Adapter.__new__(Adapter)
-        for method, label in [('running', '稳定版'), ('ican', 'ICAN')]:
+        for method, label in [('running', '稳定版'), ('apizn', '智纽')]:
             route = {'image_route': {'provider': 'pool', 'method': method}}
             cost = adapter.cost(Client(), op, {}, guard=route)
             self.assertIn(label, cost)

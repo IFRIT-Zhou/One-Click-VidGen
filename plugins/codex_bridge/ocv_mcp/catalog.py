@@ -293,8 +293,8 @@ options|GET|/options|read|不建项目，独立出图、参考重绘或取透明
 preflight|POST|/preflight|read|用创建图片的同一份 body 只读检查渠道、配置和参考素材，不提交、不收费。正式生成仍需预检、确认和预算检查。
 list|GET||read|读取图片工作室任务。
 create|POST||generate|先查 ocv_image_studio_options 拿示例，prepare 校验路由和参考图，确认渠道与预算后再提交。非透明原画用户指定优先；已授权且满足需求时优先推荐稳定版号池 GPT Image 2.0，不擅自切换。创建图片工作室生成任务，可能收费。
-layer_matte|POST|/layer-matte|generate|仅已有项目图层包可用，不能直接传任意图片。按指定主体用 OCV ICAN Image 2.5 辅助分割；会上传指定图层的裁图，可能收费，需同意外发。用模型提供的蒙版保留源图颜色，不改正式镜头。
-layer_plate_refine|POST|/layer-plate-refine|generate|用 OCV ICAN Image 2.5 修补本地图层包的底板；会上传整张去除选区后的底板，可能收费，需单独同意外发。不替换正式镜头。
+layer_matte|POST|/layer-matte|generate|仅已有项目图层包可用，不能直接传任意图片。按指定主体用 OCV 智纽 Image 2.5（需明确 method=apizn，1K） 辅助分割；会上传指定图层的裁图，可能收费，需同意外发。用模型提供的蒙版保留源图颜色，不改正式镜头。
+layer_plate_refine|POST|/layer-plate-refine|generate|用 OCV 智纽 Image 2.5（需明确 method=apizn，1K） 修补本地图层包的底板；会上传整张去除选区后的底板，可能收费，需单独同意外发。不替换正式镜头。
 resume|POST|/{identity}/resume|generate|恢复图片工作室任务，可能收费。
 cancel|POST|/{identity}/cancel-queue|edit|取消图片工作室排队任务。
 file|GET|/{identity}/files/{name}|read|下载工作室生成图片。|download

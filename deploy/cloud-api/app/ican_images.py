@@ -1,23 +1,18 @@
-"""Business contract and private artifact storage for the ICAN image channel."""
+"""Read-only ICAN history. No new submissions or requests to the retired domain."""
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import HTTPException
-from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select
 
-from .adapters.ican_image import ican_image, image_type
 from .config import settings
 from .exceptions import ServiceError
 from .models import ImagePoolJob, ImagePoolMedia, new_id
-from .services import json_hash, reserve_image_pool_credits, wallet_for_update
+from .services import json_hash
 
 
 def prices():
@@ -65,23 +60,6 @@ def storage_path(key):
     return target
 
 
-def save_image(key, data):
-    image_type(data)
-    target = storage_path(key)
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
-    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".image-")
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-    return key
-
-
 def read_image(key):
     try:
         with storage_path(key).open("rb") as stream:
@@ -109,9 +87,7 @@ def resolve_references(db, user_id, urls):
     return keys
 
 
-def enqueue(db, user, payload, idempotency_key):
-    if not ican_image.configured():
-        raise ServiceError("ICAN_NOT_CONFIGURED", "ICAN 尚未配置", 503)
+def replay(db, user, payload, idempotency_key):
     if {"aspect_ratio", "resolution"} & payload.model_fields_set:
         raise ServiceError("ICAN_SIZE_REQUIRED", "ICAN 使用 size 指定尺寸，请勿传 aspectRatio/resolution", 422)
     model = payload.model or settings.ican_image_model
@@ -139,50 +115,14 @@ def enqueue(db, user, payload, idempotency_key):
     found = existing_response()
     if found:
         return found
-    quote = price_quote(model, size)
-    request["billing"] = quote  # Price snapshot is excluded from idempotency hash.
-    wallet_for_update(db, user.id)  # Serialize quota and idempotency checks per user.
-    found = existing_response()
-    if found:
-        return found
-    active = db.scalar(select(func.count()).select_from(ImagePoolJob).where(
-        ImagePoolJob.user_id == user.id, ImagePoolJob.status.in_(["queued", "submitting", "running"]))) or 0
-    if active >= settings.image_pool_max_user_jobs:
-        raise ServiceError("IMAGE_QUEUE_LIMIT", "图片队列已达上限", 429)
-    job = ImagePoolJob(id=new_id("img"), user_id=user.id, provider="ican", idempotency_key=key,
-                       status="queued", request_json=request, request_hash=digest,
-                       reserved_credits=Decimal(quote["credits"]))
-    db.add(job)
-    try:
-        reserve_image_pool_credits(db, user_id=user.id, job_id=job.id, credits=job.reserved_credits)
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        found = existing_response()
-        if found:
-            return found
-        raise
-    except HTTPException as exc:
-        db.rollback()
-        if exc.status_code == 409:
-            raise ServiceError("INSUFFICIENT_CREDITS", "积分不足", 402) from None
-        raise
-    return response(job)
+    retired()
+
+
+def retired():
+    raise ServiceError("ICAN_RETIRED", "ICAN 号池已停用，请更新客户端并手动选择稳定版或智纽", 410)
 
 
 def response(job):
     return {"code": 0, "data": {"taskId": job.id, "clientJobId": job.idempotency_key,
                                 "provider": "ican", "model": job.request_json["model"]},
             "reserved_credits": float(job.reserved_credits)}
-
-
-def catalog():
-    configured = ican_image.configured()
-    remote = ican_image.models() if configured else []
-    items = []
-    for model, spec in prices().items():
-        items.append({"id": model, "available": configured and model in remote,
-                      "sizes": [{"size": size, **price_quote(model, size)} for size in spec["sizes"]]})
-    return {"provider": "ican", "configured": configured, "models": items,
-            "remote_models": remote, "billing_mode": "fixed_per_image", "max_images": 1,
-            "reference_upload_provider": "ican", "max_references": 4}

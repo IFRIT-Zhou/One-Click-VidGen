@@ -9,7 +9,6 @@ User=cloudapi
 Group=cloudapi
 WorkingDirectory=/opt/cloud-api
 EnvironmentFile=/etc/cloud-api.env
-EnvironmentFile=-/etc/cloud-api-ican.env
 EnvironmentFile=-/etc/cloud-api-smtp.env
 EnvironmentFile=-/etc/cloud-api-spend-monitor.env
 ExecStart=/opt/cloud-api/.venv/bin/python -m app.pool_spend_runner

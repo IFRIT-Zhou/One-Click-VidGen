@@ -7,6 +7,8 @@ from typing import Any, Literal
 from pydantic import (AliasChoices, BaseModel, ConfigDict, EmailStr, Field,
                       field_validator, model_validator)
 
+from . import apizn_contract
+
 
 class RegisterRequest(BaseModel):
     email: EmailStr
@@ -89,13 +91,18 @@ class VideoVoiceSpec(BaseModel):
 
 class VideoOutputSpec(BaseModel):
     aspect_ratio: Literal["16:9", "9:16", "1:1", "2:1"] = "16:9"
-    method: Literal["running", "ican"] = "running"
+    method: Literal["running", "ican", "apizn"] = "running"
     resolution: Literal["1k", "2k", "2.5k", "4k"] | None = None
     size: str | None = None
 
     @model_validator(mode="after")
     def validate_image_channel(self):
-        if self.method == "ican":
+        if self.method == "apizn":
+            expected = apizn_contract.SIZES[self.aspect_ratio]
+            if self.resolution not in (None, "1k") or self.size not in (None, expected):
+                raise ValueError("智纽仅支持与画幅匹配的原生 1K 请求")
+            self.resolution, self.size = "1k", expected
+        elif self.method == "ican":
             choices = {
                 "16:9": {"2k": "2048x1152", "2.5k": "2560x1440"},
                 "9:16": {"2k": "1152x2048", "2.5k": "1440x2560"},
@@ -247,8 +254,8 @@ class ModelPoolCompletionRequest(BaseModel):
 class ImagePoolGenerateRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    provider: Literal["runninghub", "ican"] = "runninghub"
-    method: Literal["running", "ican"] | None = None
+    provider: Literal["runninghub", "ican", "apizn"] = "runninghub"
+    method: Literal["running", "ican", "apizn"] | None = None
     model: str | None = Field(default=None, max_length=100)
     size: str | None = Field(default=None, max_length=32)
     prompt: str = Field(min_length=1, max_length=20_000)
@@ -271,12 +278,21 @@ class ImagePoolGenerateRequest(BaseModel):
         data = dict(value)
         method = data.get("method")
         if method is not None:
-            if method not in ("running", "ican"):
-                raise ValueError("method must be running or ican")
-            provider = "ican" if method == "ican" else "runninghub"
+            if method not in ("running", "ican", "apizn"):
+                raise ValueError("unknown image method")
+            provider = "runninghub" if method == "running" else method
             if "provider" in data and data["provider"] != provider:
                 raise ValueError("method and provider must select the same channel")
             data["provider"] = provider
+        if data.get("provider") == "apizn":
+            if data.get("model") not in (None, apizn_contract.MODEL):
+                raise ValueError("智纽当前使用 GPT Image 2.5")
+            if {"aspect_ratio", "aspectRatio", "resolution"} & data.keys():
+                raise ValueError("智纽请使用 size 指定 1K 请求画布")
+            size = str(data.get("size", apizn_contract.SIZES["16:9"])).strip().lower().replace("×", "x")
+            if size not in apizn_contract.SIZES.values():
+                raise ValueError("智纽不支持此尺寸，请重新选择原生 1K 画幅")
+            data["size"] = size
         if data.get("provider") == "ican":
             if data.get("model") not in (None, "gpt-image-2.5"):
                 raise ValueError("ICAN only supports gpt-image-2.5")
@@ -286,6 +302,12 @@ class ImagePoolGenerateRequest(BaseModel):
                 raise ValueError("ICAN size must be one of the seven regular sizes; experimental sizes are not enabled")
             data["size"] = size
         return data
+
+    @model_validator(mode="after")
+    def validate_apizn_references(self):
+        if self.provider == "apizn" and len(self.image_urls) > 4:
+            raise ValueError("智纽最多接受 4 张参考图")
+        return self
 
     @field_validator("client_task_id", mode="before")
     @classmethod

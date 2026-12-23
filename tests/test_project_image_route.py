@@ -38,7 +38,8 @@ class ProjectImageRouteTests(unittest.TestCase):
             submit = stack.enter_context(patch('module4_video_render._render_poster_with_retry'))
             try:
                 result = studio.set_image_route('route-test', studio.ImageRouteEdit(
-                    revision=revision, channel=channel, image_profile_id='new', image_resolution='2k'), None)
+                    revision=revision, channel=channel, image_profile_id='new',
+                    image_resolution='1k' if channel=='apizn' else '2k'), None)
                 configs = studio._image_configs(result, 7)
             except Exception:
                 saved.assert_not_called()
@@ -76,7 +77,7 @@ class ProjectImageRouteTests(unittest.TestCase):
     def test_personal_language_stays_personal_after_enabling_cloud_images(self):
         record = self.record()
         record['creation_parameters'] = {'use_cloud_image_pool': False, 'language_route': 'project'}
-        result, configs, _, _ = self.invoke(record, channel='ican')
+        result, configs, _, _ = self.invoke(record, channel='apizn')
         self.assertEqual(result['creation_parameters']['language_route'], 'personal')
         self.assertEqual(generation_payload({}, configs[0])['model'], 'gpt-image-2.5')
 
@@ -105,11 +106,11 @@ class ProjectImageRouteTests(unittest.TestCase):
 
     def test_resolved_route_logs_safe_model_and_request_size(self):
         label = studio._image_route_label([
-            {'cloud_pool': '1', 'method': 'ican', 'size': '2048x1152', 'api_key': 'SECRET'},
+            {'cloud_pool': '1', 'method': 'apizn', 'size': '1280x720', 'api_key': 'SECRET'},
             {'cloud_pool': '1', 'method': 'running', 'resolution': '4k', 'ratio': '9:16'},
             {'protocol': 'openai_sync', 'model': 'my-image', 'size': '1536x1024', 'endpoint': 'https://SECRET.invalid'},
         ])
-        for text in ['ICAN 号池 · GPT Image 2.5 · 2048x1152', '稳定版号池', '4K · 9:16', '个人 API · my-image · 1536x1024']:
+        for text in ['智纽号池 · GPT Image 2.5 · 1K · 1280x720', '稳定版号池', '4K · 9:16', '个人 API · my-image · 1536x1024']:
             self.assertIn(text, label)
         self.assertNotIn('SECRET', label)
 
@@ -118,8 +119,8 @@ class ProjectImageRouteTests(unittest.TestCase):
         with patch.object(studio, 'save'), patch.object(studio, 'IMAGE_EDITS', set()), \
              patch.object(studio.threading, 'Thread'):
             studio._start_storyboard_redraw(Path('route-test'), record, shot, SimpleNamespace(prompt='图'),
-                [{'cloud_pool': '1', 'method': 'ican', 'size': '2048x1152'}], [])
-        self.assertIn('ICAN 号池 · GPT Image 2.5 · 2048x1152', record['logs'][-1])
+                [{'cloud_pool': '1', 'method': 'apizn', 'size': '1280x720'}], [])
+        self.assertIn('智纽号池 · GPT Image 2.5 · 1K · 1280x720', record['logs'][-1])
         self.assertEqual(shot['image_task']['route'], record['last_image_route'])
 
 

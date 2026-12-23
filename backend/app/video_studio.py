@@ -14,7 +14,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 from .auth import require_user
-from .cloud_image_channel import ImageSize
+from .cloud_image_channel import DEFAULT_IMAGE_SIZE, ICAN_RETIRED, ImageSize, apizn_canvas
 from .video_plan import parse_srt, normalize_shots, edit_structure, plan_storyboard, planning_fingerprint
 from .video_sources import list_sources, source_project, copy_assets, narration_groups
 from . import video_scene_references as scene_references
@@ -309,6 +309,8 @@ def _image_configs(record, user_id=None):
     parameters = record.get('creation_parameters', {})
     snapshot = parameters.get('image_profile_snapshot')
     if parameters.get('use_cloud_image_pool'):
+        if parameters.get('method') == 'ican':
+            raise ValueError(ICAN_RETIRED)
         if user_id is None:
             raise ValueError('使用云端图像号池需要先登录账户；未改用个人 API。')
         from .cloud_client import cloud_client_for
@@ -328,12 +330,13 @@ def _image_configs(record, user_id=None):
             'query_url': base + '/image-pool/query',
             'upload_url': base + '/image-pool/media/upload',
             'account_url': base + '/image-pool/account-status',
-            'resolution': str(parameters.get('image_resolution') or '2k'),
+            'ratio': record.get('settings', {}).get('ratio') or '16:9',
+            'resolution': str(parameters.get('image_resolution') or ('1k' if parameters.get('method') == 'apizn' else '2k')),
             'api_key': token, 'refresh_token': runtime.get('refresh_token', ''),
             'cloud_user_id': runtime.get('cloud_user_id', ''),
             'cloud_session_store_path': runtime.get('cloud_session_store_path', ''),
             'cloud_base_url': base, 'account_label': '云端号池', 'cloud_pool': '1',
-        }, parameters.get('method', 'running'), parameters.get('size', '2560x1440'))]
+        }, parameters.get('method', 'running'), parameters.get('size'))]
     elif isinstance(snapshot, dict):
         from .image_profiles import profile_provider_configs
         configs = profile_provider_configs(snapshot)
@@ -353,8 +356,10 @@ def _image_route_label(configs):
     labels = []
     for config in configs:
         if config.get('cloud_pool') == '1':
-            if config.get('method') == 'ican':
-                label = f"ICAN 号池 · GPT Image 2.5 · {config.get('size') or '2560x1440'}"
+            if config.get('method') == 'apizn':
+                label = f"智纽号池 · GPT Image 2.5 · 1K · {config.get('size') or DEFAULT_IMAGE_SIZE}"
+            elif config.get('method') == 'ican':
+                label = "ICAN 号池（已停用）"
             else:
                 label = f"稳定版号池 · 服务端分配模型 · {str(config.get('resolution') or '2k').upper()} · {config.get('ratio') or '16:9'}"
         else:
@@ -1119,10 +1124,10 @@ class LanguageRouteEdit(Review):
 
 
 class ImageRouteEdit(Review):
-    channel: Literal['ican', 'running', 'personal']
+    channel: Literal['apizn', 'running', 'personal']
     image_profile_id: str = Field(default='', max_length=100)
     image_resolution: Literal['1k', '2k', '4k'] = '2k'
-    size: ImageSize = '2560x1440'
+    size: ImageSize = DEFAULT_IMAGE_SIZE
     from_default: bool = False  # applied automatically from 接口与服务 · 新项目默认出图方式
 
 
@@ -1137,6 +1142,8 @@ def set_image_route(identity: str, data: ImageRouteEdit, request: Request):
             raise HTTPException(409, '请先停止当前任务，再切换本项目图像渠道')
         parameters = copy.deepcopy(record.get('creation_parameters', {}))
         # Image-only switching must not silently change language billing/routing.
+        if data.from_default and parameters.get('use_cloud_image_pool') and parameters.get('method') == 'ican':
+            raise HTTPException(409, ICAN_RETIRED)
         if parameters.get('language_route') not in {'cloud', 'personal'}:
             parameters['language_route'] = 'cloud' if uses_cloud_language(parameters) else 'personal'
         parameters.update(use_cloud_image_pool=data.channel != 'personal', image_resolution=data.image_resolution)
@@ -1149,7 +1156,13 @@ def set_image_route(identity: str, data: ImageRouteEdit, request: Request):
                 parameters.update(image_profile_id=data.image_profile_id, image_profile_snapshot=snapshot,
                                   visual_backend='api')
             else:
-                parameters.update(method=data.channel, size=data.size)
+                if data.channel == 'apizn':
+                    _, size = apizn_canvas(record.get('settings', {}).get('ratio') or '16:9',
+                        data.size if 'size' in data.model_fields_set else None,
+                        data.image_resolution if 'image_resolution' in data.model_fields_set else None)
+                    parameters.update(method='apizn', size=size, image_resolution='1k')
+                else:
+                    parameters.update(method=data.channel, size=data.size)
                 parameters.pop('image_profile_snapshot', None)
             configs = _image_configs({**record, 'creation_parameters': parameters}, user_id)
         except ValueError as exc:
@@ -1171,6 +1184,8 @@ def image_route_status(identity: str, request: Request):
     with LOCK:
         record = read(directory(user_id, identity))
     parameters = record.get('creation_parameters', {})
+    if parameters.get('use_cloud_image_pool') and parameters.get('method') == 'ican':
+        return {'chosen': True, 'retired': True, 'message': ICAN_RETIRED}
     if parameters.get('use_cloud_image_pool') or isinstance(parameters.get('image_profile_snapshot'), dict):
         return {'chosen': True}
     import module4_video_render as visual
@@ -1351,6 +1366,15 @@ def edit_project_settings(identity: str, data: ProjectSettingsEdit, request: Req
             raise HTTPException(422, '集群推荐上限选项无效')
         image_generation_keys = {'image_profile_id', 'image_resolution', 'visual_backend'}
         next_image_parameters = {**parameters, **safe_parameters}
+        if next_image_parameters.get('use_cloud_image_pool') and next_image_parameters.get('method') == 'apizn':
+            try:
+                # Switching to APIZN must not inherit a different provider's inactive options.
+                source = next_image_parameters if parameters.get('method') == 'apizn' else safe_parameters
+                _, size = apizn_canvas(settings.get('ratio') or '16:9',
+                                        source.get('size'), source.get('image_resolution'))
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            safe_parameters.update(size=size, image_resolution='1k')
         refresh_image_profile = (
             any(parameters.get(key) != safe_parameters[key] for key in image_generation_keys if key in safe_parameters)
             or (parameters.get('use_cloud_image_pool') and safe_parameters.get('use_cloud_image_pool') is False)
@@ -2174,8 +2198,14 @@ def redraw_storyboard_image(identity: str, shot_id: str, data: StoryboardRedraw,
             raise HTTPException(400, str(exc)) from exc
         if data.image_resolution:
             configs = [{**config, 'resolution': data.image_resolution} for config in configs]
-        if data.size:
-            configs = [{**config, 'size': data.size} if config.get('method') == 'ican' else config for config in configs]
+        for config in configs:
+            if config.get('method') == 'apizn':
+                if len(reference_paths) > 4:
+                    raise HTTPException(400, '智纽号池最多支持 4 张参考图（含当前画面与场景图）。')
+                try:
+                    _, config['size'] = apizn_canvas(config['ratio'], data.size or config['size'], config['resolution'])
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
         data = data.model_copy(update={'prompt': prompt})
         record['revision'] += 1
         _start_storyboard_redraw(path, record, shot, data, configs, reference_paths,

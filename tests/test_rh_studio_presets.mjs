@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { parse, compileScript } from '../frontend/node_modules/@vue/compiler-sfc/dist/compiler-sfc.esm-browser.js'
 import { computed, reactive, ref, watch } from '../frontend/node_modules/vue/dist/vue.runtime.esm-browser.js'
 import { isRhProfile, isRhPreset, rhLabels } from '../frontend/src/serviceDraft.js'
+import { APIZN_SIZES, apiznRatio } from '../frontend/src/cloudImageSizes.js'
 
 const source = readFileSync(new URL('../frontend/src/components/ImageStudio.vue', import.meta.url), 'utf8')
 const script = compileScript(parse(source).descriptor, { id: 'rh-presets-test' }).content
@@ -16,7 +17,7 @@ const requestJSON = async (url, opts) => {
   return { items: [] }
 }
 const deps = { computed, reactive, ref, watch, onMounted() {}, onUnmounted() {},
-  isRhProfile, isRhPreset, rhLabels, IcanChannelHint: {}, CloudImageQuality: {}, requestJSON, window: { scrollTo() {} } }
+  isRhProfile, isRhPreset, rhLabels, APIZN_SIZES, apiznRatio, CloudImageChannel: {}, CloudImageQuality: {}, requestJSON, window: { scrollTo() {} } }
 const component = new Function(...Object.keys(deps), script)(...Object.values(deps))
 const makeVM = () => component.setup({}, { expose() {}, emit() {} })
 const vm = makeVM()
@@ -42,11 +43,25 @@ assert.equal(flare.profile_id, rh.id)
 assert.equal(flare.resolution, '')
 assert.equal(vm.usageLabel({ consumeMoney: '0', consumeCoins: null }), '运行金额 0')
 vm.provider.value = 'pool'
-vm.method.value = 'ican'
+vm.method.value = 'apizn'
+vm.size.value = '1024x1536'
 const pool = await submit()
 assert.equal(pool.rh_model ?? 'profile', 'profile')
 assert.equal(pool.transparent_background ?? false, false)
-assert.equal(pool.method, 'ican')
+assert.equal(pool.method, 'apizn')
+assert.equal(pool.size, '1024x1536')
+assert.equal(pool.resolution, '1k')
+assert.equal(pool.ratio, '2:3')
+assert.equal(vm.historyChannel(pool), '智纽')
+vm.provider.value = 'custom'
+assert.equal((await submit()).method, 'running')
+const oldIcan = { ...pool, id: 'old', method: 'ican', size: '2560x1440', references: [] }
+vm.reuse(oldIcan)
+assert.equal(vm.historyChannel(oldIcan), 'ICAN')
+const before = posts.length
+await vm.generate()
+assert.equal(posts.length, before)
+assert.match(vm.error.value, /ICAN 已停用/)
 vm.reuse({ ...flare, id: 'abc', references: [], rh_size: '816x816' })
 assert.equal((await submit()).rh_model, 'flare_2_6')
 assert.equal(vm.transparentBackground.value, true)

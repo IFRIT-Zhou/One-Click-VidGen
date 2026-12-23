@@ -133,6 +133,25 @@ class CloudImageReceiptTests(unittest.TestCase):
         self.assertEqual(len(self.uploads), 2)
         self.assertEqual(self.queries, ['img_0'])
 
+    def test_apizn_failure_does_not_inherit_runninghub_new_job_retries(self):
+        from backend.app.cloud_image_channel import configure_channel
+        self.config = configure_channel(self.config, 'apizn')
+        self.result = {'status': 'FAILED', 'errorCode': 'APIZN_UPSTREAM_REJECTED', 'taskId': 'img_0'}
+        with self.assertRaisesRegex(RuntimeError, '未自动重试'):
+            self.render()
+        self.assertEqual(len(self.uploads), 2)
+        self.assertEqual(len(self.submits), 1)
+        self.assertEqual(self.submits[0]['provider'], 'apizn')
+        self.assertEqual(self.submits[0]['size'], '720x1280')
+        self.assertEqual(len(self.orders), 1)
+
+    def test_apizn_extra_references_rejected_before_any_upload(self):
+        from backend.app.cloud_image_channel import configure_channel
+        self.config = configure_channel(self.config, 'apizn')
+        with self.assertRaisesRegex(ValueError, '4 张'):
+            self.render(reference_image_paths=[str(self.refs[0])] * 5)
+        self.assertFalse(self.uploads or self.submits)
+
     def test_new_paths_reuse_but_order_bytes_prompt_and_channel_matter(self):
         self.blocked()
         moved = self.root / 'renamed.png'
@@ -143,10 +162,10 @@ class CloudImageReceiptTests(unittest.TestCase):
         self.blocked()
         self.assertEqual(self.uploads[-1], b'new actor')
         self.blocked(image_prompt='new instructions')
-        self.config.update(method='ican', size='1024x1024')
+        self.config.update(method='apizn', ratio='1:1', size='1024x1024')
         self.blocked()
         self.blocked()
-        self.config['size'] = '1536x1024'
+        self.config.update(ratio='3:2', size='1536x1024')
         self.blocked()
         self.assertEqual(len(self.submits), 6)
         self.assertEqual(len(self.orders), 6)
@@ -156,14 +175,15 @@ class CloudImageReceiptTests(unittest.TestCase):
             self.query_status = status
             with self.assertRaisesRegex(visual.CloudImagePaused, '未重新提交'):
                 self.render()
-        for code in ('ICAN_OUTCOME_UNKNOWN', 'IMAGE_POLL_TIMEOUT', 'ICAN_RESULT_DOWNLOAD_FAILED'):
+        for code in ('ICAN_OUTCOME_UNKNOWN', 'IMAGE_POLL_TIMEOUT', 'ICAN_RESULT_DOWNLOAD_FAILED',
+                     'APIZN_OUTCOME_UNKNOWN', 'APIZN_RESULT_DOWNLOAD_FAILED'):
             self.result = {'status': 'FAILED', 'errorCode': code, 'taskId': 'img_0'}
             with self.assertRaisesRegex(visual.CloudImagePaused, '未重新提交'):
                 self.render()
         self.account.user['id'] = 'other-account'
         with self.assertRaisesRegex(visual.CloudImagePaused, '原账号'):
             self.render()
-        self.assertEqual(len(self.queries), 7)
+        self.assertEqual(len(self.queries), 9)
         self.assertEqual(len(self.submits), 1)
         self.assertEqual(len(self.uploads), 2)
 

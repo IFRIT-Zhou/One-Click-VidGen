@@ -33,7 +33,7 @@ def resolve(project, user):
                    provider='pool' if pool else 'custom', method=config.get('method') or 'running',
                    profile_id=parameters.get('image_profile_id'),
                    profile_name=(parameters.get('image_profile_snapshot') or {}).get('name', ''),
-                   resolution=config.get('resolution') or '2k', size=config.get('size') or '2560x1440',
+                   resolution=config.get('resolution') or '2k', size=config.get('size') or '1280x720',
                    ratio=config.get('ratio') or '16:9')
     return config, summary
 

@@ -11,6 +11,7 @@ from typing import Literal
 from fastapi import HTTPException, Request
 from pydantic import Field, model_validator
 from . import codex_bridge as bridge
+from .cloud_image_channel import ICAN_RETIRED, apizn_canvas
 from .image_reference_binding import freeze_numbers, render_numbers, prompt_order
 
 RUNTIME = {}  # (project directory, request id) -> frozen inputs; deliberately not persisted
@@ -85,7 +86,9 @@ def error_detail(exc):
     error_id = uuid.uuid4().hex
     # Do not return provider URLs, bearer tokens or raw upstream exception strings.
     code, message, status = 'IMAGE_PROVIDER_ERROR', '图片服务请求失败，请按错误编号查看服务端日志。', 502
-    if 'CLOUD_LOGIN_REQUIRED' in value or '401' in value or '未登录' in value:
+    if isinstance(exc, ValueError) and str(exc) == ICAN_RETIRED:
+        code, message, status = 'IMAGE_CHANNEL_RETIRED', ICAN_RETIRED, 422
+    elif 'CLOUD_LOGIN_REQUIRED' in value or '401' in value or '未登录' in value:
         code, message, status = 'IMAGE_AUTH_REQUIRED', '当前图片路由需要登录，请登录号池或明确切换到已配置的图像 API。', 401
     elif '429' in value or 'RATE_LIMIT' in value:
         code, message, status = 'IMAGE_RATE_LIMITED', '图片服务限流，请降低并发后重试。', 429
@@ -101,6 +104,7 @@ def effective(record):
     p = record.get('creation_parameters') or {}
     profile = p.get('image_profile_snapshot') or {}
     public = {'route': 'cloud_pool' if p.get('use_cloud_image_pool') else 'api',
+        'image_method': p.get('method', 'running') if p.get('use_cloud_image_pool') else None,
         'configuration_source': 'project_snapshot' if profile else 'project_route/global_api',
         'image_resolution': p.get('image_resolution', '1k'), 'image_size': p.get('size', ''),
         'ratio': record.get('settings', {}).get('ratio', '16:9')}
@@ -155,9 +159,13 @@ def prepare(path, record, item, user):
     if resolution:
         for c in configs: c['resolution'] = resolution
     size = item.image_size or (record.get('creation_parameters') or {}).get('size')
-    if size:
-        for c in configs:
-            if c.get('method') == 'ican': c['size'] = size.replace('×', 'x').lower()
+    for c in configs:
+        if c.get('method') == 'apizn':
+            try:
+                _, c['size'] = apizn_canvas(c.get('ratio'), size.replace('×', 'x').lower() if size else None,
+                                              c.get('resolution'))
+            except ValueError as exc:
+                fail('INVALID_IMAGE_CANVAS', str(exc), 422)
     files = [(p, bridge.file_hash(Path(p))) for p in refs]
     state = target_state(path, record, shot)
     snapshot = bridge.digest({'state': state, 'options': item.model_dump(), 'prompt': prompt, 'files': files, 'configs': configs})
@@ -447,6 +455,16 @@ def register(router):
             updates = data.model_dump(exclude={'revision'}, exclude_unset=True)
             if not updates or any(v is None for v in updates.values()): fail('INVALID_SETTINGS', '只提交要修改的非空配置。', 422)
             if 'image_size' in updates: updates['size'] = updates.pop('image_size').replace('×', 'x').lower()
+            params = {**(record.get('creation_parameters') or {}), **updates}
+            if params.get('use_cloud_image_pool'):
+                if params.get('method') == 'ican':
+                    fail('IMAGE_CHANNEL_RETIRED', ICAN_RETIRED, 422)
+                if params.get('method') == 'apizn':
+                    try:
+                        apizn_canvas(record.get('settings', {}).get('ratio') or '16:9',
+                                    params.get('size'), params.get('image_resolution'))
+                    except ValueError as exc:
+                        fail('INVALID_IMAGE_CANVAS', str(exc), 422)
             backup = 'settings-' + uuid.uuid4().hex
             bridge.studio.save(path / 'codex_bridge_backups' / backup, copy.deepcopy(record))
             record.setdefault('creation_parameters', {}).update(updates)

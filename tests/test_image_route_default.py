@@ -29,6 +29,15 @@ class DefaultPreferenceTests(unittest.TestCase):
     def test_defaults_to_asking_per_project(self):
         self.assertEqual(self.client.get('/api/image-route-default').json(), {'mode': 'ask', 'selection': None})
 
+    def test_retired_default_requires_new_choice_and_apizn_rejects_hd(self):
+        with patch.object(defaults, '_all', return_value={'7': {'mode':'default', 'selection':{'channel':'ican'}}}):
+            self.assertEqual(defaults.read(7), {'mode': 'ask', 'selection': None})
+        for selection in ({'channel':'ican'}, {'channel':'apizn','image_resolution':'2k'}):
+            response = self.client.put('/api/image-route-default', json={'mode':'default','selection':selection})
+            self.assertEqual(response.status_code, 422)
+        response = self.client.put('/api/image-route-default', json={'mode':'default','selection':{'channel':'apizn'}})
+        self.assertEqual(response.json()['selection']['image_resolution'], '1k')
+
     def test_saved_per_user_and_validated(self):
         r = self.client.put('/api/image-route-default', json={'mode': 'default'})
         self.assertEqual(r.status_code, 400)
@@ -64,6 +73,8 @@ class RouteStatusAndApplyTests(unittest.TestCase):
         self.assertTrue(self.status(self.record(use_cloud_image_pool=True))['chosen'])
         self.assertTrue(self.status(self.record(image_profile_snapshot={'id': 'x'}))['chosen'])
         self.assertTrue(self.status(self.record(), provider_error=False)['chosen'])
+        retired = self.status(self.record(use_cloud_image_pool=True, method='ican'))
+        self.assertTrue(retired['chosen'] and retired['retired'])
 
     def apply(self, from_default):
         with ExitStack() as stack:

@@ -8,7 +8,8 @@ from typing import Any, Literal
 from unittest.mock import Mock
 
 from fastapi import HTTPException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+from backend.app.cloud_image_channel import ImageMethod, DEFAULT_IMAGE_SIZE, apizn_canvas
 
 
 class PresetRoutesTests(unittest.TestCase):
@@ -22,7 +23,9 @@ class PresetRoutesTests(unittest.TestCase):
                 node.decorator_list = []
         self.output = Mock()
         self.scope = dict(BaseModel=BaseModel, Field=Field, field_validator=field_validator,
-                          Any=Any, Literal=Literal, DEFAULT_QWEN_VOICE='Elias',
+                          model_validator=model_validator, ImageMethod=ImageMethod,
+                          DEFAULT_IMAGE_SIZE=DEFAULT_IMAGE_SIZE, apizn_canvas=apizn_canvas,
+                          Any=Any, Literal=Literal, DEFAULT_QWEN_VOICE='Elias', default_voice_id=lambda:'voice_05.wav',
                           ImageSize=str, BgmTrackRequest=BaseModel, Request=object,
                           HTTPException=HTTPException, json=json, time=time,
                           require_user=lambda r: {'id':1}, normalize_project_name=lambda n:n,

@@ -1,7 +1,7 @@
 <script setup>
-import IcanChannelHint from './IcanChannelHint.vue'
+import CloudImageChannel from './CloudImageChannel.vue'
 import CloudImageQuality from './CloudImageQuality.vue'
-import { imageChoice } from '../icanImageSizes'
+import { cloudImageSummary } from '../cloudImageSizes'
 import { computed, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
 import { taskImagePoolEnabled } from '../taskImagePool'
@@ -16,9 +16,7 @@ function toggleTaskPool(event) {
 const profiles = ref([])
 const message = ref('')
 const selected = computed(() => profiles.value.find(item => item.id === props.form.image_profile_id) || null)
-const cloudSummary = computed(() => props.form.method === 'ican'
- ? `ICAN · GPT Image 2.5 · ${imageChoice(props.form.size).quality}`
- : `稳定版 · ${(props.form.image_resolution || '2k').toUpperCase()}`)
+const cloudSummary = computed(() => cloudImageSummary(props.form))
 const resolutions = computed(() => selected.value?.resolutions || ['1k','2k','4k'])
 
 async function load(){try{profiles.value=(await api.imageProfiles()).profiles||[];if(!profiles.value.some(x=>x.id===props.form.image_profile_id))props.form.image_profile_id=profiles.value.find(x=>x.configured)?.id||'';syncResolution()}catch(e){message.value=e.message}}
@@ -30,7 +28,7 @@ onMounted(load)
 <template>
  <section class="image-profile-selector">
   <div class="profile-head"><div><strong>本任务图像模型</strong><small>{{poolEnabled?'选择本任务的云端图片渠道':'使用已配置的个人 API；仅影响本任务出图。'}}</small></div><label class="task-pool-toggle" :title="authenticated?'仅切换本任务图像渠道':'请先登录云端账户'"><span>使用集群</span><input type="checkbox" role="switch" :checked="poolEnabled" :disabled="!authenticated" @change="toggleTaskPool" /></label></div>
-  <div v-if="poolEnabled" class="cloud-profile-settings"><strong class="cloud-profile-summary">{{cloudSummary}}</strong><label class="stack"><span>图片生成渠道</span><IcanChannelHint :active="form.method === 'ican'"><select v-model="form.method"><option value="running">稳定版</option><option value="ican">ICAN · GPT Image 2.5</option></select></IcanChannelHint></label><CloudImageQuality :form="form" compact /></div>
+  <div v-if="poolEnabled" class="cloud-profile-settings"><strong class="cloud-profile-summary">{{cloudSummary}}</strong><label class="stack"><span>图片生成渠道</span><CloudImageChannel v-model="form.method" /></label><CloudImageQuality :form="form" compact /></div>
   <template v-if="!poolEnabled">
    <div class="profile-select-row">
     <label><span>模型配置</span><select v-model="form.image_profile_id" :disabled="!profiles.length"><option value="">{{profiles.length?'请选择':'尚未配置'}}</option><option v-for="p in profiles" :key="p.id" :value="p.id" :disabled="!p.configured">{{p.name}} · {{p.model_id}}{{p.configured?'':'（缺少 Key）'}}</option></select></label>

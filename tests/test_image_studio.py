@@ -9,6 +9,38 @@ from backend.app import image_studio as studio
 
 
 class ImageStudioTests(unittest.TestCase):
+    def test_legacy_ican_query_only_and_no_automatic_resubmit(self):
+        client = MagicMock()
+        client.image_pool_runtime.return_value = dict(base_url='https://pool.invalid/api/v1',
+            access_token='test', refresh_token='test-refresh')
+        with tempfile.TemporaryDirectory() as directory, patch.object(studio, 'ROOT', Path(directory)), \
+                patch('backend.app.cloud_client.cloud_client_for', return_value=client), \
+                patch.object(studio, 'enqueue') as enqueue:
+            path = studio.folder(1, 'abcdef')
+            path.mkdir(parents=True)
+            record = dict(id='abcdef', provider='pool', method='ican', size='2560x1440', ratio='16:9',
+                          status='paused', prompt='原提示词', resolution='2560x1440', references=['old.png'])
+            studio.save(path, record)
+            with self.assertRaises(studio.HTTPException) as denied:
+                studio.resume_existing(1, 'abcdef')
+            self.assertEqual(denied.exception.status_code, 409)
+            enqueue.assert_not_called()
+            client.image_pool_runtime.assert_not_called()
+            studio.save(path, dict(record, remote_task_id='original-order'))
+            studio.resume_existing(1, 'abcdef')
+            args = enqueue.call_args.args
+            self.assertEqual(args[3]['method'], 'ican')
+            self.assertEqual(args[3]['size'], '2560x1440')
+            query = MagicMock()
+            query.json.return_value = {'status':'FAILED', 'errorCode':'ICAN_OUTCOME_UNKNOWN'}
+            with patch('module4_video_render._request_with_cloud_refresh', return_value=query) as transport:
+                studio.execute(*args)
+            self.assertEqual(transport.call_count, 1)
+            self.assertEqual(transport.call_args.args[2], 'https://pool.invalid/api/v1/image-pool/query')
+            self.assertEqual(transport.call_args.kwargs['json'], {'taskId':'original-order'})
+            self.assertIn('ICAN_OUTCOME_UNKNOWN', args[2]['message'])
+            self.assertNotIn('None', args[2]['message'])
+
     def test_remote_queue_timeout_remains_recoverable_without_resubmission(self):
         with patch.object(studio.image_control,'wait',side_effect=studio.image_control.ImageWaitTimeout('300 秒等待超时')):
             session,record=self.run_case(results=[{'taskId':'remote1'},{'status':'QUEUED'}])

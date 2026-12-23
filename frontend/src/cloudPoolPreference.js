@@ -2,13 +2,13 @@ const STORAGE_KEY = 'ocv.cloud_pool.enabled.v1'
 const CHANNEL_KEY = 'ocv.cloud_pool.method.v1'
 
 export function readCloudChannelPreference(storage) {
-  // An explicit choice always wins; older installations have no channel key.
-  try { return (storage ?? globalThis.localStorage)?.getItem(CHANNEL_KEY) === 'running' ? 'running' : 'ican' }
-  catch { return 'ican' }
+  // Only an explicit choice of the new provider may opt a new task into it.
+  try { return (storage ?? globalThis.localStorage)?.getItem(CHANNEL_KEY) === 'apizn' ? 'apizn' : 'running' }
+  catch { return 'running' }
 }
 
 export function saveCloudChannelPreference(method, storage) {
-  if (!['running', 'ican'].includes(method)) return
+  if (!['running', 'apizn'].includes(method)) return
   try { (storage ?? globalThis.localStorage)?.setItem(CHANNEL_KEY, method) }
   catch { /* optional browser storage */ }
 }

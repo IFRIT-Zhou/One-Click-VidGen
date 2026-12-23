@@ -1043,7 +1043,7 @@ class McpAdapterTests(unittest.TestCase):
             self.new_adapter(read_only=True).prepare(op, args, 'readonly_cannot_stop')
 
     def test_layer_cloud_operations_require_separate_upload_and_generation_consent(self):
-        common = {'project_id': 'a'*32, 'pack_id': 'c'*32}
+        common = {'project_id': 'a'*32, 'pack_id': 'c'*32, 'method': 'apizn'}
         no_gen = Adapter('http://127.0.0.1:8010', self.folder / 'nogeneration',
                          transport_factory=lambda: self.backend, allow_generation=False)
         for op, body, flag in [
@@ -1051,7 +1051,8 @@ class McpAdapterTests(unittest.TestCase):
             ('ocv_image_studio_layer_plate_refine', dict(common), 'confirm_plate_upload'),
         ]:
             with self.subTest(op=op):
-                for invalid in (body, {**body, flag: False}):
+                legacy = {k: v for k, v in body.items() if k != 'method'}
+                for invalid in (body, {**body, flag: False}, {**legacy, flag: True}):
                     with self.assertRaisesRegex(ValueError, '契约'):
                         self.prep(op, {'body': invalid}, op + '_no_consent')
                 args = {'body': {**body, flag: True}}

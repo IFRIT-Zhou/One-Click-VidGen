@@ -2,7 +2,7 @@
 
 The orchestration layer owns consent and the per-shot attempt budget (including
 failed attempts). This module resolves bound assets, crops their original pixels,
-and enqueues exactly one inspectable ICAN Image 2.5 studio job per call.
+and enqueues exactly one inspectable studio job on the project image route per call.
 """
 from __future__ import annotations
 
@@ -394,6 +394,12 @@ def generate_asset(user_id: int, prompt: str, reference_paths, output_dir: Path,
     config, client = dict(image_config), None
     if fingerprint(config) != image_route.get('key'):
         raise MaterialError('图像渠道配置与确认内容不一致；未提交')
+    if mode == 'matte' and config.get('cloud_pool') == '1' and config.get('method') == 'apizn':
+        # The isolated crop below is square, even for portrait projects. Keep the
+        # same channel and 1K tier, and pin recovery to the actual mask canvas.
+        config.update(size='1024x1024', ratio='1:1')
+        image_route = dict(image_route, size=config['size'], ratio=config['ratio'], key=fingerprint(config),
+                           label='智纽号池 · GPT Image 2.5 · 1K · 1024x1024')
     identity = uuid.uuid4().hex
     path = studio.folder(user_id, identity)
     path.mkdir(parents=True, exist_ok=False)
@@ -401,7 +407,7 @@ def generate_asset(user_id: int, prompt: str, reference_paths, output_dir: Path,
                   prompt=actual_prompt, provider=image_route['provider'], method=image_route['method'],
                   size=image_route['size'], ratio=image_route['ratio'],
                   profile_id=image_route.get('profile_id'), profile_name=image_route.get('profile_name',''),
-                  resolution=(image_route['size'] if image_route['provider']=='pool' and image_route['method']=='ican' else image_route['resolution']),
+                  resolution=(image_route['size'] if image_route['provider']=='pool' and image_route['method']=='apizn' else image_route['resolution']),
                   image_route=image_route, references=[],
                   vibe_material=dict(mode=mode, protected_evidence=bool(protected_evidence), requires_review=True))
     try:

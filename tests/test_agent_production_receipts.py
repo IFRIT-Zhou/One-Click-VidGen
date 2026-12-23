@@ -125,6 +125,10 @@ class ProductionReceiptTests(unittest.TestCase):
         image, video_item = self.read()['recent']['items']
         self.assertEqual(image['status'], 'completed')
         self.assertIn('积分明细', image['cost'])
+        self.assertIn('ICAN', image['channel'])
+        (picture / 'record.json').write_text(json.dumps(dict(id=self.image, status='completed',
+                provider='pool', method='apizn')))
+        self.assertIn('智纽', self.read()['recent']['items'][0]['channel'])
         self.assertEqual(video_item['status'], 'unverified')
         (clip / 'clip.mp4').write_bytes(b'fixture')
         item = self.read()['recent']['items'][1]

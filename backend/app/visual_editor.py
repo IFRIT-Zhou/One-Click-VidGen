@@ -1615,7 +1615,7 @@ class VisualEditor:
                         "query_url": f"{base_url}/image-pool/query",
                         "upload_url": f"{base_url}/image-pool/media/upload",
                         "account_url": f"{base_url}/image-pool/account-status",
-                        "resolution": (job.request or {}).get("image_resolution") or "1k",
+                        "resolution": resolution or (job.request or {}).get("image_resolution") or "1k",
                         "ratio": "9:16" if (job.request or {}).get("video_orientation") == "portrait" else "16:9",
                         "api_key": runtime["access_token"],
                         "refresh_token": runtime["refresh_token"],
@@ -1624,7 +1624,7 @@ class VisualEditor:
                         "cloud_base_url": base_url,
                         "account_label": "云端号池",
                         "cloud_pool": "1",
-                    }, (job.request or {}).get("method", "running"), (job.request or {}).get("size", "2560x1440"))]
+                    }, (job.request or {}).get("method", "running"), (job.request or {}).get("size"))]
                     self._log(job, f"{macro_id} 使用云端图像号池重绘，费用由账户积分结算。")
                 else:
                     image_snapshot = (job.request or {}).get("image_profile_snapshot")
@@ -1639,7 +1639,7 @@ class VisualEditor:
                 # the normal pipeline environment, so complete that project-level
                 # field here instead of indexing a missing ``ratio`` downstream.
                 provider_configs = [
-                    {**config, 'ratio': target_ratio}
+                    {**config, 'ratio': config['ratio'] if config.get('method') == 'apizn' else target_ratio}
                     for config in provider_configs
                 ]
                 if resolution:

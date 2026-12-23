@@ -17,6 +17,7 @@ from .auth import require_user
 
 class PackInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    method: Literal['apizn'] = Field(description='明确选择智纽号池（1K）并取得该渠道的素材外发与费用授权。')
     project_id: str = Field(pattern=r'^[a-f0-9]{32}$')
     pack_id: str = Field(pattern=r'^[a-f0-9]{32}$')
 
@@ -121,7 +122,7 @@ def submit(data, request):
     prompt = MATTE_PROMPT.format(data.subject.strip()) if matte else build_plate_prompt(data.preserve_background)
     # This operation promises OCV Image 2.5; never silently switch to another
     # provider or use the calling assistant's own image-generation account.
-    req = studio.ImageRequest(prompt=prompt, provider='pool', method='ican',
+    req = studio.ImageRequest(prompt=prompt, provider='pool', method=data.method,
                               size='1024x1024', ratio='1:1', resolution='1k')
     path = None
     record = None
@@ -153,5 +154,5 @@ def submit(data, request):
             record.update(status='failed', message=str(exc))
             studio.save(path, record)
         if getattr(exc, 'code', '') == 'CLOUD_LOGIN_REQUIRED':
-            raise HTTPException(401, '[CLOUD_LOGIN_REQUIRED] 请登录 OCV 后再使用 ICAN Image 2.5') from exc
+            raise HTTPException(401, '[CLOUD_LOGIN_REQUIRED] 请登录 OCV 后再使用智纽 Image 2.5') from exc
         raise HTTPException(400, str(exc)) from exc

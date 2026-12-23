@@ -1,9 +1,124 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
+import vm from "node:vm";
 
 const html = fs.readFileSync(new URL("../studio/index.html", import.meta.url), "utf8");
 const javascript = fs.readFileSync(new URL("../assets/studio.js", import.meta.url), "utf8");
+
+function studioImageHarness() {
+  const methods = html.match(/<select id="image-method"[^>]*>(.*?)<\/select>/)[1];
+  const values = [...methods.matchAll(/option value="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(values, ["running", "apizn"]);
+  const method = {
+    value: values[0], add(option) { this.retired = option; option.remove = () => delete this.retired; },
+    querySelector() { return this.retired; }, addEventListener(_, fn) { this.change = fn; },
+  };
+  const controls = {
+    "#image-method": method, "#aspect-ratio": {value: "16:9", addEventListener() {}},
+    "#image-resolution": {value: "1k", addEventListener() {}, replaceChildren(...options) { this.options = options; this.value = options[0].value; }},
+    "#image-channel-hint": {}, "#job-message": {},
+  };
+  const calls = [], confirmations = [];
+  const env = vm.createContext({
+    state: {session: {user: {id: "test"}}, selectedVoice: {type: "preset", id: "sample"}, storyboard: [{}], referenceImages: []},
+    element: id => controls[id] || {value: ""}, videoEpoch: 1, Option: class {constructor(_, value) { this.value = value; }},
+    invalidateStudioResults() {}, updateSubmit() {}, scheduleStudioDraft() {}, renderReferenceImages() {},
+    message(node, text) { node.textContent = text; }, errorText: e => e.message, unwrap: x => x,
+    window: {confirm: notice => { confirmations.push(notice); return true; }},
+    api: async (path, {body}) => { calls.push([path, JSON.parse(body)]); return {provider: "apizn", credits: "0.12"}; },
+  });
+  vm.runInContext(javascript.slice(javascript.indexOf("  const apiznVideoSizes"), javascript.indexOf("  function videoStepLabel")), env);
+  vm.runInContext(javascript.slice(javascript.indexOf("  async function uploadReferenceImages("), javascript.indexOf("  function updateStoryboardButton()")), env);
+  return {env, controls, calls, confirmations, method};
+}
+
+test("studio keeps RunningHub first and sends all four 1K canvases to the selected pool", () => {
+  const {env, controls} = studioImageHarness();
+  const payload = () => JSON.parse(JSON.stringify(env.imageChannelPayload()));
+  assert.deepEqual(payload(), {method: "running", aspectRatio: "16:9", resolution: "1k"});
+  assert.equal(env.videoJobPayload().video.size, undefined);
+  for (const [ratio, size] of Object.entries({"16:9":"1280x720", "9:16":"720x1280", "1:1":"1024x1024", "2:1":"1152x576"})) {
+    controls["#aspect-ratio"].value = ratio;
+    env.restoreImageChannel("apizn", "4k");
+    assert.deepEqual(payload(), {method: "apizn", provider: "apizn", size});
+    const {method, aspect_ratio, resolution, size: videoSize} = env.videoJobPayload().video;
+    assert.deepEqual([method, aspect_ratio, resolution, videoSize], ["apizn", ratio, "1k", size]);
+  }
+});
+
+test("retired and unknown image methods never fall back; switching removes old references", async () => {
+  const {env, calls, confirmations, method} = studioImageHarness();
+  env.state.referenceImages.push({downloadUrl: "/old"});
+  env.restoreImageChannel("ican", "2.5k");
+  assert.ok(method.retired.disabled);
+  for (const value of ["ican", "unknown"]) {
+    method.value = value;
+    assert.throws(() => env.videoJobPayload(), /已停用/);
+    assert.equal(await env.confirmImageGeneration("?", "#job-message"), false);
+  }
+  method.value = "apizn";
+  assert.equal(await env.confirmImageGeneration("?", "#job-message"), false);
+  assert.deepEqual([calls.length, confirmations.length], [0, 0]);
+  method.change();
+  assert.equal(method.retired, undefined);
+  assert.equal(env.state.referenceImages.length, 0);
+});
+
+test("studio uploads only to the chosen provider and rejects mismatched reference receipts", async () => {
+  const {env, method, controls, calls} = studioImageHarness();
+  env.FormData = class { append() {} };
+  const upload = () => env.uploadReferenceImages({currentTarget: {files: [{name: "sample.png"}]}});
+  env.api = async path => { calls.push(path); return {provider: "apizn", download_url: "/media/1"}; };
+  env.restoreImageChannel("ican");
+  await upload();
+  assert.equal(calls.length, 0);
+  method.value = "apizn"; method.change();
+  await upload();
+  assert.equal(env.state.referenceImages[0].provider, "apizn");
+  method.value = "running"; method.change();
+  await upload();
+  assert.deepEqual(calls, ["/image-pool/media/upload?provider=apizn", "/image-pool/media/upload?provider=runninghub"]);
+  assert.equal(env.state.referenceImages.length, 0);
+  assert.match(controls["#job-message"].textContent, /不匹配/);
+});
+
+test("studio quotes APIZN without sending content and refuses missing or mismatched prices", async () => {
+  const {env, calls, confirmations} = studioImageHarness();
+  env.restoreImageChannel("apizn", "1k");
+  env.state.referenceImages.push({provider: "apizn", downloadUrl: "/private"});
+  const confirm = () => env.confirmImageGeneration("?", "#job-message");
+  assert.equal(await confirm(), true);
+  assert.deepEqual(calls, [["/image-pool/quote", {method: "apizn", provider: "apizn", size: "1280x720", prompt: "quote"}]]);
+  assert.match(confirmations[0], /智纽.*0\.12/);
+  for (const invalid of [{provider: "runninghub", credits: 1}, {provider: "apizn"}, null]) {
+    env.api = async () => invalid;
+    assert.equal(await confirm(), false);
+  }
+  env.api = async () => { env.restoreImageChannel("running"); return {provider: "apizn", credits: 1}; };
+  assert.equal(await confirm(), false);
+  assert.equal(confirmations.length, 1);
+});
+
+test("one-click submission stops if the quoted channel or references change during planning", async () => {
+  for (const change of ["channel", "references"]) {
+    const {env, controls, calls} = studioImageHarness();
+    controls["#video-job-message"] = {};
+    env.state.storyboard = [];
+    Object.assign(env, {
+      requireGenerationLogin: () => true, clearMessage() {}, updateVideoJobButton() {}, updateStoryboardButton() {},
+      async generateStoryboard() {
+        if (change === "channel") env.restoreImageChannel("apizn", "1k");
+        else env.state.referenceImages.push({downloadUrl: "/late"});
+        return true;
+      },
+    });
+    vm.runInContext(javascript.slice(javascript.indexOf("  async function createVideoJob()"), javascript.indexOf("  async function getVideoJob(")), env);
+    await env.createVideoJob();
+    assert.match(controls["#video-job-message"].textContent, /请重新确认/);
+    assert.equal(calls.length, 0);
+  }
+});
 
 test("studio script only references existing, unique DOM ids", () => {
   const declared = [...html.matchAll(/id="([^"]+)"/g)].map((match) => match[1]);

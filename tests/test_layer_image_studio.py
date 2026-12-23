@@ -23,7 +23,7 @@ class StudioLayersTests(TestCase):
         self.rgba.save(self.source)
         self.bounds = layer._square_reference(self.source,self.folder/'ref.png')
         self.meta = {'content_box':self.bounds}
-        self.ids = dict(project_id='1'*32,pack_id='2'*32)
+        self.ids = dict(method='apizn',project_id='1'*32,pack_id='2'*32)
 
     def test_crop_only_reference_and_model_alpha_not_model_color(self):
         self.assertEqual(self.bounds,[0,256,1024,768])
@@ -83,30 +83,30 @@ class StudioLayersTests(TestCase):
             self.assertIn(phrase, prompt)
         self.assertIn('无缝底板', layer.build_plate_prompt(args.preserve_background, seamless=True))
 
-    def test_submit_snapshots_only_owned_layer_and_pins_ocv_ican(self):
+    def test_submit_snapshots_only_owned_layer_and_pins_ocv_apizn(self):
         args=layer.MatteInput(**self.ids,asset_id='layer_01',subject='肝脏',confirm_reference_upload=True)
         with patch('backend.app.image_layer_packs.owned_project',return_value=self.folder) as owner, \
                 patch('backend.app.image_layer_packs.pack_asset_path',return_value=self.source) as resolve, \
                 patch.object(layer,'require_user',return_value={'id':42}), patch.object(studio,'ROOT',self.folder/'studio'), \
-                patch.object(studio,'config_for',return_value=({'method':'ican'},None)) as config, patch.object(studio,'enqueue') as queue:
+                patch.object(studio,'config_for',return_value=({'method':'apizn'},None)) as config, patch.object(studio,'enqueue') as queue:
             record=layer.submit(args,object())
             owner.assert_called_once()
             resolve.assert_called_once_with(self.folder,args.pack_id,'layer_01')
             request=config.call_args.args[1]
-            self.assertEqual((request.provider,request.method,request.size),('pool','ican','1024x1024'))
+            self.assertEqual((request.provider,request.method,request.size),('pool','apizn','1024x1024'))
             self.assertTrue(record['layer_matte']['requires_review'])
             self.assertEqual(record['references'],['ref_1.png'])
             self.assertNotIn('source.png',record['references'])
             self.assertTrue((queue.call_args.args[1]/'source.png').is_file())
 
-    def test_native_queue_worker_uses_ican_and_saves_original_size_rgba(self):
+    def test_native_queue_worker_uses_apizn_and_saves_original_size_rgba(self):
         model=Image.new('RGB',(256,256),'black')
         ImageDraw.Draw(model).rectangle((0,64,127,191),fill='white')
         buffer=io.BytesIO()
         model.save(buffer,format='PNG')
         record=dict(id='a'*32,prompt='输出蒙版',ratio='1:1',resolution='1024x1024',references=['ref.png'],
                     layer_matte=self.meta)
-        config=dict(cloud_pool='1',method='ican',size='1024x1024',api_key='mock',endpoint='https://example.invalid/g',
+        config=dict(cloud_pool='1',method='apizn',size='1024x1024',api_key='mock',endpoint='https://example.invalid/g',
                     query_url='https://example.invalid/q',upload_url='https://example.invalid/u')
         session=MagicMock()
         session.__enter__.return_value=session
@@ -121,7 +121,7 @@ class StudioLayersTests(TestCase):
         self.assertEqual(record['status'],'completed',record.get('message'))
         self.assertEqual(session.request.call_count,4)
         payload=session.request.call_args_list[1].kwargs['json']
-        self.assertEqual((payload['model'],payload['method'],payload['imageUrls']),('gpt-image-2.5','ican',['https://example.invalid/ref']))
+        self.assertEqual((payload['model'],payload['method'],payload['imageUrls']),('gpt-image-2.5','apizn',['https://example.invalid/ref']))
         with Image.open(self.folder/'result.png') as out:
             self.assertEqual(out.mode,'RGBA')
             self.assertEqual(out.getpixel((30,20)),self.rgba.getpixel((30,20)))

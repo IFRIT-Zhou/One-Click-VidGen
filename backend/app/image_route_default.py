@@ -12,9 +12,10 @@ import threading
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .auth import require_user
+from .cloud_image_channel import DEFAULT_IMAGE_SIZE, apizn_canvas
 
 router = APIRouter(prefix='/api/image-route-default')
 PATH = Path(__file__).resolve().parents[2] / 'workspace' / 'settings' / 'image_route_default.json'
@@ -23,10 +24,18 @@ _lock = threading.Lock()
 
 class Selection(BaseModel):
     model_config = ConfigDict(extra='ignore')
-    channel: Literal['ican', 'running', 'personal']
+    channel: Literal['apizn', 'running', 'personal']
     image_profile_id: str = Field(default='', max_length=100)
     image_resolution: Literal['1k', '2k', '4k'] = '2k'
-    size: str = Field(default='2560x1440', pattern=r'^\d{3,5}x\d{3,5}$')
+    size: str = Field(default=DEFAULT_IMAGE_SIZE, pattern=r'^\d{3,5}x\d{3,5}$')
+
+    @model_validator(mode='after')
+    def check_image_canvas(self):
+        if self.channel == 'apizn':
+            apizn_canvas('16:9', self.size,
+                         self.image_resolution if 'image_resolution' in self.model_fields_set else None)
+            self.image_resolution = '1k'
+        return self
 
 
 class Preference(BaseModel):

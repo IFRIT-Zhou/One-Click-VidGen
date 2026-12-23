@@ -371,6 +371,9 @@ def video_job_quote(request_json: dict[str, Any]) -> dict[str, Any]:
     if video.get("method") == "ican":
         from .ican_images import price_quote
         images = scene_count * Decimal(price_quote("gpt-image-2.5", video["size"])["credits"])
+    elif video.get("method") == "apizn":
+        from .apizn_images import price_quote, MODEL
+        images = scene_count * Decimal(price_quote(MODEL, video["size"])["credits"])
     else:
         images = scene_count * image_pool_reserve_credits()
     breakdown = {
@@ -513,6 +516,9 @@ def create_video_job(
             )
         return existing, False
 
+    if request_json["video"].get("method") == "ican":
+        from .ican_images import retired
+        retired()
     quota = db.scalar(select(QuotaPolicy).where(
         QuotaPolicy.user_id == user.id,
     ).with_for_update())
@@ -526,7 +532,7 @@ def create_video_job(
         raise ServiceError("VIDEO_QUEUE_LIMIT", "视频任务队列已达上限", 429)
 
     quote = video_job_quote(request_json)
-    if request_json["video"].get("method") in (None, "running", "runninghub", "ican"):
+    if request_json["video"].get("method") in (None, "running", "runninghub", "apizn"):
         request_json = {**request_json, "image_billing_credits": str(
             quote["breakdown"]["images"] / int(request_json["video"]["scene_count"]))}
     job = VideoJob(

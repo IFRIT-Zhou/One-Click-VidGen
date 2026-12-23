@@ -2,13 +2,13 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api, requestJSON } from './api'
 import { chooseDiagnosticMode } from './diagnosticConsent'
 import { clusterTtsQueueNotice, ttsEditorFailure } from './ttsEditorState.js'
-import { taskImagePoolEnabled } from './taskImagePool'
+import { taskImagePoolPreference } from './taskImagePool'
 import { guidedServiceParameters, guidedServiceRoutes } from './guidedServiceRoutes.js'
 import { visualPresentation, hydrateVideoPresentation } from './videoPresentation'
 import { normalizeDynamicTextMode } from './dynamicTextMode'
 import { planningPreferences } from './shotPlanningLimit'
 import { readCloudPoolPreference, saveCloudPoolPreference, readCloudChannelPreference, workspaceParameters } from './cloudPoolPreference'
-import { imageChoice, imageSize } from './icanImageSizes'
+import { videoImageFields } from './cloudImageSizes'
 import { qwenVoice, qwenVoiceGroups, qwenVoiceWarning, qwenCostNote } from './qwenVoices.js'
 
 // Shared task state: each mounted workspace owns one polling lifecycle.
@@ -519,7 +519,7 @@ const form = reactive({
   task_image_pool: null,
   language_route: null,
   method: readCloudChannelPreference(),
-  size: '2560x1440',
+  size: '1280x720',
   image_profile_id: '',
   image_resolution: '2k',
   video_render_variant: 'both',
@@ -2432,11 +2432,13 @@ async function saveCurrentParameterPreset() {
   parameterPresetMessage.value = ''
   try {
     const { auto_analyze_reference_images: _localPreference, ...presetParameters } = form
+    const routes = guidedServiceRoutes(form)
     const payload = await api.saveParameterPreset({
       name,
       parameters: {
         ...presetParameters,
-        ...guidedServiceRoutes(form),
+        ...routes,
+        ...videoImageFields(form, routes.use_cloud_image_pool),
         manual_script: String(form.script || ''),
         tts_engine: ttsEngine.value,
       },
@@ -4810,12 +4812,18 @@ function removeReferenceImage(index) {
   protagonistReferenceImageError.value = ''
 }
 
-function generationRequestPayload() {
+function generationRequestPayload({audioOnly = false} = {}) {
   const resolvedCloudVoice = effectiveCloudVoice.value
+  const requestedPool = taskImagePoolPreference(form)
+  const usePool = !audioOnly && requestedPool && cloudSession.value.authenticated
+  if (!audioOnly && requestedPool && !usePool && ['apizn', 'ican'].includes(form.method)) {
+    throw new Error('请先登录云端账户或手动切换图片渠道，未自动改用个人 API。')
+  }
   const payload = {
     ...form,
     ...(form.dynamic_video ? planningPreferences(form) : {}),
-    use_cloud_image_pool: taskImagePoolEnabled(form, cloudSession.value.authenticated),
+    use_cloud_image_pool: usePool,
+    ...videoImageFields(form, usePool),
     language_route: form.language_route || (form.use_cloud_image_pool ? 'cloud' : 'personal'),
     tts_engine: ttsEngine.value,
     tts_emotion: form.tts_emotion || null,
@@ -4846,8 +4854,9 @@ function generationRequestPayload() {
 }
 
 function guidedVisualParameters() {
+  const routes = guidedServiceParameters(form, cloudSession.value.authenticated)
   return {
-    ...guidedServiceParameters(form, cloudSession.value.authenticated),
+    ...routes,
     ...(form.dynamic_video ? planningPreferences(form) : {}),
     video_orientation: form.video_orientation,
     content_mode: form.content_mode,
@@ -4864,6 +4873,7 @@ function guidedVisualParameters() {
     size: form.size,
     image_profile_id: form.image_profile_id,
     image_resolution: form.image_resolution,
+    ...videoImageFields(form, routes.use_cloud_image_pool),
     visual_prompt_mode: form.visual_prompt_mode,
     visual_pacing_preset: form.visual_pacing_preset,
     visual_min_duration: form.visual_min_duration,
@@ -5228,7 +5238,7 @@ async function submitModule1() {
   submittingModule1.value = true
   try {
     module1Job.value = await api.createJob({
-      ...generationRequestPayload(),
+      ...generationRequestPayload({audioOnly:true}),
       tts_engine: ttsEngine.value,
       module1_only: true,
       skip_tts: false,
@@ -5489,7 +5499,7 @@ async function retryTts() {
   stepAudioCurrentTime.value = 0
   retryingTts.value = true
   try {
-    const requestPayload = generationRequestPayload()
+    const requestPayload = generationRequestPayload({audioOnly:true})
     const ttsParameters = {
       tts_voice_id: requestPayload.tts_voice_id,
       drama3_reference_text: requestPayload.drama3_reference_text,
@@ -5693,12 +5703,6 @@ watch(() => form.auto_analyze_reference_images, (enabled) => {
 
 watch(() => form.use_cloud_image_pool, (enabled) => {
   saveCloudPoolPreference(enabled)
-}, { flush: 'sync' })
-
-watch(() => form.video_orientation, (orientation) => {
-  if (form.use_cloud_image_pool && form.method === 'ican') {
-    form.size = imageSize(orientation === 'portrait' ? '9:16' : '16:9', imageChoice(form.size).quality)
-  }
 }, { flush: 'sync' })
 
 watch(() => form.image_profile_id, () => {

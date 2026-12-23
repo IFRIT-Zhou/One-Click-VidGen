@@ -4,7 +4,7 @@ import {requestJSON, api} from '../api'
 import { ensureH3Terms } from '../h3Terms'
 import {sceneReferenceReadiness} from '../sceneReferenceReadiness'
 import {visualPlaybackRange,previewRate} from '../motionTimeline'
-import { ICAN_SIZES, imageSize, imageChoice, imageQualityLabel, imageQualityHint } from '../icanImageSizes'
+import { APIZN_SIZES, imageQualityLabel, imageQualityHint } from '../cloudImageSizes'
 import ParameterReview from './ParameterReview.vue'
 import VideoShotNavigator from './VideoShotNavigator.vue'
 import ShotVideoOptions from './ShotVideoOptions.vue'
@@ -454,11 +454,13 @@ const boundary=ref(1),boundaryEditor=ref({open:false,mode:'split'}),sourceAudio=
 const motionAudio=ref(null),previewNarration=ref(true)
 let boundaryStopTimer=null
 const redrawReferenceIds=ref([]),useCurrentReference=ref(false),useSceneReference=ref(true),redrawResolution=ref('')
-const redrawIcan=computed(()=>Boolean(project.value?.creation_parameters?.use_cloud_image_pool)&&project.value?.creation_parameters?.method==='ican')
+const redrawChannel=computed(()=>imageRouteSelection(project.value?.creation_parameters).channel)
+const redrawApizn=computed(()=>redrawChannel.value==='apizn')
 const redrawRatio=computed(()=>project.value?.settings?.ratio||'16:9')
-const redrawQualities=computed(()=>redrawIcan.value?Object.keys(ICAN_SIZES[redrawRatio.value]||{}):['1k','2k','4k'])
-const redrawHint=computed(()=>project.value?.creation_parameters?.use_cloud_image_pool&&redrawResolution.value?imageQualityHint(redrawIcan.value?'ican':'running',redrawRatio.value,redrawResolution.value.toUpperCase()):'')
-watch(redrawIcan,()=>{redrawResolution.value=''})
+const redrawQualities=['1k','2k','4k']
+const redrawHint=computed(()=>redrawApizn.value ? imageQualityHint('apizn',redrawRatio.value,'1K')
+  : redrawChannel.value==='running'&&redrawResolution.value ? imageQualityHint('running',redrawRatio.value,redrawResolution.value.toUpperCase()) : '')
+watch(redrawChannel,()=>{redrawResolution.value=''})
 const imagePromptDrafts=ref({}),submittedImagePrompts=ref({})
 const sceneAssets=computed(()=>project.value?.scene_assets||[])
 const selectedShot=computed(()=>project.value?.shots?.[selected.value]||null)
@@ -642,12 +644,14 @@ watch(()=>project.value?.id,()=>{autoAppliedRoute.value=''})
 async function applyDefaultImageRoute(){
  // A project that never chose an image route uses the user's saved default (接口与服务), if any.
  const status=await call('/'+project.value.id+'/image-route-status')
+ if(status.retired)throw new Error('ICAN 已停用，请先在项目设置中选择新图片渠道。')
  if(status.chosen)return
  const preference=await api.imageRouteDefault().catch(()=>null)
  const chosen=preference?.mode==='default'&&preference.selection
  if(!chosen)return
  const selection={...chosen}
- if(selection.channel==='ican')selection.size=imageSize(project.value.settings?.ratio||'16:9',imageChoice(selection.size)?.quality||'2.5K')
+ if(selection.channel==='ican')throw new Error('原默认渠道 ICAN 已停用，请重新选择图片渠道。')
+ if(selection.channel==='apizn')Object.assign(selection,{size:APIZN_SIZES[project.value.settings?.ratio||'16:9'],image_resolution:'1k'})
  await saveImageRoute({...selection,from_default:true})
  autoAppliedRoute.value=imageRouteLabel(imageRouteSelection(project.value.creation_parameters||{}),project.value.creation_parameters?.image_profile_snapshot)
 }
@@ -796,7 +800,7 @@ async function clearUploadedRedrawReferences(){
  if(!uploadedRedrawReferences.value.length||!confirm(`清空本项目后加的 ${uploadedRedrawReferences.value.length} 张参考图？创建任务时上传的原始素材不会删除。`))return
  await run(async()=>{acceptImageUpdate(await requestJSON(base+'/'+project.value.id+'/redraw-references?revision='+encodeURIComponent(project.value.revision),{method:'DELETE'}));const originals=new Set(projectRedrawReferences.value.map(asset=>asset.id));redrawReferenceIds.value=redrawReferenceIds.value.filter(id=>originals.has(id))})
 }
-async function redrawShot(shot){if(!shot.image_prompt?.trim()){error.value='请先填写图片提示词。';return}await run(async()=>{rememberImagePrompt(shot);await ensureImageRoute();const sceneAsset=isSceneAsset(shot),submittedPrompt=shot.image_prompt;const updated=await call('/'+project.value.id+'/images/'+encodeURIComponent(shot.id)+'/redraw','POST',{revision:project.value.revision,prompt:submittedPrompt,reference_ids:redrawReferenceIds.value,use_current_image:useCurrentReference.value,use_scene_reference:sceneAsset?false:useSceneReference.value,image_resolution:redrawIcan.value?null:redrawResolution.value||null,size:redrawIcan.value&&redrawResolution.value?imageSize(project.value.settings.ratio||'16:9',redrawResolution.value):null});submittedImagePrompts.value[shot.id]=submittedPrompt;acceptImageUpdate(updated);dirty.value=false;sessionStorage.removeItem(draftKey(project.value.id))})}
+async function redrawShot(shot){if(!shot.image_prompt?.trim()){error.value='请先填写图片提示词。';return}await run(async()=>{rememberImagePrompt(shot);await ensureImageRoute();const sceneAsset=isSceneAsset(shot),submittedPrompt=shot.image_prompt;const updated=await call('/'+project.value.id+'/images/'+encodeURIComponent(shot.id)+'/redraw','POST',{revision:project.value.revision,prompt:submittedPrompt,reference_ids:redrawReferenceIds.value,use_current_image:useCurrentReference.value,use_scene_reference:sceneAsset?false:useSceneReference.value,image_resolution:redrawApizn.value?null:redrawResolution.value||null,size:redrawApizn.value?APIZN_SIZES[redrawRatio.value]:null});submittedImagePrompts.value[shot.id]=submittedPrompt;acceptImageUpdate(updated);dirty.value=false;sessionStorage.removeItem(draftKey(project.value.id))})}
 async function replaceShotImage(event,shot){const file=event.target.files?.[0];event.target.value='';if(!file)return;await run(async()=>{const data=new FormData();data.append('revision',String(project.value.revision));data.append('prompt',shot.image_prompt||'');data.append('file',file);acceptImageUpdate(await requestJSON(base+'/'+project.value.id+'/images/'+encodeURIComponent(shot.id)+'/upload',{method:'POST',body:data}),[shot.id]);dirty.value=false;sessionStorage.removeItem(draftKey(project.value.id))})}
 async function undoShot(shot){await run(async()=>{acceptImageUpdate(await call('/'+project.value.id+'/images/'+encodeURIComponent(shot.id)+'/undo','POST',{revision:project.value.revision}),[shot.id]);dirty.value=false})}
 async function resetShotPrompt(shot){await run(async()=>{acceptImageUpdate(await call('/'+project.value.id+'/images/'+encodeURIComponent(shot.id)+'/reset-prompt','POST',{revision:project.value.revision}),[shot.id]);dirty.value=false})}
@@ -1365,7 +1369,7 @@ watch(()=>[props.pendingImageRoute?.projectId,project.value?.id],([pending,id])=
      <p v-if="shot.image_origin==='reference_redraw'||shot.image_origin==='upload'" class="muted">当前图片来自{{shot.image_origin==='upload'?'本地替换':'参考模式重绘'}}；第二个按钮会先识别最终图片，再更新视频提示词。</p>
     </section>
     <section v-if="shotEditingStage" class="storyboard-edit-tools">
-     <div class="storyboard-edit-heading"><div><strong>{{i<0?'修正这张场景图':'修正这张核心分镜图'}}</strong><p class="muted">提示词修改只在点击重绘时提交；核心图重绘最多选择 8 张参考图，编号按下方选中顺序传给图像模型。</p><p v-if="!useCurrentReference&&!redrawReferenceIds.length" class="muted">当前没有选择参考图，本次只按提示词重绘。</p><p v-if="sceneAssetFor(shot)&&useSceneReference" class="muted">场景图自动附在这些参考素材之后，只约束空间布局。</p></div><select v-model="redrawResolution" aria-label="重绘分辨率"><option value="">跟随任务清晰度</option><option v-for="quality in redrawQualities" :key="quality" :value="quality">{{imageQualityLabel(redrawIcan?'ican':'running',redrawRatio,quality.toUpperCase())}}</option></select></div>
+     <div class="storyboard-edit-heading"><div><strong>{{i<0?'修正这张场景图':'修正这张核心分镜图'}}</strong><p class="muted">提示词修改只在点击重绘时提交；核心图重绘最多选择 8 张参考图，编号按下方选中顺序传给图像模型。</p><p v-if="!useCurrentReference&&!redrawReferenceIds.length" class="muted">当前没有选择参考图，本次只按提示词重绘。</p><p v-if="sceneAssetFor(shot)&&useSceneReference" class="muted">场景图自动附在这些参考素材之后，只约束空间布局。</p></div><span v-if="redrawApizn">{{imageQualityLabel('apizn',redrawRatio,'1K')}}</span><span v-else-if="redrawChannel==='ican'">ICAN 已停用，请切换渠道</span><select v-else v-model="redrawResolution" aria-label="重绘分辨率"><option value="">跟随任务清晰度</option><option v-for="quality in redrawQualities" :key="quality" :value="quality">{{imageQualityLabel('running',redrawRatio,quality.toUpperCase())}}</option></select></div>
      <p v-if="redrawHint" class="muted">{{redrawHint}}</p>
      <div class="storyboard-reference-library">
       <div class="reference-library-heading"><div><strong>本次重绘参考图</strong><p class="muted">点击图片选择或取消；绿色卡片会按图号顺序传给图像模型。</p></div><div><label class="file-action">＋ 上传新参考图<input type="file" accept="image/jpeg,image/png,image/webp" multiple :disabled="busy||imageEditRunning" @change="uploadRedrawReferences"></label><button v-if="uploadedRedrawReferences.length" type="button" :disabled="busy||imageEditRunning" @click="clearUploadedRedrawReferences">清空新增图</button></div></div>

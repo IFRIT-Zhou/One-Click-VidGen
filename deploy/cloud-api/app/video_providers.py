@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from . import ican_images
+from . import apizn_images, ican_images
 import json
 from typing import Any
 
@@ -386,8 +386,8 @@ class VideoImageProvider:
             "prompt": prompt.strip(), "aspectRatio": aspect_ratio,
             "resolution": self.resolution, "imageUrls": self.reference_image_urls,
         }
-        if self.method == "ican":
-            request_json = {"provider": "ican", "model": "gpt-image-2.5", "size": self.size,
+        if self.method in {"ican", "apizn"}:
+            request_json = {"provider": self.method, "model": "gpt-image-2.5", "size": self.size,
                             "prompt": prompt.strip(), "imageUrls": self.reference_image_urls}
         request_hash = json_hash(request_json)
         with self._session_factory.begin() as db:
@@ -400,14 +400,17 @@ class VideoImageProvider:
                     raise _conflict()
                 return child.id
             if self.method == "ican":
-                request_json["references"] = ican_images.resolve_references(db, self.user_id, self.reference_image_urls)
+                ican_images.retired()
+            if self.method == "apizn":
+                apizn_images.require_configured()
+                request_json["references"] = apizn_images.resolve_references(db, self.user_id, self.reference_image_urls)
                 request_json["billing"] = {"credits": self.billing_credits or
-                    ican_images.price_quote("gpt-image-2.5", self.size)["credits"]}
+                    apizn_images.price_quote("gpt-image-2.5", self.size)["credits"]}
                 request_json.pop("imageUrls")
-            if self.method != "ican" and self.billing_credits is not None:
+            elif self.billing_credits is not None:
                 request_json["runninghub_fixed_credits"] = str(self.billing_credits)
             child = ImagePoolJob(
-                provider="ican" if self.method == "ican" else "runninghub",
+                provider="apizn" if self.method == "apizn" else "runninghub",
                 id=new_id("img"), user_id=self.user_id, idempotency_key=key,
                 parent_video_job_id=self.job_id,
                 status="queued", request_json=request_json, request_hash=request_hash,
@@ -428,7 +431,7 @@ class VideoImageProvider:
                 return {
                     "status": "completed",
                     "result": {"image_url": child.result_url},
-                    "actual_credits": (float(child.request_json["billing"]["credits"]) if child.provider == "ican"
+                    "actual_credits": (float(child.request_json["billing"]["credits"]) if child.provider in {"ican", "apizn"}
                                        else float(image_pool_actual_credits(child.actual_cost_credits, fixed_credits=child.request_json.get("runninghub_fixed_credits")))),
                 }
             if child.status == "failed":
@@ -447,8 +450,9 @@ class VideoImageProvider:
             ):
                 raise ServiceError("IMAGE_RESULT_NOT_READY", "Image result is not ready", 409)
             slot, result_url = child.account_slot, child.result_url
-            if child.provider == "ican":
-                return iter([ican_images.read_image(result_url)])
+            if child.provider in {"ican", "apizn"}:
+                images = apizn_images if child.provider == "apizn" else ican_images
+                return iter([images.read_image(result_url)])
         chunks, _ = runninghub_image.stream_result(slot=slot, url=result_url)
         return chunks
 

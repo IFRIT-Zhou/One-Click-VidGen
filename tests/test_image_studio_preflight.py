@@ -121,7 +121,7 @@ class ImageStudioPreflightTests(unittest.TestCase):
         for query in [dict(provider='pool', transparent_background=True), dict(profile_id='gone'),
                       dict(profile_id='other', reference_count=1), dict(profile_id='incomplete'),
                       dict(profile_id='rh-test', transparent_background=True),
-                      dict(provider='custom', method='ican'), dict(method='ican', ratio='9:16')]:
+                      dict(provider='custom', method='apizn'), dict(method='apizn', ratio='21:9')]:
             with self.subTest(query=query):
                 self.assertIsNone(self.options(**query)['recommended_route'])
         self.cloud.session_snapshot.return_value['authenticated'] = False
@@ -135,7 +135,7 @@ class ImageStudioPreflightTests(unittest.TestCase):
 
     def test_explicit_selection_wins_without_changing_submission(self):
         for query in [dict(profile_id='other'), dict(provider='custom'),
-                      dict(method='ican'), dict(profile_id='rh-test', rh_model='flare_2_6'),
+                      dict(method='apizn'), dict(profile_id='rh-test', rh_model='flare_2_6'),
                       dict(profile_id='rh-test', rh_model='sunburst_2_5', transparent_background=True)]:
             with self.subTest(query=query):
                 candidate = self.options(**query)['recommended_route']
@@ -144,6 +144,20 @@ class ImageStudioPreflightTests(unittest.TestCase):
                 self.assertEqual(actual['route_key'], candidate['route_key'])
                 for key, value in query.items():
                     self.assertEqual((example if key == 'transparent_background' else actual)[key], value)
+
+    def test_apizn_selects_exact_1k_canvas_and_rejects_incompatible_requests(self):
+        for ratio, size in studio.APIZN_SIZES.items():
+            candidate = self.options(method='apizn', ratio=ratio)['recommended_route']
+            example = candidate['example']
+            self.assertEqual((example['size'], example['resolution']), (size, '1k'))
+            self.assertEqual(self.preview(example)['route_key'], candidate['route_key'])
+        args = dict(prompt='素材', provider='pool', method='apizn')
+        default = self.preview(args)
+        self.assertEqual((default['model'], default['size'], default['resolution']), ('gpt-image-2.5', '1280x720', '1k'))
+        for mismatch in (dict(resolution='2k'), dict(resolution='4k'), dict(size='2048x1152'),
+                         dict(ratio='21:9'), dict(size='1280x720', ratio='1:1')):
+            self.assertIn('智纽', self.preview(dict(args, **mismatch), 422)['detail'])
+        self.preview(dict(args, method='ican'), 422)
 
     def test_examples_use_actual_ids_and_do_not_disclose_configuration(self):
         response = self.client.get('/api/image-studio/options')
@@ -167,7 +181,7 @@ class ImageStudioPreflightTests(unittest.TestCase):
         for fields in ({'rh_model': 'flare_2_6'}, {'profile_id': 'gone'}, {'profile_id': 'incomplete'},
                        {'profile_id': 'other', 'rh_model': 'sunburst_2_5'},
                        {'profile_id': 'other', 'references': ['abc']},
-                       {'profile_id': 'rh-test', 'resolution': '4k'}, {'method': 'ican'},
+                       {'profile_id': 'rh-test', 'resolution': '4k'}, {'method': 'apizn'},
                        {'profile_id': 'rh-test', 'provider': 'pool'}, {'transparent_background': True}):
             with self.subTest(fields=fields):
                 self.assertIn('ocv_image_studio_options', self.preview(dict(prompt='素材', **fields), 422)['detail'])
@@ -211,7 +225,7 @@ class ImageStudioPreflightTests(unittest.TestCase):
         self.assertIn('profile_id', self.preview({'prompt': '素材'}, 422)['detail'])
 
     def test_pool_account_change_invalidates_preflight_but_not_token_expiration_time(self):
-        payload = dict(prompt='素材', provider='pool', method='ican')
+        payload = dict(prompt='素材', provider='pool', method='apizn')
         before = self.preview(payload)
         self.cloud.session_snapshot.return_value.update(access_expires_at=123)
         self.assertEqual(self.preview(payload), before)

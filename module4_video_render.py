@@ -1023,7 +1023,8 @@ def _provider_configs() -> list[dict[str, str]]:
             "upload_url": f"{base_url}/image-pool/media/upload",
             "account_url": f"{base_url}/image-pool/account-status",
             "resolution": os.getenv("CLOUD_IMAGE_POOL_RESOLUTION", "1k").strip(),
-            "ratio": os.getenv("CLOUD_IMAGE_POOL_RATIO", "").strip() or ('9:16' if portrait else os.getenv("RUNNINGHUB_TARGET_RATIO", "2:1").strip()),
+            "ratio": os.getenv("CLOUD_IMAGE_POOL_RATIO", "").strip() or ('9:16' if portrait else (
+                "16:9" if os.getenv("CLOUD_IMAGE_POOL_METHOD") == "apizn" else os.getenv("RUNNINGHUB_TARGET_RATIO", "2:1").strip())),
             "api_key": access_token,
             "refresh_token": os.getenv("CLOUD_IMAGE_POOL_REFRESH_TOKEN", "").strip(),
             "cloud_user_id": os.getenv("CLOUD_IMAGE_POOL_USER_ID", "").strip(),
@@ -1031,7 +1032,7 @@ def _provider_configs() -> list[dict[str, str]]:
             "cloud_base_url": base_url,
             "account_label": "云端号池",
             "cloud_pool": "1",
-        }, os.getenv("CLOUD_IMAGE_POOL_METHOD", "running"), os.getenv("CLOUD_IMAGE_POOL_SIZE", "2560x1440"))]
+        }, os.getenv("CLOUD_IMAGE_POOL_METHOD", "running"), os.getenv("CLOUD_IMAGE_POOL_SIZE") or None)]
     # A task-selected image profile is injected by the parent process. Reloading
     # the global .env here would silently replace that per-task model choice.
     if os.getenv("OCV_IMAGE_PROFILE_ACTIVE", "").strip() != "1":
@@ -3368,6 +3369,8 @@ def _submit_poster_request(
             selected_reference_paths = [protagonist]
     from backend.app.cloud_image_channel import generation_payload
     payload = generation_payload(payload, config)
+    if payload.get("method") == "apizn" and len(selected_reference_paths) > 4:
+        raise ValueError("智纽号池最多支持 4 张参考图；未上传或提交，请减少参考图。")
     cloud = config.get("cloud_pool") == "1"
     receipt = None
     digests = []
@@ -3672,14 +3675,19 @@ def _wait_for_poster(task: PosterTask, config: dict[str, str]) -> Path:
         }:
             provider_code = str(_find_first_key(result, {"errorCode", "error_code"}) or "").upper()
             if config.get("cloud_pool") == "1" and (
-                provider_code in {"ICAN_OUTCOME_UNKNOWN", "ICAN_PROCESSING_FAILED", "IMAGE_POLL_TIMEOUT"}
-                or provider_code.startswith("ICAN_RESULT_")
+                provider_code in {"ICAN_OUTCOME_UNKNOWN", "ICAN_PROCESSING_FAILED", "IMAGE_POLL_TIMEOUT",
+                                  "APIZN_OUTCOME_UNKNOWN", "APIZN_PROCESSING_FAILED"}
+                or provider_code.startswith(("ICAN_RESULT_", "APIZN_RESULT_"))
                 or status != "FAILED"
             ):
                 raise CloudImagePaused(
                     f"{poster_id} 云端未能确认原图任务 {task.task_id} 的结果，未重新提交。请联系维护者核对原单。"
                 )
             message = _runninghub_error_message(result)
+            if config.get("cloud_pool") == "1" and config.get("method") == "apizn":
+                # The synchronous upstream can charge before a transport failure;
+                # do not inherit RunningHub's new-job retries or prompt rewrites.
+                raise RuntimeError(f"{poster_id} 智纽出图失败，未自动重试：{message or '请核对原单'}")
             error_code = _runninghub_result_error_code(result)
             if error_code is None:
                 error_code = _runninghub_error_code(result)

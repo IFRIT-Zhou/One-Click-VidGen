@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import vm from 'node:vm'
 import { ref, reactive, watch, effectScope } from 'vue'
 import { imageRouteSelection, imageRouteKey, imageRouteLabel, serviceImageRouteUpdate } from '../src/projectImageRoute.js'
+import { APIZN_SIZES } from '../src/cloudImageSizes.js'
 
 test('settings changes hand back the chosen channel only to the originating project', () => {
  const before=imageRouteSelection({use_cloud_image_pool:true,method:'ican'})
@@ -12,9 +13,13 @@ test('settings changes hand back the chosen channel only to the originating proj
  const update=serviceImageRouteUpdate(before,{use_cloud_image_pool:true,method:'running'},'p')
  assert.equal(update.projectId,'p');assert.equal(update.selection.channel,'running')
  assert.equal(serviceImageRouteUpdate(before,{use_cloud_image_pool:false,image_profile_id:'my-api'},'p').selection.channel,'personal')
+ const stale={use_cloud_image_pool:true,method:'apizn',video_orientation:'portrait',size:'2560x1440'}
+ assert.equal(serviceImageRouteUpdate(imageRouteSelection(stale),{...stale,size:'720x1280'},'p'),null)
 })
 test('route summaries distinguish actual pool, API model and sync size',()=>{
  assert.match(imageRouteLabel(imageRouteSelection({use_cloud_image_pool:true,method:'ican',size:'2048x1152'})),/ICAN.*GPT Image 2.5.*2048×1152/)
+ assert.match(imageRouteLabel(imageRouteSelection({use_cloud_image_pool:true,method:'apizn'})),/智纽.*GPT Image 2.5.*1K.*1280×720/)
+ assert.notEqual(imageRouteKey(imageRouteSelection({use_cloud_image_pool:true,method:'ican'})),imageRouteKey(imageRouteSelection({use_cloud_image_pool:true,method:'apizn'})))
  assert.match(imageRouteLabel(imageRouteSelection({use_cloud_image_pool:true,method:'running'})),/稳定版.*2K/)
  assert.match(imageRouteLabel(imageRouteSelection({image_profile_id:'own'}),{name:'我的 API',model_id:'fresh',protocol:'openai_sync',size:'1536x1024'}),/个人 API.*fresh.*1536x1024/)
  assert.notEqual(imageRouteKey(imageRouteSelection({use_cloud_image_pool:true,method:'ican'})),imageRouteKey(imageRouteSelection({use_cloud_image_pool:true,method:'running'})))
@@ -45,6 +50,24 @@ test('real settings-navigation watcher restores project and carries only explici
  }finally{scope.stop()}
 })
 const source=fs.readFileSync(new URL('../src/components/VideoStudio.vue',import.meta.url),'utf8')
+test('portrait default uses the matching 1K canvas and never overrides a retired ICAN route',async()=>{
+ const saved=[]
+ const status={chosen:false}, selection={channel:'apizn',size:'1280x720',image_resolution:'4k'}
+ const ctx=vm.createContext({project:{value:{id:'p',settings:{ratio:'9:16'}}},autoAppliedRoute:{},APIZN_SIZES,
+   imageRouteSelection,imageRouteLabel,call:async()=>status,saveImageRoute:async row=>saved.push(row),
+   api:{imageRouteDefault:async()=>({mode:'default',selection})}})
+ vm.runInContext(source.slice(source.indexOf('async function applyDefaultImageRoute()'),source.indexOf('async function ensureImageRoute()')),ctx)
+ await ctx.applyDefaultImageRoute()
+ assert.equal(saved[0].size,'720x1280')
+ assert.equal(saved[0].image_resolution,'1k')
+ assert.equal(selection.size,'1280x720')
+ status.retired=true
+ await assert.rejects(ctx.applyDefaultImageRoute(),/已停用/)
+ status.retired=false
+ selection.channel='ican'
+ await assert.rejects(ctx.applyDefaultImageRoute(),/已停用/)
+ assert.equal(saved.length,1)
+})
 function fixture(fail=false){
  const calls=[],project={value:{id:'p',revision:3}},ctx=vm.createContext({project,dirty:{value:false},save:async()=>{},
   ensureImageRoute:async()=>{calls.push('route');if(fail)throw Error('invalid route');project.value.revision++},

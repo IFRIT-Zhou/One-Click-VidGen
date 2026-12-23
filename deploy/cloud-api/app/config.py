@@ -169,9 +169,20 @@ class Settings:
         ),
         repr=False,
     )
-    ican_image_api_keys: tuple[str, ...] = field(
-        default_factory=lambda: _secret_pool("ICAN_API_KEYS"), repr=False,
+    # Retired: even a stale monitoring timer must not send keys to the old domain.
+    ican_image_api_keys: tuple[str, ...] = field(default=(), init=False, repr=False)
+    apizn_image_api_keys: tuple[str, ...] = field(
+        default_factory=lambda: _secret_pool("APIZN_API_KEYS"), repr=False,
     )
+    # Fixed retail per image. An explicit zero disables new APIZN requests.
+    apizn_image_price_cny: Decimal = field(
+        default_factory=lambda: Decimal(os.getenv("APIZN_IMAGE_PRICE_CNY", "0.02")),
+    )
+    apizn_image_concurrency: int = int(os.getenv("APIZN_IMAGE_CONCURRENCY", "1"))
+    apizn_image_timeout_seconds: int = int(os.getenv("APIZN_IMAGE_TIMEOUT_SECONDS", "300"))
+    apizn_image_storage_dir: str = os.getenv("APIZN_IMAGE_STORAGE_DIR", "/var/lib/cloud-api/apizn-images")
+    apizn_image_max_bytes: int = int(os.getenv("APIZN_IMAGE_MAX_BYTES", str(20 * 1024 * 1024)))
+    apizn_image_download_hosts: tuple[str, ...] = _csv("APIZN_IMAGE_DOWNLOAD_HOSTS", "")
     ican_image_model: str = os.getenv("ICAN_IMAGE_MODEL", "gpt-image-2.5")
     # Explicit, operator-approved prices per model and size; no Image 2 fallback.
     ican_image_prices_json: str = os.getenv("ICAN_IMAGE_PRICES_JSON", "{}")
@@ -244,6 +255,13 @@ class Settings:
     )
 
     def validate(self) -> None:
+        price = self.apizn_image_price_cny
+        if not price.is_finite() or not 0 <= price <= 100 or price != price.quantize(Decimal("0.000001")):
+            raise RuntimeError("Invalid APIZN_IMAGE_PRICE_CNY")
+        if not 1 <= self.apizn_image_concurrency <= 16 or not 30 <= self.apizn_image_timeout_seconds <= 900:
+            raise RuntimeError("Invalid APIZN concurrency or timeout")
+        if not 1 <= self.apizn_image_max_bytes <= 50 * 1024 * 1024:
+            raise RuntimeError("Invalid APIZN image byte limit")
         if not 0 <= self.ican_image_markup_percent <= 100:
             raise RuntimeError("ICAN_IMAGE_MARKUP_PERCENT must be between 0 and 100")
         if not 1 <= self.ican_image_concurrency <= 16 or not 30 <= self.ican_image_timeout_seconds <= 900:

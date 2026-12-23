@@ -1,12 +1,13 @@
 <script setup>
-import IcanChannelHint from './IcanChannelHint.vue'
+import CloudImageChannel from './CloudImageChannel.vue'
+import { APIZN_SIZES, apiznRatio } from '../cloudImageSizes'
 import CloudImageQuality from './CloudImageQuality.vue'
 import {ref,computed,reactive,onMounted,onUnmounted,watch} from 'vue'
 import {requestJSON} from '../api'
 import {isRhProfile,isRhPreset,rhLabels} from '../serviceDraft'
 const props=defineProps({initialPreset:Object})
 const emit=defineEmits(['preset-consumed'])
-const prompt=ref(''),provider=ref('custom'),method=ref('running'),size=ref('2560x1440'),profileId=ref(''),profiles=ref([]),ratio=ref('2:1'),resolution=ref(''),refs=ref([null,null,null,null]),items=ref([]),error=ref(''),busy=ref(false),preview=ref('')
+const prompt=ref(''),provider=ref('custom'),method=ref('running'),size=ref('1280x720'),profileId=ref(''),profiles=ref([]),ratio=ref('2:1'),resolution=ref(''),refs=ref([null,null,null,null]),items=ref([]),error=ref(''),busy=ref(false),preview=ref('')
 const cloudImageForm=reactive({size,method,ratio,image_resolution:resolution})
 const running=computed(()=>items.value.some(x=>['running','queued'].includes(x.status)))
 const selectedProfile=computed(()=>profiles.value.find(x=>x.id===profileId.value)||null)
@@ -59,9 +60,16 @@ async function generate(){
   if(refs.value.slice(0,last+1).some(x=>!x)){error.value='请补齐参考图空位，确保图号与实际提交一致';return}
   if(provider.value==='custom'&&!profileId.value){error.value='请先选择一个图像模型配置';return}
   if(activeRh.value && Array.from(prompt.value.trim()).length<2){error.value='RH 图片模型提示词至少需要两个字符';return}
-  const payload={prompt:prompt.value,provider:provider.value,method:method.value,size:size.value,
+  const channel = provider.value === 'pool' ? method.value : 'running'
+  if(channel === 'ican'){error.value='ICAN 已停用，请先选择新的图片生成渠道。';return}
+  const payload={prompt:prompt.value,provider:provider.value,method:channel,size:size.value,
     profile_id:provider.value==='custom'?profileId.value:null,ratio:ratio.value,resolution:resolution.value,
     references:refs.value.filter(Boolean).map(x=>x.id)}
+  if(channel === 'apizn'){
+    payload.ratio = apiznRatio(size.value)
+    payload.size = APIZN_SIZES[payload.ratio]
+    payload.resolution = '1k'
+  }
   if(activeRh.value) Object.assign(payload,{method:'running',rh_model:rhModel.value,...(flare.value?{resolution:''}:{}),transparent_background:transparentBackground.value})
   busy.value=true;error.value=''
   try{await requestJSON('/api/image-studio',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});await refresh()}
@@ -72,7 +80,7 @@ function reuse(item){
   if(isRhPreset(item.rh_model) && (item.provider!=='custom' || !isRhProfile(profiles.value.find(p=>p.id===item.profile_id)))){
     error.value='此记录原用的 RH 模型配置不可用，无法复用参数；请先恢复原配置。';return
   }
-  error.value='';prompt.value=item.prompt;provider.value=item.provider;method.value=item.method||'running';size.value=item.size||'2560x1440'
+  error.value='';prompt.value=item.prompt;provider.value=item.provider;method.value=item.method||'running';size.value=item.size||'1280x720'
   profileId.value=item.profile_id||profileId.value
   rhModel.value=isRhPreset(item.rh_model)?item.rh_model:'profile'
   transparentBackground.value=activeRh.value && item.transparent_background===true
@@ -81,7 +89,7 @@ function reuse(item){
   window.scrollTo({top:0,behavior:'smooth'})
 }
 const usageLabel=usage=>Object.entries({thirdPartyConsumeMoney:'三方 API 金额',consumeMoney:'运行金额',consumeCoins:'RH 币'}).filter(([key])=>usage[key]!=null).map(([key,label])=>label+' '+usage[key]).join(' · ')
-const historyChannel=item=>item.provider==='pool'?(item.method==='ican'?'ICAN':'稳定版'):
+const historyChannel=item=>item.provider==='pool'?(item.method==='ican'?'ICAN':item.method==='apizn'?'智纽':'稳定版'):
   isRhPreset(item.rh_model)?'RH · '+rhLabels[item.rh_model]+(item.transparent_background?' · 透明 PNG':''):'自己的 API'
 onMounted(()=>{const initial=props.initialPreset;if(initial)emit('preset-consumed');refresh();loadProfiles(initial);timer=setInterval(refresh,3000)});onUnmounted(()=>clearInterval(timer))
 </script>
@@ -91,7 +99,7 @@ onMounted(()=>{const initial=props.initialPreset;if(initial)emit('preset-consume
  <div class="image-layout">
  <div class="image-compose-col">
  <div class="compose"><label>提示词<textarea v-model="prompt" rows="6" maxlength="20000" placeholder="描述你想生成的图片，可直接提及图1、图2……" /></label>
- <div class="options"><label>图像服务<select v-model="provider"><option value="custom">自己的 API</option><option value="pool">OCV 号池</option></select></label><label v-if="provider==='pool'">图片生成渠道<IcanChannelHint :active="method === 'ican'"><select v-model="method"><option value="running">稳定版</option><option value="ican">ICAN · GPT Image 2.5</option></select></IcanChannelHint></label><label v-if="provider==='custom'">模型配置<select v-model="profileId"><option value="">请选择</option><option v-for="p in profiles" :key="p.id" :value="p.id" :disabled="!p.configured">{{p.name}} · {{p.model_id}}</option></select></label><label v-if="provider!=='pool'">图片比例<select v-model="ratio"><option>2:1</option><option>16:9</option><option>3:2</option><option>1:1</option><option>3:4</option><option>9:16</option><option>21:9</option></select></label><label v-if="provider!=='pool' && !flare">分辨率<select v-model="resolution"><option value="">跟随所选配置</option><option v-for="r in (selectedProfile?.resolutions||['1k','2k','4k'])" :key="r" :value="r">{{r.toUpperCase()}}</option></select></label></div>
+ <div class="options"><label>图像服务<select v-model="provider"><option value="custom">自己的 API</option><option value="pool">OCV 号池</option></select></label><label v-if="provider==='pool'">图片生成渠道<CloudImageChannel v-model="method" /></label><label v-if="provider==='custom'">模型配置<select v-model="profileId"><option value="">请选择</option><option v-for="p in profiles" :key="p.id" :value="p.id" :disabled="!p.configured">{{p.name}} · {{p.model_id}}</option></select></label><label v-if="provider!=='pool'">图片比例<select v-model="ratio"><option>2:1</option><option>16:9</option><option>3:2</option><option>1:1</option><option>3:4</option><option>9:16</option><option>21:9</option></select></label><label v-if="provider!=='pool' && !flare">分辨率<select v-model="resolution"><option value="">跟随所选配置</option><option v-for="r in (selectedProfile?.resolutions||['1k','2k','4k'])" :key="r" :value="r">{{r.toUpperCase()}}</option></select></label></div>
 <CloudImageQuality v-if="provider==='pool'" :form="cloudImageForm" standalone />
  <div v-if="canUseRhPreset" class="rh-preset">
    <label>本次 RH 出图模型<select v-model="rhModel"><option value="profile">跟随所选配置</option><option v-for="(label,model) in rhLabels" :key="model" :value="model">{{label}} · {{model==='flare_2_6'?'省量设置':'官方 Token 渠道'}}</option></select></label>
@@ -102,12 +110,12 @@ onMounted(()=>{const initial=props.initialPreset;if(initial)emit('preset-consume
    </template>
  </div>
  <div class="refs"><div v-for="(r,i) in refs" :key="i" class="ref"><span>图{{i+1}}</span><template v-if="r"><button @click="preview=r.url"><img :src="r.url" :alt="'图'+(i+1)" /></button><button @click="refs[i]=null">移除</button></template><small v-else>空位</small></div><label>上传参考图<input type="file" accept="image/png,image/jpeg,image/webp" multiple :disabled="busy" @change="upload" /></label></div>
- <p class="muted">参考图可选，最多4张，点击放大。移除后保留编号，新图片优先填补空位。</p><div class="actions"><span class="muted">提示词原样提交；失败报错，不自动重试。</span><button class="primary" :disabled="busy||!prompt.trim()" @click="generate">{{busy?'正在提交…':running?'继续添加生成任务':'生成图片'}}</button></div></div>
+ <p class="muted">参考图可选，最多4张，点击放大。移除后保留编号，新图片优先填补空位。</p><div class="actions"><span class="muted">提示词原样提交；失败报错，不自动重试。</span><button class="primary" :disabled="busy||!prompt.trim()||(provider==='pool'&&method==='ican')" @click="generate">{{busy?'正在提交…':running?'继续添加生成任务':'生成图片'}}</button></div></div>
  <p v-if="error" role="alert" class="studio-notice">{{error}}<button @click="error=''">×</button></p>
  </div>
  <div class="image-history-col">
  <div class="section-heading"><h2>生成历史 <small>{{items.length}}</small></h2><button :disabled="running||!items.length" @click="remove()">清空历史</button></div>
- <div v-for="item in items.filter(recoverable)" :key="'recover-'+item.id" class="studio-notice"><span>{{item.method==='ican'?'ICAN':'图片'}} 原任务 {{item.id.slice(0,8)}}：{{item.remote_status==='QUEUED'?'云端排队中':'本地等待已停止，远端结果待核对'}}</span><button :disabled="busy" @click="resumeImage(item)">继续查询原任务（不重复出图）</button></div>
+ <div v-for="item in items.filter(recoverable)" :key="'recover-'+item.id" class="studio-notice"><span>{{historyChannel(item)}} 原任务 {{item.id.slice(0,8)}}：{{item.remote_status==='QUEUED'?'云端排队中':'本地等待已停止，远端结果待核对'}}</span><button :disabled="busy" @click="resumeImage(item)">继续查询原任务（不重复出图）</button></div>
  <div class="history"><article v-for="item in items" :key="item.id" :class="['is-'+item.status,{'has-transparency':item.transparent_background}]"><button v-if="item.status==='completed'" class="result" :aria-label="'放大查看：'+(item.prompt||'生成结果').slice(0,40)" @click="preview=url(item.id)"><img :src="url(item.id)" alt="生成结果" loading="lazy" /></button><div v-else class="result-placeholder" :class="'is-'+item.status" aria-hidden="true"><span>{{({running:'生成中…',queued:'排队中',failed:'生成失败',paused:'已暂停',awaiting_result:'等待结果',cancelled:'已取消'})[item.status]||item.status}}</span></div><p>{{item.message}} <button v-if="loginNeeded(item)" @click="requestCloudLogin">重新登录</button></p><small class="muted">{{new Date(item.created_at*1000).toLocaleString()}} · {{historyChannel(item)}} · {{item.ratio}} · {{item.rh_size || item.resolution?.toUpperCase()}}<template v-if="item.width"> · {{item.width}} × {{item.height}}</template></small><small v-if="item.rh_usage" class="muted">RH 用量回执：{{usageLabel(item.rh_usage)}}</small><details><summary>提示词与参考图</summary><p class="prompt">{{item.prompt}}</p><div class="refs"><button v-for="(name,i) in item.references" :key="name" @click="preview=url(item.id,name)">图{{i+1}}<img :src="url(item.id,name)" width="64" /></button></div></details><div class="actions"><template v-if="item.status==='completed'"><a :href="url(item.id)" :download="'OCV-'+item.id+'.png'">下载图片</a><button @click="add({id:'history:'+item.id,url:url(item.id)})">用作参考图</button></template><button v-if="isRhPreset(item.rh_model) && item.status==='awaiting_result' && item.remote_task_id" :disabled="busy" @click="resumeImage(item)">继续查询原任务</button><button v-if="item.status==='paused'" :disabled="busy" @click="resumeImage(item)">登录后继续此图片</button><button v-if="item.status==='queued'" @click="cancelQueue(item)">取消排队</button><button @click="reuse(item)">复用参数</button><button :disabled="['running','queued'].includes(item.status)" @click="remove(item.id)">删除</button></div></article></div>
  <p v-if="!items.length" class="history-empty muted">还没有生成记录。在左侧填写提示词并点「生成图片」，结果会出现在这里。</p>
  </div>

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { guidedServiceRoutes, guidedServiceParameters } from '../src/guidedServiceRoutes.js'
 import { workspaceParameters } from '../src/cloudPoolPreference.js'
+import { videoImageFields } from '../src/cloudImageSizes.js'
 const source = readFileSync(new URL('../src/useWorkspace.js', import.meta.url), 'utf8')
 const hydrateBody = source.split('function hydrateGuidedForm(job) {')[1].split('\nasync function loadGuidedAudioReview')[0]
 const form = { use_cloud_image_pool: true, task_image_pool: null, language_route: null,
@@ -13,10 +14,16 @@ assert.equal(form.use_cloud_image_pool, true)
 // Explicit one-click change, not implicit migration of old projects.
 Object.assign(form, { language_route: 'cloud', task_image_pool: true })
 const payloadBody = source.split('function guidedVisualParameters() {')[1].split('\nfunction guidedRenderParameters')[0]
-const payload = new Function('form', 'cloudSession', 'guidedServiceParameters', `return function(){${payloadBody}()`)(form, { value: { authenticated: true } }, guidedServiceParameters)
+const prepare = new Function('form', 'cloudSession', 'guidedServiceParameters', 'videoImageFields', `return function(){${payloadBody}`)(form, { value: { authenticated: true } }, guidedServiceParameters, videoImageFields)
+assert.throws(prepare, /ICAN 已停用/)
+Object.assign(form, {method:'apizn', video_orientation:'portrait', image_resolution:'4k',size:'1440x2560'})
+const payload = prepare()
 assert.equal(payload.language_route, 'cloud')
 assert.equal(payload.use_cloud_image_pool, true)
-assert.equal(payload.method, 'ican')
+assert.equal(payload.method, 'apizn')
+assert.equal(payload.size, '720x1280')
+assert.equal(payload.image_resolution, '1k')
+assert.equal(form.image_resolution,'4k')
 assert.deepEqual(job.request, { language_route: 'personal', use_cloud_image_pool: false, method: 'ican' })
 assert.throws(() => guidedServiceParameters(form, false), /未切换为个人 API/)
 assert.equal(form.task_image_pool, true)

@@ -27,10 +27,13 @@ test('studio health refresh enables actual submit button during cold start', asy
   const studio=fs.readFileSync(new URL('../assets/studio.js',import.meta.url),'utf8');
   const block = studio.slice(studio.indexOf('  async function checkHealth()'),studio.indexOf('  async function checkModelPool()'));
   const update = studio.slice(studio.indexOf('  function updateSubmit()'),studio.indexOf('  async function submitJob()'));
-  const strong={},button={},node={querySelector:()=>strong};
+  const strong={},button={value:"running"},node={querySelector:()=>strong};
   const sandbox=vm.createContext({window:{OCVGClusterHealth:context.OCVGClusterHealth},state:{session:{},selectedVoice:{},storyboard:[{}],quote:{estimated_credits:1}},api:async()=>cold,element:s=>s==='#cloud-state'?node:button,updateVideoJobButton:()=>{}});
-  vm.runInContext(block+update,sandbox); await sandbox.checkHealth();
+  const channel = studio.slice(studio.indexOf('  function activeImageChannel()'),studio.indexOf('  function restoreImageChannel('));
+  vm.runInContext(block+channel+update,sandbox); await sandbox.checkHealth();
   assert.equal(button.disabled,false); assert.match(strong.textContent,/按需启动/);
+  button.value="ican"; await sandbox.checkHealth(); assert.equal(button.disabled,true);
+  button.value="apizn"; await sandbox.checkHealth(); assert.equal(button.disabled,false);
   sandbox.api=async()=>({...cold,tts_admission:{...cold.tts_admission,scheduler_ready:false}});await sandbox.checkHealth();assert.equal(button.disabled,true);
   sandbox.api=async()=>{throw Error('network');};await sandbox.checkHealth();assert.equal(button.disabled,true);assert.equal(strong.textContent,'无法连接服务');
 });

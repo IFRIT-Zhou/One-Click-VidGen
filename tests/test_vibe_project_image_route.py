@@ -40,9 +40,10 @@ class ProjectRouteTests(unittest.TestCase):
     def test_both_pool_channels_follow_saved_project_options(self):
         client=Mock();client.image_pool_runtime.return_value=dict(
             base_url='https://pool.invalid',access_token='TOKEN')
-        for method in ('running','ican'):
+        for method in ('running','apizn'):
             with self.subTest(method=method):
-                self.save(dict(use_cloud_image_pool=True,method=method,size='1152x2048',image_resolution='4k'))
+                self.save(dict(use_cloud_image_pool=True,method=method,size='720x1280',
+                               image_resolution='1k' if method=='apizn' else '4k'))
                 with patch('backend.app.cloud_client.cloud_client_for',return_value=client), \
                      patch('module4_video_render._provider_configs') as personal:
                     config,summary=route.resolve(self.project,1)
@@ -50,7 +51,7 @@ class ProjectRouteTests(unittest.TestCase):
                 self.assertEqual(config['method'],method)
                 self.assertEqual(summary['provider'],'pool')
                 self.assertEqual(summary['ratio'],'9:16')
-                if method=='ican':self.assertEqual(config['size'],'1152x2048')
+                if method=='apizn':self.assertEqual(config['size'],'720x1280')
                 else:self.assertEqual(config['resolution'],'4k')
 
     def test_personal_legacy_uses_saved_resolution_and_rejects_global_pool(self):

@@ -44,6 +44,19 @@ class VibeMaterialsTests(unittest.TestCase):
         args.update(kw)
         return materials.generate_asset(**args)
 
+    def test_apizn_matte_uses_square_without_changing_project_route(self):
+        from backend.app.vibe_image_route import fingerprint
+        config = dict(cloud_pool='1', method='apizn', model='gpt-image-2.5', resolution='1k',
+                      size='720x1280', ratio='9:16')
+        route = dict(config, key=fingerprint(config), provider='pool', label='智纽')
+        with patch.object(materials.studio, 'enqueue') as submit, patch.object(materials, '_wait_asset'):
+            self.call(mode='matte', image_config=config, image_route=route)
+        actual, request = submit.call_args.args[2:4]
+        self.assertEqual((request['size'], actual['ratio']), ('1024x1024', '1:1'))
+        self.assertEqual(actual['image_route']['key'], fingerprint(request))
+        self.assertEqual(config['size'], '720x1280')
+        self.assertEqual(route['ratio'], '9:16')
+
     def test_only_bound_assets_keep_stable_ids_and_do_not_mutate_record(self):
         before = copy.deepcopy((self.record,self.shot))
         result = materials.collect_assets(self.project,self.shot,self.record)

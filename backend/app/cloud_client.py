@@ -532,9 +532,17 @@ class CloudClient:
     def image_pool_status(self, method: str = "running") -> dict[str, Any]:
         """Verify that the deployed cloud-api exposes the image-pool proxy."""
         from .cloud_image_channel import image_provider
-        provider = image_provider(method)
-        path = "/image-pool/account-status" + ("?provider=ican" if provider == "ican" else "")
-        return self._json_request("POST", path, json={})
+        try:
+            provider = image_provider(method)
+        except ValueError as exc:
+            raise CloudApiError(str(exc), status_code=422, code='IMAGE_CHANNEL_INVALID') from exc
+        path = "/image-pool/account-status" + ("?provider=apizn" if provider == "apizn" else "")
+        result = self._json_request("POST", path, json={})
+        data = result.get('data')
+        if provider == 'apizn' and (not isinstance(data, dict) or data.get('available') is not True):
+            raise CloudApiError("智纽号池当前不可用，未自动切换渠道。", status_code=503,
+                                code='APIZN_NOT_CONFIGURED')
+        return result
 
     def model_pool_status(self, *, timeout: tuple[float, float] | None = None) -> dict[str, Any]:
         """Verify that the deployed cloud-api exposes the text-model proxy."""

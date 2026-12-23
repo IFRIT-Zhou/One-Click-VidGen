@@ -210,7 +210,9 @@ UNPRICED = ('未逐项报价：可能调用号池（扣积分）或你自己的 
 def _image_cost(routes):
     route = (routes or {}).get('image')
     if route == 'pool':
-        method = {'ican': 'ICAN', 'running': '稳定版'}.get(routes.get('image_method'), '号池')
+        if routes.get('image_method') == 'ican':
+            return '原号池出图（ICAN）渠道已停用；请先请用户另选渠道，不自动转交素材或扣费。'
+        method = {'apizn': '智纽 · 1K', 'running': '稳定版'}.get(routes.get('image_method'), '号池')
         return f'费用：使用 OCV 号池出图（{method}），按张扣号池积分，以服务端报价及结算为准，不另加托管费'
     if route == 'personal':
         return (f'费用：使用你自己的图像 API（{routes.get("image_profile") or "本项目个人配置"}），'
@@ -456,6 +458,9 @@ def tts_resume_action(arguments, task):
 
 def operation_cost(op, arguments, schema=None, task=None):
     body = arguments.get('body') or {}  # an explicit null body is valid
+    if op.name in {'ocv_image_studio_layer_matte', 'ocv_image_studio_layer_plate_refine'}:
+        subject = '指定图层裁图' if op.name.endswith('_matte') else '整张清理后的底板'
+        return _image_cost({'image': 'pool', 'image_method': 'apizn'}) + f'；将向智纽上传{subject}，出图 1 张，需单独同意。'
     if op.name == 'ocv_job_resume' and (arguments.get('query') or {}).get('confirm_legacy_image_cost'):
         return ('费用：继续旧版号池任务可能重新生成未完成的图片并重复扣积分，尤其是带参考图的画面。'
                 '请先核对原单和账单，单独取得用户对这次风险的明确同意后才能继续。')

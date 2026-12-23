@@ -85,6 +85,16 @@ class ImageGenerationTests(SceneBridgeTests):
         self.assertFalse(response.json()['generation_started'])
         self.assertEqual(self.load()['creation_parameters']['untouched'], 'kept')
 
+    def test_patch_refuses_retired_pool_and_hd_on_apizn_without_mutation(self):
+        for method, code in [('ican', 'IMAGE_CHANNEL_RETIRED'), ('apizn', 'INVALID_IMAGE_CANVAS')]:
+            self.record['creation_parameters'].update(use_cloud_image_pool=True, method=method, image_resolution='1k')
+            studio.save(self.path, self.record)
+            response = self.client.patch(self.url('generation-settings'), json={'revision':1,'image_resolution':'4k'})
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(response.json()['detail']['code'], code)
+            self.assertEqual(self.load()['revision'], 1)
+            self.assertEqual(self.load()['creation_parameters']['image_resolution'], '1k')
+
     def test_pool_auth_failure_is_not_500(self):
         error = ValueError('pool unavailable'); error.__cause__ = RuntimeError('CLOUD_LOGIN_REQUIRED 401 secret-key')
         with patch.object(studio, '_image_configs', side_effect=error):

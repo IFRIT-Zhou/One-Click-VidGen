@@ -371,13 +371,15 @@
     if (!files.length) { input.value = ""; return; }
     input.disabled = true;
     try {
+      const provider = imageChannelPayload().provider || "runninghub";
       for (const file of files) {
         const form = new FormData(); form.append("file", file);
-        const result = unwrap(await api(`/image-pool/media/upload?provider=${uploadMethod === "ican" ? "ican" : "runninghub"}`, { method: "POST", body: form }));
+        const result = unwrap(await api(`/image-pool/media/upload?provider=${provider}`, { method: "POST", body: form }));
         const url = result && (result.download_url || result.url);
         if (!url) throw new Error("参考图上传接口未返回地址");
+        if ((result.provider || "runninghub") !== provider) throw new Error("上传的参考图渠道不匹配，请重新选择渠道。");
         if (element("#image-method").value !== uploadMethod) throw new Error("上传期间渠道已切换，请重新上传参考图");
-        state.referenceImages.push({ name: file.name, mediaId: result.media_id, downloadUrl: url });
+        state.referenceImages.push({ name: file.name, mediaId: result.media_id, downloadUrl: url, provider });
         renderReferenceImages(); invalidateStudioResults("image");
       }
     } catch (error) {
@@ -503,55 +505,114 @@
     const button = element("#create-video-job"); if (!button) return;
     const active = state.videoJob && !TERMINAL.has(state.videoJob.status);
     const text = element("#script-input").value.trim();
-    button.disabled = state.videoSubmitting || state.storyboardPlanning || !text || active || Boolean(state.session && !state.selectedVoice);
+    button.disabled = !activeImageChannel() || state.videoSubmitting || state.storyboardPlanning || !text || active || Boolean(state.session && !state.selectedVoice);
     if (state.videoSubmitting || state.storyboardPlanning) button.textContent = "正在规划与提交…";
     else if (!state.session) button.textContent = "登录后开始生成";
     else if (!text) button.textContent = "请先输入文案";
     else if (!state.selectedVoice) button.textContent = "请选择配音音色";
     else if (active) button.textContent = "完整视频正在生成";
+    else if (!activeImageChannel()) button.textContent = "请重新选择画面渠道";
     else button.textContent = "一键生成完整 MP4";
   }
 
-  const icanVideoSizes = {"16:9": {"2k": "2048x1152", "2.5k": "2560x1440"}, "9:16": {"2k": "1152x2048", "2.5k": "1440x2560"}, "1:1": {"1k": "1024x1024"}};
+  const apiznVideoSizes = { "16:9": "1280x720", "9:16": "720x1280", "1:1": "1024x1024", "2:1": "1152x576" };
+  const inactiveChannelMessage = "原画面渠道已停用。请手动选择稳定版或智纽，如需参考图，请在切换后重新上传。";
+  function activeImageChannel() {
+    return ["running", "apizn"].includes(element("#image-method").value);
+  }
+  function restoreImageChannel(method = "running", resolution) {
+    const select = element("#image-method");
+    // Keep an old project's selection visible without authorizing a new provider.
+    if (method === "ican" && !select.querySelector('option[value="ican"]')) {
+      const retired = new Option("ICAN（已停用）", "ican");
+      retired.disabled = true;
+      select.add(retired);
+    }
+    select.value = method;
+    updateImageChoices(resolution);
+  }
   function updateImageChoices(preferred) {
-    const ican = element("#image-method").value === "ican";
-    const ratio = element("#aspect-ratio");
-    for (const option of ratio.options) option.disabled = ican && !icanVideoSizes[option.value];
-    if (ican && !icanVideoSizes[ratio.value]) ratio.value = "16:9";
+    const select = element("#image-method");
+    const apizn = select.value === "apizn";
     const quality = element("#image-resolution");
     const previous = preferred || quality.value;
-    const choices = ican ? Object.keys(icanVideoSizes[ratio.value]) : ["1k", "2k", "4k"];
+    const hint = element("#image-channel-hint");
+    quality.disabled = !activeImageChannel();
+    if (quality.disabled) {
+      const historical = ["1k", "2k", "2.5k"].includes(previous) ? previous : "2.5k";
+      quality.replaceChildren(new Option(historical.toUpperCase(), historical));
+      hint.textContent = inactiveChannelMessage;
+      return;
+    }
+    select.querySelector('option[value="ican"]')?.remove();
+    const choices = apizn ? ["1k"] : ["1k", "2k", "4k"];
     quality.replaceChildren(...choices.map(value => new Option(value.toUpperCase(), value)));
-    quality.value = choices.includes(previous) ? previous : (ican && choices.includes("2.5k") ? "2.5k" : choices[0]);
-    element("#image-channel-hint").textContent = ican ? "ICAN 使用 GPT Image 2.5，0.04 元/张（0.04 积分）；横屏和竖屏默认 2.5K，方形支持 1K。" : "平价gpt image2.5 支持 1K、2K、4K 图片清晰度。";
+    quality.value = choices.includes(previous) ? previous : choices[0];
+    hint.textContent = apizn
+      ? `智纽仅支持 1K，当前请求画布为 ${apiznVideoSizes[element("#aspect-ratio").value]}，实际出图像素可能不同。失败不会自动切换渠道。`
+      : "稳定版支持 1K、2K、4K 图片清晰度。";
   }
   function imageChannelPayload() {
     const method = element("#image-method").value;
     const ratio = element("#aspect-ratio").value;
     const resolution = element("#image-resolution").value;
-    return method === "ican" ? {method, provider: "ican", model: "gpt-image-2.5", size: icanVideoSizes[ratio][resolution]} : {method, aspectRatio: ratio, resolution};
+    if (method === "running") return { method, aspectRatio: ratio, resolution };
+    if (method !== "apizn") throw new Error(inactiveChannelMessage);
+    if (!Object.hasOwn(apiznVideoSizes, ratio) || resolution !== "1k") throw new Error("请重新选择智纽画幅及 1K 清晰度。");
+    return { method, provider: "apizn", size: apiznVideoSizes[ratio] };
+  }
+  let imageQuotePending = false;
+  async function confirmImageGeneration(question, target) {
+    if (imageQuotePending) return false;
+    imageQuotePending = true;
+    const epoch = videoEpoch, account = state.session?.user?.id;
+    try {
+      const settings = imageChannelPayload();
+      const provider = settings.provider || "runninghub";
+      if (state.referenceImages.some(item => (item.provider || "runninghub") !== provider)) {
+        throw new Error("参考图与所选渠道不匹配，请移除后重新上传。");
+      }
+      let notice = "图片渠道：稳定版。";
+      if (settings.method === "apizn") {
+        const quote = unwrap(await api("/image-pool/quote", {
+          method: "POST", body: JSON.stringify({ ...settings, prompt: "quote" }),
+        }));
+        if (quote?.provider !== "apizn" || !Number.isFinite(Number(quote.credits)) || Number(quote.credits) <= 0) {
+          throw new Error("未获取到智纽的有效报价。");
+        }
+        notice = `图片渠道：智纽（1K），当前报价 ${Number(quote.credits)} 积分/张。提示词和参考图将交给智纽处理。`;
+      }
+      if (account !== state.session?.user?.id || epoch !== videoEpoch || JSON.stringify(settings) !== JSON.stringify(imageChannelPayload())) {
+        throw new Error("账户或创作内容已改变，请重新确认。");
+      }
+      return window.confirm(`${notice}\n${question}`);
+    } catch (error) {
+      message(element(target), `${errorText(error)} 未提交生成任务。`);
+      return false;
+    } finally { imageQuotePending = false; }
   }
   element("#image-method").addEventListener("change", () => {
-    updateImageChoices(element("#image-method").value === "ican" ? "2.5k" : "1k");
+    updateImageChoices("1k");
     if (state.referenceImages.length) {
       state.referenceImages = []; renderReferenceImages();
       message(element("#job-message"), "已切换画面渠道，请为新渠道重新上传角色参考图。");
       element("#image-channel-hint").textContent += " 已清除旧渠道参考图，请重新上传。";
     }
-    invalidateStudioResults("image"); scheduleStudioDraft();
+    invalidateStudioResults("image"); updateSubmit(); scheduleStudioDraft();
   });
   element("#aspect-ratio").addEventListener("change", () => updateImageChoices());
   updateImageChoices();
 
   function videoJobPayload() {
     const emotion = element("#emotion").value;
+    const images = imageChannelPayload();
     return {
       client_job_id: `web_video_${Date.now()}_${Math.random().toString(16).slice(2)}`,
       script: element("#script-input").value.trim(),
       voice: { type: state.selectedVoice.type === "preset" ? "preset" : "user", id: state.selectedVoice.id },
       video: {
-        method: element("#image-method").value,
-        ...(element("#image-method").value === "ican" ? {size: imageChannelPayload().size} : {}),
+        method: images.method,
+        ...(images.size ? {size: images.size} : {}),
         aspect_ratio: element("#aspect-ratio").value,
         resolution: element("#image-resolution").value,
         scene_count: state.storyboard.length || autoSceneCount(element("#script-input").value),
@@ -638,7 +699,8 @@
   async function createVideoJob() {
     if (state.videoSubmitting || state.storyboardPlanning || (state.videoJob && !TERMINAL.has(state.videoJob.status))) return;
     if (!requireGenerationLogin("one-click-panel")) return;
-    if (!window.confirm(state.storyboard.length ? "将使用当前已编辑的分镜生成视频，不再重新规划。配音和图片按实际用量计费，确认开始？" : "将先免费完成全文分析、分镜规划和画面提示词，再生成视频。配音和图片按实际用量计费，确认开始？")) return;
+    if (!await confirmImageGeneration(state.storyboard.length ? "将使用当前已编辑的分镜生成视频，不再重新规划。配音和图片按实际用量计费，确认开始？" : "将先免费完成全文分析、分镜规划和画面提示词，再生成视频。配音和图片按实际用量计费，确认开始？", "#video-job-message")) return;
+    const confirmedRoute = JSON.stringify([imageChannelPayload(), state.referenceImages]);
     const button = element("#create-video-job"); clearMessage(element("#video-job-message")); button.disabled = true; button.textContent = "正在创建完整任务…";
     const planningProgress = element("#video-planning-progress");
     const account = state.session?.user?.id;
@@ -649,6 +711,9 @@
         if (!planned) throw new Error("分镜规划未完成，未提交视频任务。");
       }
       if (state.session?.user?.id !== account) throw new Error("账户已改变，未提交视频任务。");
+      if (confirmedRoute !== JSON.stringify([imageChannelPayload(), state.referenceImages])) {
+        throw new Error("分镜规划期间画面渠道、画幅或参考图已改变，请重新确认，未提交视频任务。");
+      }
       const payload = videoJobPayload();
       window.OCVGStoryboardPlan.plan({ scenes: payload.storyboard.map(scene => ({ ...scene, description: scene.description || scene.prompt })) }, payload.script, splitText);
       window.OCVGStoryboardPlan.prompts({ scenes: payload.storyboard }, payload.storyboard);
@@ -724,8 +789,11 @@
   }
 
   function updateSubmit() {
-    const button = element("#submit-job"); const ready = Boolean(state.session && state.selectedVoice && state.storyboard.length && state.quote && state.cloudReady && !state.composing);
-    button.disabled = state.session ? !ready : !element("#script-input").value.trim(); updateVideoJobButton();
+    const button = element("#submit-job");
+    updateVideoJobButton();
+    if (!activeImageChannel()) { button.disabled = true; button.textContent = "请重新选择画面渠道"; return; }
+    const ready = Boolean(state.session && state.selectedVoice && state.storyboard.length && state.quote && state.cloudReady && !state.composing);
+    button.disabled = state.session ? !ready : !element("#script-input").value.trim();
     if (!state.session) button.textContent = "登录后手动生成素材"; else if (!state.storyboard.length) button.textContent = "请先生成 AI 分镜"; else if (!state.cloudReady) button.textContent = "配音服务暂不可用"; else if (!state.selectedVoice) button.textContent = "请选择音色"; else if (!state.quote) button.textContent = "正在计算配音报价…"; else button.textContent = `手动生成全部素材 · 配音 ${state.quote.estimated_credits} 积分`;
   }
 
@@ -737,15 +805,17 @@
     } catch (error) { message(element("#job-message"), errorText(error)); return; }
     clearMessage(element("#job-message")); const estimated = Number(state.quote && state.quote.estimated_credits || 0); const available = Number(state.account && state.account.credits && state.account.credits.available || 0);
     if (available < estimated) { message(element("#job-message"), "当前积分不足以预扣配音费用，图片还会按实际用量另行结算。"); return; }
-    if (!window.confirm(`配音预计 ${estimated} 积分，图片按实际用量另行结算，分镜规划免费。确认生成全部素材？`)) return;
+    if (!await confirmImageGeneration(`配音预计 ${estimated} 积分，图片按实际用量另行结算，分镜规划免费。确认生成全部素材？`, "#job-message")) return;
     resetAssets(); const button = element("#submit-job"); button.disabled = true; button.textContent = "正在提交云端任务…";
-    const epoch = audioEpoch; const jobAccount = state.session?.user?.id;
+    const epoch = audioEpoch, confirmedImageEpoch = imageEpoch; const jobAccount = state.session?.user?.id;
     const clientJobId = `web_video_${Date.now()}_${Math.random().toString(16).slice(2)}`;
     try {
       const result = await api("/cloud/jobs", { method: "POST", headers: { "Idempotency-Key": clientJobId }, body: JSON.stringify({ ...ttsPayload(), client_job_id: clientJobId }) });
       if (state.session?.user?.id !== jobAccount || epoch !== audioEpoch) throw new Error("账户或配音内容已改变，停止加载旧素材");
       state.currentJob = { ...result, account: jobAccount, total_chunks: ttsChunks().length, progress: 0 }; renderCurrentJob();
-      const imageRequest = generateAllImages(clientJobId);
+      const imagesChanged = confirmedImageEpoch !== imageEpoch;
+      if (imagesChanged) message(element("#job-message"), "配音已提交，但画面设置已改变，未提交图片。");
+      const imageRequest = imagesChanged ? Promise.resolve() : generateAllImages(clientJobId);
       const ttsDone = pollTtsJob(result.job_id); await Promise.allSettled([ttsDone, imageRequest]); await loadAccount(); updateAssetProgress(); maybeEnableCompose();
     } catch (error) { message(element("#job-message"), errorText(error)); }
     finally { updateSubmit(); }
@@ -924,7 +994,7 @@
       studioBinding = binding;
       const draft = binding.draft;
       for (const [id, value] of Object.entries(draft.controls || {})) if (element(`#${id}`)) element(`#${id}`).value = value;
-      updateImageChoices(draft.controls?.["image-resolution"]);
+      restoreImageChannel(draft.controls?.["image-method"], draft.controls?.["image-resolution"]);
       state.storyboard = draft.storyboard || []; state.currentJob = draft.currentJob || null; state.imageJobs = draft.imageJobs || []; state.videoJob = draft.videoJob || null; state.referenceImages = draft.referenceImages || [];
       state.selectedVoice = draft.selectedVoice || null;
       renderStoryboard(); renderReferenceImages();
@@ -944,6 +1014,7 @@
     sessionStorage.removeItem(studioBindingKey()); studioBinding = null;
     studioDirty = false;
     element("#script-input").value = ""; state.storyboard = []; state.currentJob = null; state.videoJob = null; state.referenceImages = []; resetAssets(); clearVideoPreview();
+    restoreImageChannel("running", "1k");
     renderStoryboard(); renderReferenceImages(); renderVideoJob(); updateTextSummary(); updateVideoJobButton();
     element("#continue-existing").hidden = true; element("#script-input").focus();
     element("#studio-creation-title").textContent = "开始一部新作品";
@@ -1013,7 +1084,7 @@
     });
     return {
       script,
-      method: raw.method === "ican" ? "ican" : "running",
+      method: raw.method ?? "running",
       aspectRatio: validSelectValue("aspect-ratio", String(raw.aspect_ratio || ""), "16:9"),
       resolution: String(raw.resolution || (raw.method === "ican" ? "2.5k" : "1k")),
       visualStyle: validSelectValue("visual-style", String(raw.visual_style || ""), "电影感写实摄影"),
@@ -1037,10 +1108,10 @@
     input.disabled = true;
     try {
       const project = normalizeProject(JSON.parse(await file.text()));
+      audioEpoch++; imageEpoch++; videoEpoch++;
       element("#script-input").value = project.script;
       element("#aspect-ratio").value = project.aspectRatio;
-      element("#image-method").value = project.method;
-      updateImageChoices(project.resolution);
+      restoreImageChannel(project.method, project.resolution);
       element("#visual-style").value = project.visualStyle;
       element("#emotion").value = project.emotion;
       element("#speed").value = project.speed;
@@ -1057,7 +1128,7 @@
       renderVoices(); renderStoryboard(); renderAssets(); updateAssetProgress(); maybeEnableCompose(); scheduleQuote();
       element("#advanced-creation").open = true;
       const voiceNotice = project.voiceId && !importedVoice ? "；原音色当前不可用，已保留现有选择" : "";
-      message(element("#compose-message"), `已导入 ${project.scenes.length} 个分镜和生成参数${voiceNotice}。`, "success");
+      message(element("#compose-message"), `已导入 ${project.scenes.length} 个分镜和生成参数${voiceNotice}。${activeImageChannel() ? "" : inactiveChannelMessage}`, "success");
       studioBinding = null; sessionStorage.removeItem(studioBindingKey()); scheduleStudioDraft();
     } catch (error) {
       message(element("#compose-message"), error instanceof SyntaxError ? "项目文件不是有效的 JSON。" : errorText(error));
@@ -1160,7 +1231,7 @@
 
   element("#script-input").addEventListener("input", () => { invalidateStudioResults(); state.storyboard = []; renderStoryboard(); scheduleQuote(); }); element("#document-file").addEventListener("change", parseDocument); element("#clear-script").addEventListener("click", () => { invalidateStudioResults(); element("#script-input").value = ""; state.storyboard = []; renderStoryboard(); scheduleQuote(); setDocumentStatus(""); scheduleStudioDraft(); }); element("#generate-storyboard").addEventListener("click", generateStoryboard);
   element("#speed").addEventListener("input", (event) => { element("#speed-value").textContent = `${Number(event.target.value).toFixed(2)}×`; scheduleQuote(); }); element("#pitch").addEventListener("input", (event) => { const value = Number(event.target.value); element("#pitch-value").textContent = value > 0 ? `+${value}` : String(value); scheduleQuote(); }); element("#emotion-weight").addEventListener("input", (event) => { element("#emotion-weight-value").textContent = `${Math.round(Number(event.target.value) * 100)}%`; scheduleQuote(); }); element("#emotion").addEventListener("change", scheduleQuote);
-  element("#reset-settings").addEventListener("click", () => { element("#emotion").value = ""; element("#speed").value = 1; element("#pitch").value = 0; element("#emotion-weight").value = .65; element("#aspect-ratio").value = "16:9"; updateImageChoices(element("#image-method").value === "ican" ? "2.5k" : "1k"); element("#speed-value").textContent = "1.00×"; element("#pitch-value").textContent = "0"; element("#emotion-weight-value").textContent = "65%"; scheduleQuote(); });
+  element("#reset-settings").addEventListener("click", () => { element("#emotion").value = ""; element("#speed").value = 1; element("#pitch").value = 0; element("#emotion-weight").value = .65; element("#aspect-ratio").value = "16:9"; updateImageChoices("1k"); element("#speed-value").textContent = "1.00×"; element("#pitch-value").textContent = "0"; element("#emotion-weight-value").textContent = "65%"; scheduleQuote(); });
   element("#refresh-voices").addEventListener("click", loadVoices); element("#voice-file").addEventListener("change", (event) => { element("#upload-form").classList.toggle("show", Boolean(event.target.files[0])); if (event.target.files[0] && !element("#voice-name").value) element("#voice-name").value = event.target.files[0].name.replace(/\.[^.]+$/, ""); }); element("#upload-voice").addEventListener("click", uploadVoice); element("#reference-files").addEventListener("change", uploadReferenceImages); element("#create-video-job").addEventListener("click", createVideoJob); element("#refresh-video-jobs").addEventListener("click", loadVideoJobs); element("#preview-video").addEventListener("click", previewVideoResult); element("#submit-job").addEventListener("click", submitJob); element("#refresh-jobs").addEventListener("click", loadJobs); element("#compose-video").addEventListener("click", composeVideo); element("#save-to-project").addEventListener("click", saveToProjectWorkspace); element("#download-project").addEventListener("click", downloadProject); element("#import-project").addEventListener("change", importProject);
 
   document.querySelectorAll(".workspace-steps a").forEach((link) => link.addEventListener("click", (event) => {

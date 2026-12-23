@@ -5,9 +5,9 @@
 import './service-panel.css'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../../api'
-import IcanChannelHint from '../IcanChannelHint.vue'
+import CloudImageChannel from '../CloudImageChannel.vue'
 import CloudImageQuality from '../CloudImageQuality.vue'
-import { imageChoice } from '../../icanImageSizes'
+import { cloudImageSummary } from '../../cloudImageSizes'
 import SecretField from './SecretField.vue'
 import DefaultImageRoute from './DefaultImageRoute.vue'
 import { draftChanged, imageConcurrencyRules, imageProfileRules, isRhProfile, rhLabels, missingFields, parseExtraParameters, snapshotDraft } from '../../serviceDraft'
@@ -28,9 +28,7 @@ const profiles = ref([]), loading = ref(true), loadError = ref(''), busy = ref('
 const pool = computed(() => !!props.form.use_cloud_image_pool)
 const selected = computed(() => profiles.value.find((p) => p.id === props.form.image_profile_id) || null)
 const resolutions = computed(() => selected.value?.resolutions || ['1k', '2k', '4k'])
-const cloudSummary = computed(() => props.form.method === 'ican'
-  ? `ICAN · GPT Image 2.5 · ${imageChoice(props.form.size).quality}`
-  : `稳定版 · ${(props.form.image_resolution || '2k').toUpperCase()}`)
+const cloudSummary = computed(() => cloudImageSummary(props.form))
 const level = computed(() => loading.value ? '' : loadError.value ? 'error' : pool.value ? 'ready' : !selected.value ? 'missing' : selected.value.configured ? 'ready' : 'missing')
 
 function syncResolution() { if (pool.value) return; if (!resolutions.value.includes(props.form.image_resolution)) props.form.image_resolution = resolutions.value[0] || '1k' }
@@ -226,7 +224,7 @@ onMounted(load)
           <div class="svc-row-title"><span class="svc-current-main">号池出图 · {{ cloudSummary }}</span><span class="svc-badge ok">● 号池托管</span></div>
           <div class="svc-current-sub">下方个人配置保留不变，可以继续整理；关闭号池后按所选个人配置出图。</div>
           <div class="svc-current-fields">
-            <label class="svc-field"><span class="svc-label">图片生成渠道</span><IcanChannelHint :active="form.method === 'ican'"><select v-model="form.method"><option value="running">稳定版</option><option value="ican">ICAN · GPT Image 2.5</option></select></IcanChannelHint></label>
+            <label class="svc-field"><span class="svc-label">图片生成渠道</span><CloudImageChannel v-model="form.method" /></label>
             <CloudImageQuality :form="form" compact />
           </div>
         </template>

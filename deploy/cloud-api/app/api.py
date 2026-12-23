@@ -17,8 +17,8 @@ from .adapters.model_pool import model_pool
 from .adapters.payments import PaymentProduct, payment_provider
 from .adapters.ray_tts import ray_tts
 from .adapters.runninghub_image import runninghub_image
-from .adapters.ican_image import ican_image, image_type
-from . import ican_images
+from .adapters.apizn_image import apizn_image, image_type
+from . import apizn_contract, apizn_images, ican_images
 from .config import settings
 from .storyboard_free import StoryboardStageRequest, stage_payload
 from .deps import CurrentAdmin, CurrentUser, Db
@@ -766,9 +766,9 @@ def quote_video_job(
     _validate_video_voice(payload, user, db)
     request_json = payload.model_dump(mode="json", exclude={"client_job_id"})
     if payload.video.method == "ican":
-        if not ican_image.configured():
-            raise ServiceError("ICAN_NOT_CONFIGURED", "ICAN 尚未配置", 503)
-        ican_images.resolve_references(db, user.id, request_json["reference_image_urls"])
+        ican_images.retired()
+    elif payload.video.method == "apizn":
+        apizn_images.resolve_references(db, user.id, request_json["reference_image_urls"])
     else:
         request_json["reference_image_urls"] = _resolve_image_references(
             db, user, request_json["reference_image_urls"],
@@ -800,9 +800,10 @@ def create_one_click_video_job(
     _validate_video_voice(payload, user, db)
     request_json = payload.model_dump(mode="json", exclude={"client_job_id"})
     if payload.video.method == "ican":
-        if not ican_image.configured():
-            raise ServiceError("ICAN_NOT_CONFIGURED", "ICAN 尚未配置", 503)
+        # The service still permits an exact replay but blocks new ICAN jobs.
         ican_images.resolve_references(db, user.id, request_json["reference_image_urls"])
+    elif payload.video.method == "apizn":
+        apizn_images.resolve_references(db, user.id, request_json["reference_image_urls"])
     else:
         request_json["reference_image_urls"] = _resolve_image_references(
             db, user, request_json["reference_image_urls"],
@@ -1103,14 +1104,19 @@ def _resolve_image_references(db: Session, user: User, urls: list[str]) -> list[
 
 
 @router.post("/image-pool/account-status")
-def image_pool_account_status(user: CurrentUser, db: Db, provider: Literal["runninghub", "ican"] = "runninghub") -> dict[str, Any]:
+def image_pool_account_status(user: CurrentUser, db: Db, provider: Literal["runninghub", "ican", "apizn"] = "runninghub") -> dict[str, Any]:
     active = db.scalar(select(func.count()).select_from(ImagePoolJob).where(
         ImagePoolJob.provider == provider,
         ImagePoolJob.status.in_(["queued", "submitting", "running"])
     )) or 0
     if provider == "ican":
         return {"code": 0, "data": {"currentTaskCounts": active, "provider": provider,
-                "available": ican_image.configured() and bool(ican_images.prices())}}
+                "available": False, "retired": True}}
+    if provider == "apizn":
+        available = apizn_image.configured()
+        return {"code": 0, "data": {"currentTaskCounts": active, "provider": provider,
+                "available": available, "model": apizn_contract.MODEL,
+                "credits": str(settings.apizn_image_price_cny) if available else None}}
     return {
         "code": 0,
         "data": {
@@ -1129,7 +1135,9 @@ def image_pool_generate(
     idempotency_key: str | None = Header(None, alias="Idempotency-Key", max_length=180),
 ) -> dict[str, Any]:
     if payload.provider == "ican":
-        return ican_images.enqueue(db, user, payload, idempotency_key)
+        return ican_images.replay(db, user, payload, idempotency_key)
+    if payload.provider == "apizn":
+        return apizn_images.enqueue(db, user, payload, idempotency_key)
     if payload.model is not None or payload.size is not None:
         raise ServiceError("IMAGE_PARAMETERS_INVALID", "RunningHub 使用 aspectRatio/resolution", 422)
     if not runninghub_image.configured():
@@ -1180,7 +1188,7 @@ def image_pool_query(payload: ImagePoolQueryRequest, request: Request, user: Cur
     }.get(job.status, job.status.upper())
     data: dict[str, Any] = {"taskId": job.id, "status": public_status}
     data["provider"] = job.provider
-    if job.provider == "ican":
+    if job.provider in {"ican", "apizn"}:
         data["model"] = job.request_json["model"]
         data["reserved_credits"] = _credit(job.reserved_credits)
         data["released_credits"] = _credit(job.released_credits)
@@ -1198,8 +1206,9 @@ def image_pool_result(job_id: str, user: CurrentUser, db: Db) -> StreamingRespon
     job = _image_owned(db, user, job_id)
     if job.status != "completed" or not job.result_url or job.account_slot is None:
         raise ServiceError("IMAGE_NOT_READY", "图片尚未生成完成", 409)
-    if job.provider == "ican":
-        data = ican_images.read_image(job.result_url)
+    if job.provider in {"ican", "apizn"}:
+        images = apizn_images if job.provider == "apizn" else ican_images
+        data = images.read_image(job.result_url)
         return StreamingResponse(iter([data]), media_type=image_type(data), headers={"Cache-Control": "private, no-store"})
     chunks, content_type = runninghub_image.stream_result(
         slot=job.account_slot, url=job.result_url
@@ -1213,7 +1222,7 @@ async def image_pool_media_upload(
     user: CurrentUser,
     db: Db,
     file: UploadFile = File(...),
-    provider: Literal["runninghub", "ican"] = "runninghub",
+    provider: Literal["runninghub", "ican", "apizn"] = "runninghub",
 ) -> dict[str, Any]:
     data = await file.read(settings.image_pool_max_upload_bytes + 1)
     if not data or len(data) > settings.image_pool_max_upload_bytes:
@@ -1222,16 +1231,19 @@ async def image_pool_media_upload(
     if not content_type.startswith("image/"):
         raise ServiceError("IMAGE_UPLOAD_INVALID", "参考图文件类型不受支持", 415)
     if provider == "ican":
-        if len(data) > settings.ican_image_max_bytes:
+        ican_images.retired()
+    if provider == "apizn":
+        apizn_images.require_configured()
+        if len(data) > settings.apizn_image_max_bytes:
             raise ServiceError("IMAGE_UPLOAD_INVALID", "图片超过大小限制", 413)
         content_type = image_type(data)
         asset_id = new_id("imgasset")
-        key = ican_images.save_image(f"reference/{asset_id}.bin", data)
-        asset = ImagePoolMedia(id=asset_id, user_id=user.id, provider="ican", upstream_url=key,
+        key = apizn_images.save_image(f"reference/{asset_id}.bin", data)
+        asset = ImagePoolMedia(id=asset_id, user_id=user.id, provider=provider, upstream_url=key,
                                account_slot=0, content_type=content_type, size_bytes=len(data))
         db.add(asset)
         db.commit()
-        return {"code": 0, "data": {"media_id": asset.id, "provider": "ican",
+        return {"code": 0, "data": {"media_id": asset.id, "provider": provider,
                 "download_url": str(request.url_for("image_pool_media", asset_id=asset.id)),
                 "original_name": file.filename or "reference.png"}}
     attempted: set[int] = set()
@@ -1289,8 +1301,9 @@ def image_pool_media(asset_id: str, user: CurrentUser, db: Db) -> StreamingRespo
     ))
     if not asset:
         raise ServiceError("IMAGE_ASSET_NOT_FOUND", "找不到该参考图", 404)
-    if asset.provider == "ican":
-        data = ican_images.read_image(asset.upstream_url)
+    if asset.provider in {"ican", "apizn"}:
+        images = apizn_images if asset.provider == "apizn" else ican_images
+        data = images.read_image(asset.upstream_url)
         return StreamingResponse(iter([data]), media_type=image_type(data), headers={"Cache-Control": "private, no-store"})
     chunks, content_type = runninghub_image.stream_result(
         slot=asset.account_slot, url=asset.upstream_url
@@ -1298,17 +1311,20 @@ def image_pool_media(asset_id: str, user: CurrentUser, db: Db) -> StreamingRespo
     return StreamingResponse(chunks, media_type=content_type, headers={"Cache-Control": "private, no-store"})
 
 @router.get("/image-pool/models")
-def image_provider_models(user: CurrentUser, provider: Literal["ican"] = "ican") -> dict[str, Any]:
-    return {"code": 0, "data": ican_images.catalog()}
+def image_provider_models(user: CurrentUser, provider: Literal["ican", "apizn"] = "apizn") -> dict[str, Any]:
+    if provider == "ican":
+        return {"code": 0, "data": {"provider": "ican", "configured": False, "models": [], "retired": True}}
+    return {"code": 0, "data": apizn_images.catalog()}
 
 
 @router.post("/image-pool/quote")
 def image_provider_quote(payload: ImagePoolGenerateRequest, user: CurrentUser) -> dict[str, Any]:
     if payload.provider == "ican":
-        model = payload.model or settings.ican_image_model
-        size = (payload.size or "1024x1024").lower().replace("×", "x")
-        return {"code": 0, "data": {"provider": "ican", "model": model, "size": size,
-                **ican_images.price_quote(model, size)}}
+        ican_images.retired()
+    if payload.provider == "apizn":
+        model = payload.model or apizn_contract.MODEL
+        return {"code": 0, "data": {"provider": "apizn", "model": model, "size": payload.size,
+                **apizn_images.price_quote(model, payload.size)}}
     return {"code": 0, "data": {"provider": "runninghub", "reserved_credits": _credit(image_pool_reserve_credits())}}
 
 
