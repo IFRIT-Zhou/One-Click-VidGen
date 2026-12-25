@@ -534,6 +534,9 @@ from .announcements import router as announcements_router
 app.include_router(announcements_router)
 from .image_studio import router as image_studio_router
 app.include_router(image_studio_router)
+if local_auth_enabled():
+    from .drama3_component import router as drama3_component_router
+    app.include_router(drama3_component_router)
 from .comfyui_bridge import router as comfyui_bridge_router
 app.include_router(comfyui_bridge_router)
 from .managed_comfyui import router as managed_comfyui_router

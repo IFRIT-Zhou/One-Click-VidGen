@@ -157,6 +157,11 @@ export const api = {
   startTts: () => requestJSON('/api/tts/start', { method: 'POST' }),
   localTtsComponent: () => requestJSON('/api/tts/local-component'),
   installLocalTtsComponent: () => requestJSON('/api/tts/local-component/install', { method: 'POST' }),
+  drama3Component: () => requestJSON('/api/tts/drama3-component'),
+  installDrama3Component: (accepted) => requestJSON('/api/tts/drama3-component/install', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ accept_license: accepted === true }),
+  }),
   plugins: () => requestJSON('/api/plugins'),
   togglePlugin: (folder) => requestJSON(`/api/plugins/${encodeURIComponent(folder)}/toggle`, { method: 'POST' }),
   openPluginsFolder: () => requestJSON('/api/plugins/open-folder', { method: 'POST' }),

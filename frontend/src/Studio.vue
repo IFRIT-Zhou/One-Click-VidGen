@@ -725,7 +725,8 @@
                   <span class="muted small">{{ ttsEngineProviderLabel }}</span>
                 </div>
               </div>
-              <p v-if="ttsEngine === 'drama3'" class="local-tts-hardware-note">Drama 3 本地试验 · Built with Fish Audio。建议 24GB 显卡，串行配音；使用有授权的参考音频。暂不支持 IndexTTS 情绪参数，未接入云端。{{ health.drama3_online ? '组件就绪' : '组件尚未就绪，请先独立部署' }}</p>
+              <p v-if="ttsEngine === 'drama3'" class="local-tts-hardware-note">Drama 3 本地试验 · Built with Fish Audio。建议 24GB 显卡，串行配音；使用有授权的参考音频。暂不支持 IndexTTS 情绪参数，未接入云端。{{ health.drama3_online ? '组件就绪' : session.auth_mode === 'local' ? '组件尚未就绪' : '仅支持在 OCV 本地免登录模式下安装' }}</p>
+              <Drama3Install v-if="ttsEngine === 'drama3' && !health.drama3_online && session.auth_mode === 'local'" @ready="refresh" />
               <div v-if="ttsEngine === 'drama3'" class="drama3-reference-auto"><button class="ghost-btn compact-btn" type="button" :disabled="drama3ReferenceBusy || !form.tts_voice_id" @click="transcribeDrama3Reference">{{ drama3ReferenceBusy ? '听写中…' : '自动听写参考音频' }}</button><small class="muted">{{ drama3ReferenceMessage || '用本机语音识别自动填写下方文字稿，不花钱' }}</small></div>
               <label v-if="ttsEngine === 'drama3'" class="stack"><span>参考音频文字稿（必填，须与参考音频逐字对应）</span><textarea v-model="form.drama3_reference_text" maxlength="2000" rows="3" placeholder="请填写参考音频实际说出的内容，不是待生成文案。"/></label>
               <div v-if="ttsEngine === 'indextts25'" class="local-tts-hardware-note">
@@ -1618,6 +1619,7 @@ import CodexBridgePanel from './components/CodexBridgePanel.vue'
 import OcvMcpEndpointPanel from './components/OcvMcpEndpointPanel.vue'
 import AgentBudgetSettings from './components/AgentBudgetSettings.vue'
 import ModelInstallGuide from './components/ModelInstallGuide.vue'
+import Drama3Install from './components/Drama3Install.vue'
 import { useStyleLibrary } from './useStyleLibrary'
 import { useAppearance } from './useAppearance'
 import TaskConsole from './components/TaskConsole.vue'
@@ -1650,7 +1652,7 @@ import DynamicTextModeSelector from './components/DynamicTextModeSelector.vue'
 import ResizableShotWorkspace from './components/ResizableShotWorkspace.vue'
 import WorkspacePanels from './components/WorkspacePanels.vue'
 import { dynamicTextModeLabel } from './dynamicTextMode'
-export default { components: { GuidedPromptReview, AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, CloudImageChannel, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, QwenVoiceControls, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
+export default { components: { GuidedPromptReview, AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, CloudImageChannel, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, QwenVoiceControls, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, Drama3Install, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
 
 // 任务时间：列表里显示相对时间，悬停显示完整时间。后端时间戳为秒。
 function formatJobTime(seconds, full = false) {

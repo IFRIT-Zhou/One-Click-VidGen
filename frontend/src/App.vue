@@ -647,7 +647,8 @@
                   <span class="muted small">{{ ttsEngineProviderLabel }}</span>
                 </div>
               </div>
-              <p v-if="ttsEngine === 'drama3'" class="local-tts-hardware-note">Drama 3 本地试验 · Built with Fish Audio。建议 24GB 显卡，串行配音；使用有授权的参考音频。暂不支持 IndexTTS 情绪参数，未接入云端。{{ health.drama3_online ? '组件就绪' : '组件尚未就绪，请先独立部署' }}</p>
+              <p v-if="ttsEngine === 'drama3'" class="local-tts-hardware-note">Drama 3 本地试验 · Built with Fish Audio。建议 24GB 显卡，串行配音；使用有授权的参考音频。暂不支持 IndexTTS 情绪参数，未接入云端。{{ health.drama3_online ? '组件就绪' : session.auth_mode === 'local' ? '组件尚未就绪' : '仅支持在 OCV 本地免登录模式下安装' }}</p>
+              <Drama3Install v-if="ttsEngine === 'drama3' && !health.drama3_online && session.auth_mode === 'local'" @ready="refresh" />
               <div v-if="ttsEngine === 'drama3'" class="drama3-reference-auto"><button class="ghost-btn compact-btn" type="button" :disabled="drama3ReferenceBusy || !form.tts_voice_id" @click="transcribeDrama3Reference">{{ drama3ReferenceBusy ? '听写中…' : '自动听写参考音频' }}</button><small class="muted">{{ drama3ReferenceMessage || '用本机语音识别自动填写下方文字稿，不花钱' }}</small></div>
               <label v-if="ttsEngine === 'drama3'" class="stack"><span>参考音频文字稿（必填，须与参考音频逐字对应）</span><textarea v-model="form.drama3_reference_text" maxlength="2000" rows="3" placeholder="请填写参考音频实际说出的内容，不是待生成文案。"/></label>
               <div v-if="ttsEngine === 'indextts25'" class="local-tts-hardware-note">
@@ -2092,7 +2093,8 @@
               </div>
             </div>
 
-              <p v-if="ttsEngine === 'drama3'" class="local-tts-hardware-note">Drama 3 本地试验 · Built with Fish Audio。建议 24GB 显卡，串行配音；使用有授权的参考音频。暂不支持 IndexTTS 情绪参数，未接入云端。{{ health.drama3_online ? '组件就绪' : '组件尚未就绪，请先独立部署' }}</p>
+              <p v-if="ttsEngine === 'drama3'" class="local-tts-hardware-note">Drama 3 本地试验 · Built with Fish Audio。建议 24GB 显卡，串行配音；使用有授权的参考音频。暂不支持 IndexTTS 情绪参数，未接入云端。{{ health.drama3_online ? '组件就绪' : session.auth_mode === 'local' ? '组件尚未就绪' : '仅支持在 OCV 本地免登录模式下安装' }}</p>
+              <Drama3Install v-if="ttsEngine === 'drama3' && !health.drama3_online && session.auth_mode === 'local'" @ready="refresh" />
               <div v-if="ttsEngine === 'drama3'" class="drama3-reference-auto"><button class="ghost-btn compact-btn" type="button" :disabled="drama3ReferenceBusy || !form.tts_voice_id" @click="transcribeDrama3Reference">{{ drama3ReferenceBusy ? '听写中…' : '自动听写参考音频' }}</button><small class="muted">{{ drama3ReferenceMessage || '用本机语音识别自动填写下方文字稿，不花钱' }}</small></div>
               <label v-if="ttsEngine === 'drama3'" class="stack"><span>参考音频文字稿（必填，须与参考音频逐字对应）</span><textarea v-model="form.drama3_reference_text" maxlength="2000" rows="3" placeholder="请填写参考音频实际说出的内容，不是待生成文案。"/></label>
             <div v-if="ttsEngine === 'indextts25'" class="local-tts-hardware-note module1-hardware-note">
@@ -2717,6 +2719,7 @@ import CloudImageQuality from './components/CloudImageQuality.vue'
 import { useWorkspace } from './useWorkspace'
 import ReferenceMaterials from './components/ReferenceMaterials.vue'
 import ModelInstallGuide from './components/ModelInstallGuide.vue'
+import Drama3Install from './components/Drama3Install.vue'
 import DynamicTextModeSelector from './components/DynamicTextModeSelector.vue'
 import ShotPlanningLimit from './components/ShotPlanningLimit.vue'
 import GuidedServiceRoutes from './components/GuidedServiceRoutes.vue'
@@ -2730,5 +2733,5 @@ export default {
       catch (error) { window.alert(error.message || '暂时无法重试，请查看任务日志。') }
     },
   },
-  components: { Announcements, CloudImageChannel, GuidedServiceRoutes, GuidedPromptReview, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, QwenVoiceControls, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, DynamicTextModeSelector, ReferenceMaterials }, setup: useWorkspace }
+  components: { Announcements, CloudImageChannel, GuidedServiceRoutes, GuidedPromptReview, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, QwenVoiceControls, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, Drama3Install, DynamicTextModeSelector, ReferenceMaterials }, setup: useWorkspace }
 </script>

@@ -21,6 +21,15 @@ def ready():
     return exe.is_file() and model.is_file() and model.stat().st_size == 20325204480
 
 
+def engine_env():
+    """Use the portable CUDA 12 libraries for audio.cpp only."""
+    env = os.environ.copy()
+    torch_lib = ROOT / 'runtime/python/Lib/site-packages/torch/lib'
+    if os.name == 'nt' and torch_lib.is_dir() and not env.get('OCV_DRAMA3_HOME'):
+        env['PATH'] = os.pathsep.join((str(torch_lib), env.get('PATH', '')))
+    return env
+
+
 def validate_reference_audio(voice: Path) -> float:
     """Validate the selected asset before planning or loading the model."""
     voice = Path(voice)
@@ -103,7 +112,7 @@ def synthesize(text: str, destination: Path, voice: Path, reference_text: str):
                '--out', str(destination)]
     try:
         with generation_lock():
-            result = subprocess.run(command, capture_output=True, encoding='utf-8', errors='replace',
+            result = subprocess.run(command, capture_output=True, encoding='utf-8', errors='replace', env=engine_env(),
                                     timeout=600, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if result.returncode:
             raise RuntimeError('Drama 3 合成失败：' + result.stderr[-1200:])

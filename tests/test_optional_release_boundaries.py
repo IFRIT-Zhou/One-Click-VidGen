@@ -4,6 +4,14 @@ from tools.create_portable_archive import is_excluded
 
 
 class OptionalReleaseBoundaries(unittest.TestCase):
+    def test_drama3_installer_ships_without_the_optional_runtime(self):
+        from tools.portable_release_audit import REQUIRED_FILES, FORBIDDEN_PATHS
+        self.assertIn('runtime/drama3-eval', FORBIDDEN_PATHS)
+        for name in ('backend/app/drama3_component.py', 'backend/app/drama3_local.py',
+                     'frontend/src/components/Drama3Install.vue', 'docs/DRAMA3_LOCAL.md'):
+            self.assertIn(name, REQUIRED_FILES)
+            self.assertFalse(is_excluded(Path(name), without_local_tts=True, without_models=True))
+
     def test_private_optional_runtimes_never_packaged(self):
         for path in ('runtime/drama3-eval/engine/audiocpp_cli.exe',
                      'runtime/drama3-eval/models/model.gguf',

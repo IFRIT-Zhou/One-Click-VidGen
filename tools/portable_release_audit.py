@@ -17,6 +17,10 @@ else:
 
 
 REQUIRED_FILES = (
+    "backend/app/drama3_local.py",
+    "backend/app/drama3_component.py",
+    "frontend/src/components/Drama3Install.vue",
+    "docs/DRAMA3_LOCAL.md",
     "backend/app/local_tela.py",
     "backend/app/tela_migration.py",
     "backend/app/tela_delta.py",
@@ -64,6 +68,7 @@ LOCAL_TTS_MODEL_FILES = (
 )
 
 FORBIDDEN_PATHS = (
+    "runtime/drama3-eval",
     "runtime/agent-mailbox",
     "runtime/ocv_mcp",
     "runtime/temp",
