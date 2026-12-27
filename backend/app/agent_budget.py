@@ -13,12 +13,14 @@ from pathlib import Path
 import threading
 import time
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from .auth import require_user
 from . import agent_production_receipts as receipts
+from . import agent_supervision as supervision
 
 router = APIRouter(prefix='/api/agent')
 ROOT = Path(__file__).resolve().parents[2] / 'workspace' / 'agent_activity'
@@ -198,7 +200,8 @@ def _preferences(user_id) -> dict:
         data = Preferences.model_validate(raw).model_dump()
     except (OSError, ValueError, AttributeError):
         data, updated = Preferences().model_dump(), None
-    return {**data, 'meaning': CONFIRM_MODES[data['confirm_mode']], 'set_by_user': updated is not None,
+    return {**data, 'production_supervision': supervision.enabled(_dir(user_id)),
+            'meaning': CONFIRM_MODES[data['confirm_mode']], 'set_by_user': updated is not None,
             'updated_at': updated}
 
 
@@ -215,6 +218,79 @@ def set_preferences(data: Preferences, request: Request):
     with _lock:
         _write_json(_dir(user) / 'preferences.json', {**data.model_dump(), 'updated_at': time.time()})
     return _preferences(user)
+
+
+@router.get('/supervision')
+def get_supervision(request: Request, id: str = '', revision: int = 0):
+    """Local account's switch and recent film reviews. Opening the panel never runs a model."""
+    root = _dir(require_user(request)['id'])
+    return supervision.read(root, id, revision)
+
+
+@router.put('/supervision')
+def set_supervision(data: supervision.Setting, request: Request):
+    """Workbench only. Deliberately not a writable MCP preference."""
+    root = _dir(require_user(request)['id'])
+    with _lock:
+        _write_json(root / supervision.SETTINGS, data.model_dump())
+    return data
+
+
+@router.post('/supervision/reviews')
+def review_production(data: supervision.Review, request: Request):
+    root = _dir(require_user(request)['id'])
+    with _lock:
+        return supervision.record(root, data, _write_json)
+
+
+class SetupChoices(BaseModel):
+    """Expressed intent only. Never proof of authentication, permission, or a paid order."""
+    model_config = ConfigDict(extra='forbid')
+    status: Literal['completed', 'skipped']
+    language: Literal['keep', 'personal', 'pool', 'later'] = 'keep'
+    video: Literal['keep', 'personal', 'local', 'pool', 'later'] = 'keep'
+    assets: Literal['keep', 'configure', 'later'] = 'keep'
+
+
+def _setup_signals(user):
+    from . import ocv_mcp_endpoint as endpoint
+    from .cloud_client import cloud_client_for
+
+    return dict(
+        cloud_signed_in=endpoint._readiness_flag(
+            lambda: cloud_client_for(int(user)).session_snapshot()['authenticated']),
+        services=endpoint._personal_services(),
+        has_asset_roots=bool(endpoint._settings().get('upload_roots')),
+    )
+
+
+@router.get('/setup')
+def agent_setup(request: Request):
+    """No provider checks, automatic sign-in, permission grants or calls to models."""
+    user = require_user(request)['id']
+    try:
+        choices = SetupChoices.model_validate_json((_dir(user) / 'setup.json').read_bytes())
+    except FileNotFoundError:
+        choices = None
+    except (ValueError, OSError) as exc:
+        raise HTTPException(500, '初次设置记录无法读取，请保留原文件') from exc
+    return dict(first_run=choices is None, completed=choices is not None,
+                user_choices=choices.model_dump() if choices else None,
+                preferences=_preferences(user), **_setup_signals(user),
+                next_step=('仅首次设置或整片委托时简问接口或号池、整片监督和素材目录，可跳过。'
+                           '整片强烈建议开启监督，能查漏镜和静图替代；已明确关闭则尊重选择。'
+                           if choices is None else '已有记录，不重复询问。按当前实际可用服务和用户授权工作。'),
+                notice='偏好不代表已切换服务、已登录或已授权。监督和素材目录由用户在 AI 助手修改。')
+
+
+@router.put('/setup')
+def save_agent_setup(data: SetupChoices, request: Request):
+    user = require_user(request)['id']
+    with _lock:
+        if data.status == 'skipped':
+            data = SetupChoices(status='skipped')
+        _write_json(_dir(user) / 'setup.json', data.model_dump())
+    return {'completed': True, 'user_choices': data.model_dump(), 'settings_changed': False}
 
 
 @router.post('/budget/reset-usage')

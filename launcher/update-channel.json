@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.26.0",
-  "release_order": 2026122600,
-  "display_version": "2026.12.26.0 Drama 3 本地按需安装",
+  "release_id": "2026.12.28.1",
+  "release_order": 2026122801,
+  "display_version": "2026.12.28.1 整片监督、首次设置与多接口节点",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.26.0/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.28.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "新增 Drama 3 本地按需安装。在本地免登录工作台的声音设置选择「本地 GPU · Drama 3（试验）」，阅读并同意许可，点击下载后才会获取组件（约 19.4 GiB，建议预留 24 GiB）。支持断点续传和校验。更新包不含 Drama 3 模型和引擎，不替换 IndexTTS，不走集群。请等任务结束再更新并重启 OCV。",
-  "content_fingerprint": "06ec9365675f21a4caf2df24f49b0aecc27c7b40880afd76b656cc2be98b30fa"
+  "notes": "新增可跳过的 AI 首次设置、语言与视频多节点管理。AI 经确认后可预填公开参数和切换节点，Key 只在 OCV 本机填写。整片监督默认开启，可由用户关闭；普通场景优先推荐 OCV 动态视频，原理和精确数据推荐 Vibe。开工看分镜、制作查漏镜、交片按剪辑记录核对。监督不改变授权或预算。请在任务结束后更新并重启 OCV，重新连接 AI 并新开对话。",
+  "content_fingerprint": "ea44b0810728d26cf4f1c403fd6a291c5cee0f689b045211c681593cd0ae4b88"
 }

@@ -22,6 +22,13 @@ def group(identity, *ids):
 
 
 class InternalPlanningDurationTests(unittest.TestCase):
+    def test_dynamic_first_without_extending_the_group_contract(self):
+        ask = Mock(return_value={'shots': [group('a', 's0'), group('b', 's1')]})
+        plan_groups({}, scenes_for(4, 8), {}, ask)
+        prompt = ask.call_args_list[0].args[0]
+        for text in ('普通场景优先 OCV 动态视频', '原理', 'Vibe', '留白', '原始证据', 'kind:"static|video"'):
+            self.assertIn(text, prompt)
+
     def test_default_at_limit_and_one_millisecond_over(self):
         maximum = max_video_duration()
         scenes = scenes_for(maximum, maximum + .001)

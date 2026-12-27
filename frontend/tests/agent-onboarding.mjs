@@ -55,6 +55,8 @@ try {
     const ok = result => new Response(JSON.stringify(result))
     window.fetch = async (url, {method = 'GET', body, headers} = {}) => {
       state.calls.push(method + ' ' + url)
+      if (url === '/api/codex-bridge/info' && method === 'GET') return ok({ client_path: 'mock-client' })
+      if (method === 'GET' && ['/api/codex-bridge/drafts?include_archived=true', '/api/codex-bridge/projects'].includes(url)) return ok({ items: [] })
       if (url === '/api/agent/production-receipts' && method === 'GET') return state.receipts
         ? ok(state.receipts) : new Response('{"detail":"private-error"}', { status:404 })
       if (url.startsWith('/api/agent/activity?')) return ok({ budget: state.budget, items: [] })
@@ -166,13 +168,25 @@ try {
   assert.equal(await page.$eval('.service-help', el => el.open), false)
   await click('.service-help summary')
   assert.match(await content('.service-help'), /本地 Tela.*还没配.*没登录云端.*浏览器打开对应设置页.*不要发到聊天里/s)
+  assert.match(await content('.service-help'), /首次设置.*预填自定义语言和视频节点.*刷新节点.*补填 Key.*保存后再选择是否设为当前/s)
   assert.match(await content('.service-help'), /语言模型.*图像接口.*视频接口.*Qwen 配音/s)
   assert.match(await content('.service-help'), /注册新账户.*服务概览.*使用号池.*集群.*稳定版.*5% 托管费.*固定报价不再加收/s)
   await checkFit()
   await click('.service-help summary')
   assert.ok(await page.$('.agent-check .prompt-success'))
   assert.equal(await page.$('.agent-examples .prompt-success'), null)
-  const buttons = await page.$$('.example-list button')
+  const [setup, ...buttons] = await page.$$('.example-list button')
+  assert.equal(await setup.evaluate(el => el.textContent), '首次设置')
+  assert.equal(await setup.evaluate(el => el.getAttribute('aria-pressed')), 'true')
+  await click('.agent-examples .copy-prompt')
+  const setupPrompt = await clipboard()
+  assert.equal(setupPrompt, await content('.example-text p'))
+  assert.match(setupPrompt, /首次设置.*先检查连接和已有配置.*自己的 API.*登录号池.*以后再说/)
+  assert.match(setupPrompt, /整片制作.*监督.*强烈建议开启.*漏镜.*动态镜头.*换成静图.*不代表同意付费.*已关闭就不再问/)
+  assert.match(setupPrompt, /素材目录.*可以跳过.*只用工具箱/)
+  assert.match(setupPrompt, /我确认后预填接口地址、模型和协议.*Key 我自己在 OCV 本机粘贴/)
+  assert.match(setupPrompt, /不要代登录、授权目录、生成或付费/)
+  assert.doesNotMatch(setupPrompt, /等我确认后再上传、修改或生成/)
   assert.equal(buttons.length, 8)
   assert.equal(await buttons[4].evaluate(el => el.textContent), '按原稿做口播')
   for (const button of buttons) {
@@ -180,12 +194,19 @@ try {
     await click('.agent-examples .copy-prompt')
     assert.equal(await clipboard(), await content('.example-text p'))
     assert.match(await clipboard(), /等我确认/)
+    if (buttons.indexOf(button) < 4) assert.doesNotMatch(await clipboard(), /整片监督|开启监督|漏镜|分镜方案/)
     if (button === buttons[4]) {
       assert.match(await clipboard(), /不改稿.*ocv_guide.*ocv_connection.*没连上就停下.*出镜还是只用旁白/)
       assert.match(await clipboard(), /授权.*原声.*对口型.*样片的制作方案.*不擅自改成配图轮播.*不用代码编曲/)
     }
     if (button === buttons[5]) assert.match(await clipboard(), /我来写解说词.*OCV.*实拍或代码动画/)
-    if (button === buttons[6]) assert.match(await clipboard(), /按我的原稿.*没收到原稿就先问我要/)
+    if (button === buttons[5] || button === buttons[6]) {
+      assert.match(await clipboard(), /优先推荐 OCV 动态视频.*原理.*Vibe 图解动画.*由我/)
+    }
+    if (button === buttons[6]) {
+      assert.match(await clipboard(), /按我的原稿.*没收到原稿就先问我要/)
+      assert.match(await clipboard(), /整片监督设置.*开启时核对漏镜.*关闭就不再问/)
+    }
     assert.doesNotMatch(await clipboard(), /ocv_open_settings|注册|号池|托管费/)
   }
   assert.deepEqual((await calls()).sort(), ['GET /api/agent/activity?limit=200&include_edits=true','GET /api/agent/production-receipts','GET /api/ocv-mcp-endpoint','GET /api/ocv-mcp-endpoint/imports'])
@@ -447,6 +468,16 @@ try {
   await screen('phone')
   await checkFit()
   assert.equal(await page.$eval('.ab-period', el => getComputedStyle(el).display), 'block')
+  // The compact project handoff must respect the same preference, without implicitly authorizing a run.
+  await page.evaluate(async () => {
+    const { createApp } = await import('/agent-test-entry.js')
+    const { default: Bridge } = await import('/src/components/CodexBridgePanel.vue')
+    createApp(Bridge, { compact: true }).mount(document.body.appendChild(document.createElement('div')))
+  })
+  await page.waitForSelector('.bridge-tools button')
+  await page.click('.bridge-tools button')
+  assert.match(await clipboard(), /只做素材不问整片设置.*优先推荐 OCV 动态视频.*Vibe 图解动画.*最终由我决定/)
+  assert.match(await clipboard(), /已关闭就不再询问，不得自行开启.*监督不等于授权付费.*不授权生成、付费或删除/s)
   assert.deepEqual(errors, [])
   console.log('AI onboarding: read-only entry, prompts, registration, opt-in upload upgrade, URL privacy, imports, revocation, permission refresh, failed restart, budget, setup and account restrictions passed')
 } finally {

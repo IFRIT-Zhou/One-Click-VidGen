@@ -24,6 +24,11 @@ def group(prefix, base, rows):
 
 group('', '/api', '''
 runtime|GET|/runtime-state|read|读取 OCV 当前运行状态。
+agent_setup|GET|/agent/setup|read|连接后只读核对首次使用情况、偏好及服务摘要。仅在 first_run 且用户要装机引导或准备整片时一次简问，允许跳过。仅查连接或单项取材不打扰。偏好不等于实际配置、登录或授权。
+agent_setup_save|PUT|/agent/setup|edit|仅记录用户明确选择或跳过的初始偏好：body.status=completed/skipped，language、video、assets 见实时参数。不改实际服务、监督开关、目录权限或预算，不代登录。
+agent_service_nodes|GET|/agent/service-nodes|read|查看不含密钥的语言和视频节点，query.kind 可选 language 或 video。只读，不做试调用。
+agent_service_node_save|PUT|/agent/service-nodes|edit|经用户确认后预填公开节点。body.kind 为 language 或 video，编辑时带 id；核对 name、base_url、model、协议和路径，详查 Schema。不可传密钥、口令或带凭据的地址，不擅自改址沿用旧密钥。用户在工作台「接口与服务」自行填 Key。
+agent_service_node_activate|POST|/agent/service-nodes/{identity}/activate|edit|切换已保存的语言或视频节点。先查 ocv_agent_service_nodes，向用户核对目标、影响并获明确确认。path.identity 为返回的 16 位十六进制节点编号。切换不代表允许外发或生成。
 agent_assets|GET|/agent/tools/video/assets/list|read|续作不需要项目，按当前用户查设计音色、单项配音、图片工作室和独立视频。query.ids 以逗号分隔任务编号（最多 50，按传入顺序），或按 kind=voice_design/tts/image/video/all、offset、limit（默认 20，最多 50）翻页。include_text=true 可取输入短摘要。完成后 result 有本地文件、尺寸或时长、受控 uri 和 http_download。视频另查队位与 recommended_trim（秒）。长回执按 summary.next_page 调 ocv_result。missing_ids 不等于未提交，不自动重投。
 agent_toolbox|GET|/agent/toolbox|read|本机可用的制作工具：FFmpeg/ffprobe 路径、OCV 自带 Python 及已装库（numpy、OpenCV、Pillow 等）、Node 与 Remotion、中文字体、显卡，以及 OCV 锚定动效渲染器的命令行用法。外部剪辑或叠加精确动画时用，非执行接口。
 agent_music_analyze|POST|/agent/tools/music/analyze|read|背景音乐卡点：body.audio_id 用本人的 ocv_upload 回执 asset.id 或 ocv_uploads 中音频的 id。可选 start_s、duration_s（默认 60、最多 300 秒）、fps。返回选段内全部重音候选 events（相对秒数 time_s、从 0 起的 frame、相对强度 strength、频段 band）、能量曲线和可为空的 tempo。可选 target_s（0.25–600 秒）另给选段回接或跳剪建议 edit_suggestions，仅供试听；保留曲尾须选段覆盖到文件末尾（reaches_file_end=true）。长结果按 result_id 用 ocv_result 取 /edit_suggestions 或分页取 /events 和 /energy_dbfs。仅本地分析，不建项目、不计费、不改变配音和剪辑。
@@ -55,8 +60,10 @@ agent_video_batch_confirm|POST|/agent/tools/video/batch/confirm|generate|独立�
 agent_video_batch_status|GET|/agent/tools/video/batch/{batch_id}|read|只查原批次进度、逐镜状态和费用。按 task_ids 用 ocv_agent_assets 批量取回素材；预留不是实扣，未知不是零。
 agent_video_batch_resume|POST|/agent/tools/video/batch/{batch_id}/resume|generate|继续原集群 H3 批次，可派发已批准、仍有效且尚未提交的付费镜头，不重复计入 AI 预算。过期仅查；只查进度请用 ocv_agent_video_batch_status。
 agent_video_batch_cancel|POST|/agent/tools/video/batch/{batch_id}/cancel|edit|停止原批次后续派发，已提交的镜头仍可能计费；逐镜查状态和结算。
-agent_preferences|GET|/agent/preferences|read|读取用户希望 AI 怎样工作：confirm_mode（each_step 每个关键节点停下确认【默认】/ before_cost 只在收费生成前确认 / autopilot 在 AI 预算内一键直出）及 note（其他习惯）。开始制作前先读；set_by_user=false 表示用户还没设定，按默认 each_step。
-agent_preferences_save|PUT|/agent/preferences|edit|保存用户的工作方式偏好（confirm_mode、note）。只有用户在对话中明确表达时才保存，写用户原意，不要替用户选择或为了省事改成 autopilot。花费上限仍由用户在界面设定的 AI 预算控制。
+agent_preferences|GET|/agent/preferences|read|开始制作前先读：confirm_mode（each_step 每个关键节点停下确认【默认】/ before_cost 只在收费生成前确认 / autopilot 在 AI 预算内一键直出）、note（其他习惯）。set_by_user=false 按默认 each_step。整片另看 production_supervision（默认开启，只有用户在工作台可改），开启时按 creation 指引先展示画面分工。
+agent_preferences_save|PUT|/agent/preferences|edit|仅保存用户明确表达的工作方式（confirm_mode、note）。不要替用户选择或为了省事改成 autopilot。不能改整片监督开关或 AI 预算。
+agent_supervision|GET|/agent/supervision|read|整片制作（含外剪）强烈建议开启监督，查开关 enabled 和已有记录 reports。仅用户能在工作台改开关，已关闭就跳过。单项取材、局部返修不要求登记。
+agent_supervision_review|POST|/agent/supervision/reviews|edit|仅监督开启的整片制作：默认 more_video，普通场景优先 OCV 动态视频，原理与精确数据用 Vibe。首次批量生成前 plan 登记全稿和镜表并向用户展示分工；progress 核对变更，delivery 按真实剪辑对账。后续传原 id、最新 revision 和完整镜表。查 creation、protocol；本地记录不收费，不授权生成；缺实绩报未核验。
 agent_activity|GET|/agent/activity|read|读取 AI 通过 MCP 做过的修改与生成记录，query.project 可按项目筛选。提交不代表完成，预算用量不是账单。交片分工用 ocv_agent_production_receipts。
 agent_production_receipts|GET|/agent/production-receipts|read|查看「AI 助手 → AI 制作回执」。reports 是最近 5 份分工，recent 是最近 50 项制作记录，可能来自不同作品。只认 items 中 completed 的 OCV 成果；external 只是 AI 自述。无记录不能推断来源、不能重投。
 agent_production_receipt_save|POST|/agent/production-receipts|edit|交片时在本机记录本次分工。body.plan_ids 填本次制作计划号，task_ids 可填复用的独立素材任务号，合计最多 50 个；external 只填自己在 OCV 外完成的环节，不填用户素材。返回回执 id，OCV 自行核对结果；不生成、不收费。

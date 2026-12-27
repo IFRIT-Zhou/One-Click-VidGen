@@ -53,3 +53,4 @@ if (-not $NoRegister) {
 }
 Write-Output '没有启动 OCV、没有修改任何制作项目，也没有提交模型任务。'
 Write-Output '启动 OCV 后，mcp_server.py --check 只验证连接组件能否访问 OCV。请在目标 AI 里新开任务，发送「AI 助手」页的检查指令确认实际连接。'
+Write-Output '连接后可发送「请带我做 OCV 首次设置」，按需选择个人 API 或号池、整片监督和素材目录。可以跳过；密钥只在本机 OCV 填写，别发给 AI。'

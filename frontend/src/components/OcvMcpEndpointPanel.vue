@@ -1,10 +1,13 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, inject, onMounted, ref } from 'vue'
 import { requestJSON } from '../api'
 import AgentPromptCard from './AgentPromptCard.vue'
 import AgentProductionReceipt from './AgentProductionReceipt.vue'
+import AgentSupervision from './AgentSupervision.vue'
 
 const props = defineProps({ onboarding: Boolean })
+const workspace = inject('ocv', null)
+const session = computed(() => workspace?.session)
 const endpoint = '/api/ocv-mcp-endpoint'
 const state = ref(null), draft = ref({}), rootsText = ref('')
 const busy = ref(''), message = ref(''), error = ref(''), manualCopy = ref('')
@@ -225,6 +228,7 @@ onMounted(refresh)
           <button type="button" @click="jump('agent-permissions')">AI 权限<template v-if="!locked">{{ state.settings.allow_generation ? ' · 允许生成' : ' · 未开放生成' }}</template></button>
         <button type="button" @click="jump('agent-budget')">AI 预算</button>
         <button type="button" @click="jump('agent-receipt')">制作回执</button>
+        <button type="button" @click="jump('agent-supervision')">整片监督</button>
         <button type="button" @click="jump('agent-activity')">操作记录</button>
       </nav>
     </header>
@@ -354,6 +358,9 @@ onMounted(refresh)
       <AgentPromptCard v-if="onboarding" check :web="web" :busy="!!busy" :feedback="promptFeedback" @copy="copyPrompt" />
     </div>
     <AgentPromptCard v-if="onboarding" :busy="!!busy" :feedback="promptFeedback" @copy="copyPrompt" @clear="promptFeedback = null" />
+
+    <AgentSupervision v-if="onboarding" :key="session?.auth_mode + ':' + session?.user?.id"
+      :signed-in="session?.user?.id != null" />
 
     <article id="agent-permissions" class="permissions" tabindex="-1">
       <div class="mcp-row">

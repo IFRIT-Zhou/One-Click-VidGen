@@ -6,6 +6,7 @@ import './service-panel.css'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { api, requestJSON } from '../../api'
 import SecretField from './SecretField.vue'
+import ServiceNodes from './ServiceNodes.vue'
 import { draftChanged, languageAccountRules, languagePresetRules, missingFields, snapshotDraft } from '../../serviceDraft'
 
 const props = defineProps({
@@ -17,6 +18,7 @@ const props = defineProps({
   runtimeError: { type: String, default: '' },
 })
 const emit = defineEmits(['keys', 'state'])
+const nodeLocked = ref(false), nodeDirty = ref(false)
 
 const THINKING = { follow: '跟随接口默认', disabled: '强制关闭', enabled: '强制开启' }
 
@@ -34,6 +36,26 @@ async function retry() { await Promise.all([loadPresets(), refreshKeys()]) }
 async function refreshKeys() {
   try { emit('keys', (await api.apiKeySettings()).keys) } catch { /* status card keeps last known values */ }
 }
+async function reloadAfterNode(signal) {
+  acctMsg.value = acctErr.value = presetMsg.value = presetErr.value = ''
+  const [models, { keys }] = await Promise.all([
+    requestJSON('/api/language-presets', { signal }), api.apiKeySettings(),
+  ])
+  if (signal.aborted || !keys?.language) throw Error()
+  presets.value = models.presets || []
+  current.value = models.current || null
+  loadError.value = ''
+  emit('keys', keys)
+  // Sync only language fields: other API forms can have unrelated unsaved edits.
+  const status = keys.language
+  Object.assign(props.form, {
+    language_provider: status.provider, language_source: status.source || 'custom',
+    language_model: status.model || '', language_api_base_url: status.base_url || '',
+    custom_llm_thinking_mode: status.custom_thinking_mode || 'follow',
+    custom_llm_reasoning_compat: status.custom_reasoning_compat ?? true,
+    custom_llm_reply_timeout: status.custom_reply_timeout || 120,
+  })
+}
 const providerLabel = (value) => (current.value?.providers || props.status?.providers || []).find((p) => p.value === value)?.label || value
 const isCurrentPreset = (row) => !!current.value && row.provider === current.value.provider && row.model === current.value.model
 const currentPreset = computed(() => presets.value.find(isCurrentPreset))
@@ -43,7 +65,7 @@ const currentSecondary = computed(() => {
   const hints = props.status?.key_hints || []
   parts.push(hints.length ? `已保存 Key ${hints.join('、')}` : '尚未保存 Key')
   if (props.status?.provider === 'custom') parts.push(`思考：${THINKING[props.status.custom_thinking_mode] || '跟随接口默认'}`)
-  if (currentPreset.value) parts.push(`来自预设「${currentPreset.value.name}」`)
+  if (currentPreset.value) parts.push(`匹配模型预设「${currentPreset.value.name}」`)
   return parts.join(' · ')
 })
 
@@ -208,7 +230,7 @@ async function removePreset(row) {
 let flashTimer
 function flash(id) { flashId.value = id; clearTimeout(flashTimer); flashTimer = setTimeout(() => { flashId.value = '' }, 1600) }
 
-watch([currentLevel, acctDirty, presetDirty], () => emit('state', { level: currentLevel.value, dirty: acctDirty.value || presetDirty.value }), { immediate: true })
+watch([currentLevel, acctDirty, presetDirty, nodeDirty], () => emit('state', { level: currentLevel.value, dirty: acctDirty.value || presetDirty.value || nodeDirty.value }), { immediate: true })
 
 onMounted(loadPresets)
 </script>
@@ -221,6 +243,9 @@ onMounted(loadPresets)
 
     <div class="svc-workspace">
     <div class="svc-main svc-main--split">
+    <ServiceNodes kind="language" :current="current" :pool-mode="poolMode"
+      :blocked="!!(acctOpen || presetOpen || acctDeleting || presetBusy || saving || loading || form.language_api_key)"
+      :reload-current="reloadAfterNode" @dirty="nodeDirty = $event" @lock="nodeLocked = $event" />
     <!-- 接口账号与密钥 -->
     <section class="svc-section" aria-labelledby="svc-acct-title">
       <div class="svc-section-head"><div><h3 id="svc-acct-title">① 接口账号与密钥</h3><p>先配置能调用的账号。保存账号会同时把它设为当前语言模型（系统按账号保存当前模型）。</p></div></div>
@@ -233,8 +258,8 @@ onMounted(loadPresets)
             <div class="svc-row-meta">{{ p.source === 'custom' ? '自定义兼容接口' : '官方 API' }} ·
               <template v-if="(p.key_hints || []).length">已保存 Key <code v-for="h in p.key_hints" :key="h">{{ h }}</code></template><template v-else>未保存 Key</template></div>
             <div class="svc-row-actions">
-              <button type="button" :disabled="saving || p.disabled" :aria-label="`${p.configured ? '编辑' : '配置'}账号 ${p.label}`" @click="openAccount(p.value)">{{ p.configured ? '编辑' : '配置' }}</button>
-              <button v-if="(p.key_hints || []).length" type="button" class="svc-danger-text" :disabled="saving || !!acctDeleting" :aria-label="`清除 ${p.label} 在本机保存的 API Key`" @click="deleteAccountKey(p)">{{ acctDeleting === p.value ? '清除中…' : '清除密钥' }}</button>
+              <button type="button" :disabled="nodeLocked || saving || p.disabled" :aria-label="`${p.configured ? '编辑' : '配置'}账号 ${p.label}`" @click="openAccount(p.value)">{{ p.configured ? '编辑' : '配置' }}</button>
+              <button v-if="(p.key_hints || []).length" type="button" class="svc-danger-text" :disabled="nodeLocked || saving || !!acctDeleting" :aria-label="`清除 ${p.label} 在本机保存的 API Key`" @click="deleteAccountKey(p)">{{ acctDeleting === p.value ? '清除中…' : '清除密钥' }}</button>
             </div>
           </li>
           <li v-if="!accounts.length" class="svc-note">{{ loading ? '正在读取账号列表…' : '暂时读取不到账号列表，请点上方「重试」或稍后刷新页面。' }}</li>
@@ -247,7 +272,7 @@ onMounted(loadPresets)
     <!-- 模型预设 -->
     <section class="svc-section" aria-labelledby="svc-preset-title">
       <div class="svc-section-head"><div><h3 id="svc-preset-title">② 模型预设</h3><p>在已配置的账号下保存常用模型，之后一键切换。预设不保存密钥。</p></div>
-        <button type="button" :disabled="!!presetBusy || !sources.length || (presetOpen && !draft.id)" @click="openPreset()">＋ 新增模型</button></div>
+        <button type="button" :disabled="nodeLocked || !!presetBusy || !sources.length || (presetOpen && !draft.id)" @click="openPreset()">＋ 新增模型</button></div>
       <p v-if="!loading && !loadError && !sources.length" class="svc-note">还没有可用的接口账号，请先在上方完成配置。</p>
         <div class="svc-section">
           <div v-if="loading" class="svc-skeleton" aria-label="正在读取模型预设…" />
@@ -258,11 +283,11 @@ onMounted(loadPresets)
                 <span v-else-if="current && !sources.some((s) => s.value === row.provider)" class="svc-badge warn">▲ 账号未配置</span></div>
               <div class="svc-row-meta">{{ row.model }} · {{ providerLabel(row.provider) }}</div>
               <div class="svc-row-actions">
-                <button type="button" :disabled="!!presetBusy || poolMode || isCurrentPreset(row) || !sources.some((s) => s.value === row.provider)"
+                <button type="button" :disabled="nodeLocked || !!presetBusy || poolMode || isCurrentPreset(row) || !sources.some((s) => s.value === row.provider)"
                   :title="poolMode ? '号池接管期间不能切换' : isCurrentPreset(row) ? '已经是当前模型' : !sources.some((s) => s.value === row.provider) ? '请先配置该预设使用的接口账号' : ''"
                   :aria-label="`把 ${row.name} 设为当前语言模型`" @click="activateRow(row)">{{ presetBusy === 'activate:' + row.id ? '切换中…' : '设为当前' }}</button>
-                <button type="button" :disabled="!!presetBusy" :aria-label="`编辑预设 ${row.name}`" @click="openPreset(row)">编辑</button>
-                <button type="button" class="svc-danger-text" :disabled="!!presetBusy" :aria-label="`删除预设 ${row.name}`" @click="removePreset(row)">{{ presetBusy === 'delete:' + row.id ? '删除中…' : '删除' }}</button>
+                <button type="button" :disabled="nodeLocked || !!presetBusy" :aria-label="`编辑预设 ${row.name}`" @click="openPreset(row)">编辑</button>
+                <button type="button" class="svc-danger-text" :disabled="nodeLocked || !!presetBusy" :aria-label="`删除预设 ${row.name}`" @click="removePreset(row)">{{ presetBusy === 'delete:' + row.id ? '删除中…' : '删除' }}</button>
               </div>
             </li>
           </ul>
@@ -270,7 +295,7 @@ onMounted(loadPresets)
             <div class="svc-empty-title"><div><span>填写示范</span><b>我的规划模型</b></div><em>仅为格式示例</em></div>
             <dl><div><dt>预设名称</dt><dd>我的规划模型</dd></div><div><dt>复用接口账号</dt><dd>上方已配置的账号</dd></div><div><dt>完整模型 ID</dt><dd>以服务商文档为准</dd></div><div><dt>密钥</dt><dd>复用账号，不单独保存</dd></div></dl>
             <p>OCV 不指定或推荐第三方服务商。</p>
-            <button type="button" class="primary" :disabled="!sources.length" @click="openPreset()">＋ 按格式新增预设</button>
+            <button type="button" class="primary" :disabled="nodeLocked || !sources.length" @click="openPreset()">＋ 按格式新增预设</button>
           </div>
         </div>
 

@@ -5,6 +5,7 @@
 import './service-panel.css'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { requestJSON } from '../../api'
+import ServiceNodes from './ServiceNodes.vue'
 import { readResolution, updateResolution, resolutionSize } from '../../rhWorkflowResolution'
 import { draftChanged, missingFields, snapshotDraft, urlOrigin, videoRules } from '../../serviceDraft'
 
@@ -127,7 +128,15 @@ async function save(reuse = false) {
   } catch (e) { err.value = String(e.message || '保存失败').replace(/[。.]\s*$/, '') + '。草稿已保留。' } finally { busy.value = '' }
 }
 
-watch([level, dirty], () => emit('state', { level: level.value, dirty: dirty.value }), { immediate: true })
+const nodeLocked = ref(false), nodeDirty = ref(false)
+async function reloadAfterNode(signal) {
+  msg.value = err.value = ''
+  const active = await requestJSON('/api/video-model', { signal })
+  if (signal.aborted) return
+  model.value = active
+  loadError.value = ''
+}
+watch([level, dirty, nodeDirty], () => emit('state', { level: level.value, dirty: dirty.value || nodeDirty.value }), { immediate: true })
 onMounted(load)
 </script>
 
@@ -147,12 +156,14 @@ onMounted(load)
         <div class="svc-current-sub">{{ summarySub }}</div>
         <div v-if="model.key_hints?.length" class="svc-row-meta">已保存 Key
           <span v-for="(hint, index) in model.key_hints" :key="hint + index" class="svc-key-chip"><code>{{ hint }}</code>
-            <button type="button" class="svc-danger-text" :disabled="!!busy" :aria-label="`删除视频 API Key ${hint}`" @click="removeKey(index, hint)">{{ busy === 'delete:' + index ? '删除中…' : '删除' }}</button></span></div>
-        <div class="svc-row-actions"><button type="button" :class="{ primary: !configured }" :disabled="!!busy || open" @click="openEditor">{{ configured ? '编辑配置' : '配置视频接口' }}</button></div>
+            <button type="button" class="svc-danger-text" :disabled="nodeLocked || !!busy" :aria-label="`删除视频 API Key ${hint}`" @click="removeKey(index, hint)">{{ busy === 'delete:' + index ? '删除中…' : '删除' }}</button></span></div>
+        <div class="svc-row-actions"><button type="button" :class="{ primary: !configured }" :disabled="nodeLocked || !!busy || open" @click="openEditor">{{ configured ? '编辑配置' : '配置视频接口' }}</button></div>
       </template>
     </div>
     <p v-if="msg && !open" class="svc-status" role="status">{{ msg }}</p>
     <p v-if="err && !open" class="svc-error" role="alert">{{ err }}</p>
+    <ServiceNodes kind="video" :current="model" :blocked="!!(open || busy || loading)"
+      :reload-current="reloadAfterNode" @dirty="nodeDirty = $event" @lock="nodeLocked = $event" />
 
     </div>
     <aside class="svc-aside" aria-label="编辑区">

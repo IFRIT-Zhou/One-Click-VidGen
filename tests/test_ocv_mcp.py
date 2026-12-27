@@ -41,6 +41,7 @@ class FakeBackend:
         self.tela_queue = {}
         self.readiness = {'cloud_authenticated': False, 'configured': {'images': True}}
         self.image_route = {'route_key': 'first'}
+        self.production_supervision = True
         self.wait = None
         self.enabled = True
 
@@ -78,6 +79,9 @@ class FakeBackend:
         if method == 'GET' and path == '/api/jobs/job1':
             return {'id': 'job1', 'status': 'completed', 'updated_at': self.revision, 'step': 'render'}
         # Adapter bookkeeping (cost wording, AI budget and activity log), not native submissions.
+        if method == 'GET' and path == '/api/agent/preferences':
+            self.bookkeeping.append((method, path))
+            return {'production_supervision': self.production_supervision}
         if path.endswith('/shot-status'):
             self.bookkeeping.append((method, path))
             return {'revision': self.revision, 'shots': [], 'routes': {}}
@@ -228,6 +232,85 @@ class McpAdapterTests(unittest.TestCase):
         bound, missing = bind({'paths': {}})
         self.assertEqual(bound, {})
         self.assertEqual(len(missing), len(OPERATIONS))
+
+    def test_node_prepare_rejects_credentials_without_echo_or_write(self):
+        body = dict(name='示例', kind='language', base_url='https://example.invalid/v1', model='demo')
+        secret = 'private-test-value'
+        for index, bad in enumerate((
+            {'api_key': secret}, {'api_keys': [secret]}, {'name': 'Bearer ' + secret},
+            {'base_url': f'https://user:{secret}@example.invalid'},
+            {'base_url': f'https://example.invalid/v1?sig={secret}'},
+            {'base_url': f'https://example.invalid/v1#{secret}'},
+        )):
+            with self.subTest(index=index):
+                with self.assertRaises(ValueError) as error:
+                    self.prep('ocv_agent_service_node_save', {'body': body | bad}, f'bad_node_{index}')
+                self.assertNotIn(secret, str(error.exception))
+        self.assertFalse(self.backend.calls)
+
+    def test_node_draft_requires_confirmation_without_activating(self):
+        body = dict(name='示例', kind='language', base_url='https://example.invalid/v1', model='demo')
+        plan = self.prep('ocv_agent_service_node_save', {'body': body})
+        self.assertTrue(plan['requires_confirmation'])
+        self.assertIn('不切换', plan['guard']['service_node_action'])
+        with self.assertRaisesRegex(ValueError, '明确授权'):
+            self.adapter.commit(plan['plan_id'])
+        self.assertFalse(self.backend.calls)
+        self.adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertEqual(self.completed(plan['plan_id'])['status'], 'submitted')
+        (method, path, kwargs), = self.backend.calls
+        self.assertEqual((method, path, kwargs['json']), ('PUT', '/api/agent/service-nodes', body))
+        self.assertNotIn('If-Match', kwargs.get('headers', {}))
+
+    def _mock_service_node(self):
+        original = self.backend.call
+        node = dict(kind='video', name='视频节点', base_url='https://example.invalid/v1', model='demo',
+                    id='a' * 16, revision='b' * 16, protocol='async_task', configured=True)
+
+        def call(method, path, **kwargs):
+            if method == 'GET' and path == '/api/agent/service-nodes':
+                return {'nodes': [dict(node)]}
+            return original(method, path, **kwargs)
+
+        self.backend.call = call
+        return node
+
+    def test_node_edit_and_activation_submit_confirmed_revision(self):
+        node = self._mock_service_node()
+        edit = {k: v for k, v in node.items() if k not in ('revision', 'configured')}
+        edit['name'] = '视频节点新版'
+        route = '/api/agent/service-nodes'
+        for action, args, method, path in (
+            ('save', {'body': edit}, 'PUT', route),
+            ('activate', {'path': {'identity': node['id']}}, 'POST', route + '/' + node['id'] + '/activate'),
+        ):
+            with self.subTest(action=action):
+                plan = self.prep('ocv_agent_service_node_' + action, args, 'node_edit_' + action)
+                self.assertTrue(plan['requires_confirmation'])
+                self.assertEqual(plan['guard']['service_node']['revision'], node['revision'])
+                with self.assertRaisesRegex(ValueError, '明确授权'):
+                    self.adapter.commit(plan['plan_id'])
+                self.assertFalse(self.backend.calls)
+                self.adapter.commit(plan['plan_id'], confirmed=True)
+                self.assertEqual(self.completed(plan['plan_id'])['status'], 'submitted')
+                (verb, target, kwargs), = self.backend.calls
+                self.assertEqual((verb, target), (method, path))
+                self.assertEqual(kwargs['headers']['If-Match'], node['revision'])
+                self.backend.calls.clear()
+                node.update(name=edit['name'], revision='c' * 16)
+
+    def test_node_activation_rejects_missing_key_and_changed_revision(self):
+        node = self._mock_service_node()
+        op, args = 'ocv_agent_service_node_activate', {'path': {'identity': node['id']}}
+        node['configured'] = False
+        with self.assertRaisesRegex(ValueError, '填写 Key'):
+            self.prep(op, args, 'missing_node_key')
+        node['configured'] = True
+        plan = self.prep(op, args)
+        node['revision'] = 'd' * 16  # Same public fields; even a key-only change invalidates the plan.
+        with self.assertRaisesRegex(ValueError, '节点已变化'):
+            self.adapter.commit(plan['plan_id'], confirmed=True)
+        self.assertFalse(self.backend.calls)
 
     def test_describe_removes_credentials(self):
         schema = self.adapter.describe('ocv_job_create')['input_schema']
@@ -385,6 +468,19 @@ class McpAdapterTests(unittest.TestCase):
     def test_prepare_does_not_submit(self):
         plan = self.prep()
         self.assertEqual(plan['status'], 'prepared')
+        self.assertFalse(self.backend.calls)
+
+    def test_film_delivery_hint_tracks_opt_out_without_changing_plan_or_sending(self):
+        op = 'ocv_agent_production_receipt_save'
+        args = {'body': {'external': ['editing', 'export']}}
+        first = self.prep(op, args, 'supervise_delivery')
+        self.assertIn('delivery', first['supervision_note'])
+        self.backend.production_supervision = False
+        again = self.prep(op, args, 'supervise_delivery')
+        self.assertNotIn('supervision_note', again)
+        self.assertEqual(again['plan_id'], first['plan_id'])
+        self.assertFalse(again['state_changed_since_prepare'])
+        self.assertEqual(self.backend.bookkeeping.count(('GET', '/api/agent/preferences')), 2)
         self.assertFalse(self.backend.calls)
 
     def test_production_receipt_only_accepts_refs_and_external_stages(self):

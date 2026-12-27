@@ -579,6 +579,8 @@ from .agent_ops import router as agent_ops_router
 app.include_router(agent_ops_router)
 from .agent_budget import router as agent_budget_router
 app.include_router(agent_budget_router)
+from .service_nodes import router as service_nodes_router
+app.include_router(service_nodes_router)
 from .agent_shot_kit import router as agent_shot_kit_router, toolbox_router as agent_toolbox_router
 app.include_router(agent_shot_kit_router)
 app.include_router(agent_toolbox_router)

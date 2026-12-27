@@ -8,35 +8,40 @@ from fastapi import APIRouter, Request
 from . import video_studio as studio
 from .image_layer_packs import owned_project
 from .vibe_preview import _read_json
+from .visual_intent import compares_metrics, visual_intent
 
 router = APIRouter(prefix='/api/video-studio')
 
-# Look at what the shot is meant to *show*. Narrating an operation is not a
-# request to animate one: a chart about surgical outcomes is still a chart.
-_EVIDENCE = re.compile(r'病理切片|组织切片|原文切片|染色切片|显微照片|镜下原图|病理原图|组织学原图|病理显微图')
-_MOTION = re.compile(r'演示.{0,12}(?:术式|手术操作|切除过程|运动轨迹)|(?:手术刀|器械|机器人|机械臂).{0,10}(?:游动|爬行|进入|旋转|沿|切开|游走|夹闭|绕过|移动|切除)|(?:剥离|切开|缝合|夹闭|游离).{0,5}(?:血管|组织|肝|胃壁)|(?:肿瘤|病灶).{0,6}(?:逐渐|慢慢|逐步)(?:缩小|长大)|形变过程|立体旋转|对口型|lip[ -]?sync',re.I)
-_LAYOUT = re.compile(r'流程图|柱状图|柱形图|条形图|折线图|森林图|散点图|饼图|表格|时间线|署名|研究人员|共同第一作者|发表出处|期刊|研究团队|分组比较|多因素模型|分母|入组流程|队列选择|指标面板|组织架构|步骤图|数据对比|信息卡|清单')
-_METRICS = re.compile(r'百分之|\d(?:\.\d+)?\s*[%％]|比值比|置信区间|风险比|样本量|反应率|P\s*值',re.I)
 
 def recommend_shot(shot, subtitles=()):
     def result(route, reason):
         return {'shot_id': shot.get('id', ''), 'route': route, 'reason': reason}
     design = shot.get('visual_design') if isinstance(shot.get('visual_design'), dict) else {}
-    intent = str(shot.get('intent') or '')[:1500]
-    prompt = str(shot.get('image_prompt') or '')[:4000]
-    narration = ' '.join(str(c.get('text','') if isinstance(c,dict) else c)[:500] for c in subtitles)[:4000]
-    visual = ' '.join((intent, str(design.get('visible_evidence') or '')[:500],prompt))
-    if design.get('presenter_speaking') is True or shot.get('presenter_speaking') is True:
+    intent = str(shot.get('intent') or '')[:1500].strip()
+    action = str(shot.get('action') or '')[:1500].strip()
+    details = ' '.join((str(design.get('visible_evidence') or '')[:500],
+                        str(shot.get('image_prompt') or '')[:4000])).strip()
+    if (design.get('presenter_speaking') is True or shot.get('presenter_speaking') is True
+            or re.search(r'对口型|lip[ -]?sync', intent, re.I)):
         return result('video', '本镜需要人物开口，对口型应交给视频模型。')
-    if _EVIDENCE.search(visual):
+    choice = visual_intent(intent, action, details)
+    if choice == 'evidence':
         return result('static', '本镜用原始切片或显微照片作证据，建议保持原图，让观众看清细节。')
-    if _MOTION.search(intent) or (_MOTION.search(visual+' '+str(shot.get('action') or '')[:1500]) and not _LAYOUT.search(intent)):
-        return result('video', '本镜要表现连续动作或形变，视频模型比平面图层更合适。')
-    if _LAYOUT.search(visual) or len(_METRICS.findall(narration)) >= 2:
-        return result('vibe', '画面有可分开阅读的信息，适合跟随旁白依次呈现，保留原图文字和数值。')
-    if shot.get('kind')=='video':
-        return result('video', '现有方案按动态镜头设计，没有足够依据改成平面动效。')
-    return result('static', '没有明确需要分步呈现的内容，建议沿用静态画面。')
+    if choice == 'still' or (shot.get('manual_locked') and shot.get('kind') == 'static'):
+        return result('static', '保留指定的静态画面，不为增加动态时长改变选镜。')
+    if not (intent or action or details):
+        narration = ' '.join(str(c.get('text', '') if isinstance(c, dict) else c)[:500] for c in subtitles)[:4000]
+        if shot.get('kind') == 'video':
+            return result('video', '保留已有动态方案，先补充具体画面。')
+        if compares_metrics(narration):
+            return result('vibe', '旁白涉及多项指标，可用 Vibe 对照图解；请先核实画面需求。')
+        return result('static', '尚无画面信息，暂不建议改动，请先明确要看见什么。')
+
+    if choice == 'mixed':
+        return result('video', '优先用 OCV 动态视频拍动作底片，精确文字、数值或图解用 Vibe 叠层对齐。')
+    if choice == 'diagram':
+        return result('vibe', '原理、关系和精确数值优先用 Vibe 分步图解，核对数值、位置和出现顺序。')
+    return result('video', '一般场景优先用 OCV 动态视频表现人物、环境或过程变化；有合适的实拍可复用。')
 
 @router.get('/{identity}/vibe-recommendations')
 def recommendations(identity: str, request: Request):

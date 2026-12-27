@@ -155,6 +155,14 @@ def _task_summary(payload):
               'mode', 'billing', 'quote', 'quote_only', 'max_points', 'client_job_id',
               'batch_id', 'task_ids', 'counts', 'points', 'unit', 'expires_at')
     summary = {k: payload[k] for k in fields if k in payload}
+    if isinstance(payload.get('nodes'), list) and 'node_id' in payload:
+        summary.update(node_id=payload['node_id'], nodes_pointer='/nodes')
+    if 'supervision_review' in payload and isinstance(payload.get('warnings'), list):
+        summary.update(summary=payload.get('summary'), warnings=payload['warnings'][:3],
+                       warning_count=len(payload['warnings']), warnings_pointer='/warnings',
+                       shots_pointer='/shots')
+    if 'enabled' in payload and isinstance(payload.get('reports'), list):
+        summary.update(enabled=payload['enabled'], reports_pointer='/reports')
     if 'batch_id' in payload and isinstance(payload.get('shots'), list):
         summary['task_ids'] = [s['task_id'] for s in payload['shots'] if isinstance(s, dict) and s.get('task_id')]
         summary['shots_pointer'] = '/shots'
@@ -184,7 +192,8 @@ def _task_summary(payload):
 # follow logins immediately). Only the plugin-enabled gate is reused briefly per user, so
 # consecutive tool calls pay one extra round trip instead of two. ocv_connection always re-checks.
 GATE_CACHE_SECONDS = 20
-CONFIRM_FORMAL_EDITS = {'ocv_video_vibe_intent','ocv_video_vibe_adopt','ocv_video_vibe_undo'}
+SERVICE_NODE_EDITS = {'ocv_agent_service_node_save', 'ocv_agent_service_node_activate'}
+CONFIRM_FORMAL_EDITS = {'ocv_video_vibe_intent','ocv_video_vibe_adopt','ocv_video_vibe_undo', *SERVICE_NODE_EDITS}
 LOCAL_COMPUTE_COST = {
     'ocv_video_layer_pack_create': '本机确定性裁切与补底；不上传图片，不调用计费模型',
     'ocv_video_vibe_preview_create': '使用本机算力渲染单镜预览；不上传素材，不调用计费模型，不替换正式镜头',
@@ -863,6 +872,9 @@ class Adapter:
             ('video', 'ocv_agent_video_options', 'ocv_agent_video_create'),
             ('project', 'ocv_creation_options', 'ocv_job_create'),
             ('reuse', 'ocv_agent_assets', None),
+            ('setup', 'ocv_agent_setup', None),
+            ('service_nodes', 'ocv_agent_service_nodes', None),
+            ('supervision', 'ocv_agent_supervision', None),
             ('production_receipt', 'ocv_agent_production_receipts', None),
             ('toolbox', 'ocv_agent_toolbox', None),
         ):
@@ -891,9 +903,15 @@ class Adapter:
                 name = 'ocv_agent_voice_design_' + action
                 if name in bound and self.allowed(bound[name][0]):
                     entries['voice_design'][action] = name
-        save = 'ocv_agent_production_receipt_save'
-        if 'production_receipt' in entries and save in bound and self.allowed(bound[save][0]):
-            entries['production_receipt']['save'] = save
+        for key, action, name in (
+            ('setup', 'save', 'ocv_agent_setup_save'),
+            ('service_nodes', 'save', 'ocv_agent_service_node_save'),
+            ('service_nodes', 'activate', 'ocv_agent_service_node_activate'),
+            ('supervision', 'review', 'ocv_agent_supervision_review'),
+            ('production_receipt', 'save', 'ocv_agent_production_receipt_save'),
+        ):
+            if key in entries and name in bound and self.allowed(bound[name][0]):
+                entries[key][action] = name
         if 'ocv_uploads' in bound and 'ocv_agent_seam_check' in bound:
             entries['seams'] = {'check': 'ocv_uploads', 'analyze': 'ocv_agent_seam_check'}
         return entries
@@ -1011,6 +1029,17 @@ class Adapter:
     def validate(self, operation, arguments):
         op, schema = self.operation_contract(operation)
         no_credentials(arguments)
+        if operation == 'ocv_agent_service_node_save':
+            body = arguments.get('body')
+            if not isinstance(body, dict) or clean(body) != body:
+                raise ValueError('只提交公开节点参数，Key 请在 OCV 工作台填写。')
+            try:
+                url = urlsplit(str(body.get('base_url', '')))
+                if (url.scheme not in {'http', 'https'} or not url.hostname or url.username is not None
+                        or url.password is not None or url.query or url.fragment or url.port == 0):
+                    raise ValueError
+            except ValueError:
+                raise ValueError('请填写无账号、口令、查询串及锚点的 http(s) 节点地址。') from None
         if operation == 'ocv_bridge_draft_save':
             parameters_schema = schema['properties']['body']['properties']['parameters']
             body = arguments.get('body')
@@ -1021,6 +1050,8 @@ class Adapter:
                     raise ValueError('参数不符合 OCV 契约：以下草稿字段由服务端自动设置，不得提交：'
                                      + ', '.join(sorted(managed)) + '；请仅提交 parameters.properties 中的可写字段。')
         errors = sorted(Draft202012Validator(schema).iter_errors(arguments), key=lambda e: str(e.path))
+        if errors and operation in SERVICE_NODE_EDITS:
+            raise ValueError('节点参数不符合契约，请核对节点编号和公开字段，不要填写任何凭据。')
         if errors:
             shown = errors[:20]
             raise ValueError(f'参数不符合 OCV 契约（共 {len(errors)} 处' + ('，仅列前 20 处' if len(errors) > 20 else '') + '）：'
@@ -1176,6 +1207,23 @@ class Adapter:
 
     def guard(self, client, op, arguments, owner):
         path = arguments.get('path', {})
+        if op.name in SERVICE_NODE_EDITS:
+            identity = path.get('identity') or arguments.get('body', {}).get('id')
+            if not identity:
+                return {'service_node_action': '只保存公开草稿，不切换、不复制 Key'}
+            if not re.fullmatch('[0-9a-f]{16}', str(identity)):
+                raise ValueError('节点编号无效，请重新查询。')
+            listing = client.call('GET', '/api/agent/service-nodes')
+            node = next((n for n in listing.get('nodes', []) if n.get('id') == identity), None)
+            if not node or not re.fullmatch('[0-9a-f]{16}', str(node.get('revision', ''))):
+                raise ValueError('节点不存在或未提供版本，请刷新节点列表。')
+            activating = op.name == 'ocv_agent_service_node_activate'
+            if activating and not node.get('configured'):
+                raise ValueError('请先在 OCV「接口与服务」为该节点填写 Key，再重新预览。')
+            return {'service_node': {k: node.get(k) for k in
+                    ('id', 'name', 'kind', 'model', 'base_url', 'protocol', 'revision')},
+                    'service_node_action': ('切换本机后续任务使用的接口，不自动生成或切换号池' if activating
+                                            else '修改已保存节点，不切换生效')}
         if op.name == 'ocv_video_vibe_cloud_stop':
             # This endpoint targets an immutable task ID and checks ownership.
             # Unrelated project edits must not prevent stopping that old task.
@@ -1316,6 +1364,30 @@ class Adapter:
         finally:
             client.close()
 
+    def _film_hint(self, client, operation, arguments):
+        """A live, non-blocking reminder, not part of the approval or cost guard."""
+        if 'ocv_agent_supervision' not in self.bound or 'ocv_agent_preferences' not in self.bound:
+            return {}
+        body = arguments.get('body') or {}
+        delivery = operation == 'ocv_video_export' or (
+            operation == 'ocv_agent_production_receipt_save' and 'export' in body.get('external', []))
+        planning = operation == 'ocv_job_create' or (
+            operation == 'ocv_video_images_generate' and not body.get('shot_ids'))
+        if not (delivery or planning):
+            return {}
+        try:
+            prefs = client.call('GET', '/api/agent/preferences')
+        except (ApiError, httpx.RequestError, ValueError):
+            return {'supervision_note': '整片监督状态未核验，请查 ocv_agent_preferences。'}
+        if not isinstance(prefs, dict) or prefs.get('production_supervision') is not True:
+            return {}
+        message = ('对照原方案按已入片时间线登记 delivery，检查动态镜头是否漏剪或被静图替换；'
+                   '外剪未上报时说明未核验，不用任务数推算。'
+                   if delivery else '先按定稿登记 plan，普通场景优先 OCV 动态视频，原理与精确数据用 Vibe。'
+                   '尊重用户指定形式，展示前中后段分工及预计费用，再批量制作。')
+        return {'supervision_note': '整片监督已开启。仅整片新制或重排：' + message +
+                ' 使用 ocv_agent_supervision_review；展示不等于生成授权。'}
+
     def prepare(self, operation, arguments, request_id):
         check_operation_name(operation)
         if not re.fullmatch(r'[A-Za-z0-9_-]{8,100}', request_id):
@@ -1341,6 +1413,7 @@ class Adapter:
             if op.name in {CLOUD_CONFIRM, BATCH_CONFIRM}:
                 expires = min(expires, saved['cloud_h3']['expires_at'])
             return {**self.receipt_data(owner, plan), 'description': op.description, 'arguments': clean(arguments),
+                    **self._film_hint(client, operation, arguments),
                     'guard': {k: v for k, v in saved.items()
                               if k not in {'voice_binding', 'h3_binding'}},
                     'state_changed_since_prepare': guard != saved,
@@ -1508,6 +1581,14 @@ class Adapter:
             result['task_id'] = 'vd_' + plan['id'][:16]
             result['note'] = ('按 task_id 查 ocv_agent_voice_design_status，query.refresh=true 只查原音色。'
                               '提交不代表审核通过；若查不到记录请核对百炼，不自动重建。')
+        elif plan['status'] == 'submitted' and plan['operation'] == 'ocv_agent_setup_save':
+            result['note'] = '已记录首次设置选择，不代表登录、切换接口、授权目录或修改监督开关。'
+        elif plan['status'] == 'submitted' and plan['operation'] in SERVICE_NODE_EDITS:
+            result['note'] = ('已切换个人节点，不改变项目号池选择，未调用模型。'
+                              if plan['operation'] == 'ocv_agent_service_node_activate' else
+                              '节点已保存，未切换。若 configured=false，请用户在本机「接口与服务」刷新节点并补填 Key。')
+        elif plan['status'] == 'submitted' and plan['operation'] == 'ocv_agent_supervision_review':
+            result['note'] = '制作监督已登记。向用户展示摘要与未解决事项；不是授权、已审片证明或生成任务。'
         elif plan['status'] == 'submitted' and plan['operation'] == 'ocv_agent_production_receipt_save':
             result['note'] = '制作回执已保存。向用户提供 result.data.id（长结果取 result.summary.id），可在「AI 助手 → AI 制作回执」核对。仅 completed 标为 OCV 已完成；external 是自述，实扣查账单。'
         elif plan['status'] == 'submitted':
@@ -1533,6 +1614,8 @@ class Adapter:
                 if latest['status'] != 'prepared':
                     return self.receipt_data(owner, latest)
                 if guard != json.loads(plan['guard']):
+                    if op.name in SERVICE_NODE_EDITS:
+                        raise ValueError('接口节点已变化，请重新预览地址和模型并确认。')
                     if 'cloud_h3' in guard:
                         raise ValueError('集群 H3 的账号、服务、输入、规格或报价已变化，未提交；请重新准备并确认。')
                     if op.name == 'ocv_agent_voice_design_create':
@@ -1558,7 +1641,9 @@ class Adapter:
                     if op.name == 'ocv_job_cancel' and guard.get('run_id'):
                         args.setdefault('query', {})['expected_run_id'] = guard['run_id']
                     extra = {}
-                    if op.name == 'ocv_agent_voice_design_create':
+                    if op.name in SERVICE_NODE_EDITS and 'service_node' in guard:
+                        extra['prepared_headers'] = {'If-Match': guard['service_node']['revision']}
+                    elif op.name == 'ocv_agent_voice_design_create':
                         extra['prepared_headers'] = {'X-OCV-Plan-Id': plan_id,
                                                      'X-OCV-Voice-Scope': guard['voice_binding']}
                     elif op.name in H3_APPROVALS and 'h3_binding' in guard:
