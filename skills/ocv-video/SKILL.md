@@ -19,6 +19,7 @@ description: 用 OCV 一键成片把原稿做成可逐镜修改的解说短视�
 - 一张照片和一段原声：先确认人物及声音授权、要出镜说话还是画外音。说话需要明确的原声口型能力；节奏参考、给静图加音轨都不等价。读 `assets`，用 `ocv_operations(group="agent_video_")` 找 `ocv_agent_video_options`，经 `ocv_describe` 后用 `ocv_read(operation="ocv_agent_video_options", arguments={})` 核对。只说“集群 H3”或没有独显都不能推定独立云端口型可用。
 - 单项素材：读 `ocv_guide(topic="assets")`，配音查 `agent_tts_`，图片查 `image_studio_`，图生视频查 `agent_video_`。按所需输入、尺寸和透明通道核实，不必为一个素材建整片项目。
 - 整片或返工：读 `workflows`；续作再读 `recovery`，核实项目、阶段和定稿，尽量复用。用户主笔，未委托不代写或改稿。选镜先读 `creation`：普通场景优先 OCV 动态视频，原理和精确数据用 Vibe 图解，可叠在动态底片上；尊重指定形式、原始证据与预算。节奏与接缝读 `motion`。只用用户提供或同意采用的配乐，不用代码编曲。
+- 需要新制音效或环境声时，GPT、Codex 等智能体先查当前会话能否调用 OpenAI Sound，可用且已获授权时优先使用。否则选用已授权素材或留白。音效后期分轨混入，属于外部工作，不改变 BGM 选择。详见 `assets`。
 - 整片强烈建议开启制作监督。按 `production_supervision` 实际设置执行：开启时展示分工、跟踪漏镜和静图替代、按实际剪辑核对；已关闭不追问。监督不代表授权生成，单项取材和局部返修不用走整片流程。
 - 缺少必要渠道时才按 `capabilities` 引导设置；已有配置或已登录不重复推介。不索取密钥，不默认本地可用、云端免费或所有操作都要付费。
 

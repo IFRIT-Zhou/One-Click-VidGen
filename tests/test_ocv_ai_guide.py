@@ -50,6 +50,20 @@ class AiGuideTests(unittest.TestCase):
             self.assertIn(term, creation)
         self.assertIn('允许用代码做剪辑、卡点和混音', read_guide('assets')['content'])
 
+    def test_sound_preference_is_for_authorized_external_effects_not_music(self):
+        assets = read_guide('assets')['content']
+        for entry in (BOOTSTRAP, read_guide()['content'], assets, read_guide('motion')['content']):
+            with self.subTest(entry=entry[:18]):
+                self.assertIn('音效', entry)
+                self.assertRegex(entry, r'当前会话[^\n]*获授权[^\n]*优先用 OpenAI Sound')
+        effects, music = assets.split('### 背景音乐与卡点')
+        for term in ('当前会话', '已获授权', '已授权音效库', '留白', '后期单独混音',
+                     '不适用于 BGM 或配音', '`external` 的 `sound`'):
+            self.assertIn(term, effects)
+        self.assertNotIn('OpenAI Sound', music)
+        self.assertIn('不用 Vibe 或代码编曲', music)
+        self.assertIn('不加背景音乐、不加音效', read_guide('references')['content'])
+
     def test_document_names_only_real_operations_or_tools(self):
         names = set(re.findall(r'\bocv_[a-z]+(?:_[a-z]+)*\b', read_guide('all')['content']))
         self.assertFalse(names - (OPERATION_NAMES | MCP_TOOL_NAMES | {'ocv_bridge'}), names)

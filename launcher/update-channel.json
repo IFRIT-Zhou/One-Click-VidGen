@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.28.1",
-  "release_order": 2026122801,
-  "display_version": "2026.12.28.1 整片监督、首次设置与多接口节点",
+  "release_id": "2026.12.28.2",
+  "release_order": 2026122802,
+  "display_version": "2026.12.28.2 OCV-T 音效选择与分轨混音指引",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.28.1/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.28.2/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "新增可跳过的 AI 首次设置、语言与视频多节点管理。AI 经确认后可预填公开参数和切换节点，Key 只在 OCV 本机填写。整片监督默认开启，可由用户关闭；普通场景优先推荐 OCV 动态视频，原理和精确数据推荐 Vibe。开工看分镜、制作查漏镜、交片按剪辑记录核对。监督不改变授权或预算。请在任务结束后更新并重启 OCV，重新连接 AI 并新开对话。",
-  "content_fingerprint": "ea44b0810728d26cf4f1c403fd6a291c5cee0f689b045211c681593cd0ae4b88"
+  "notes": "OCV-T 需要新制动作音效或环境声时，优先使用当前对话可用且已获授权的 OpenAI Sound。不可用时选已授权素材或留白。音效单独混入并记作外部工作，不改变配乐和配音选择。本次为 AI 制作指引更新，不内置 Sound。任务结束后更新并重启 OCV，重新连接 AI 并新开对话。",
+  "content_fingerprint": "8495379e8006c4e70760df6f35c0f33c27953cda466e24ecfede1e1c2fa979cf"
 }
