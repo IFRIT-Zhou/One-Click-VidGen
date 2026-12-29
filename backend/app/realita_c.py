@@ -13,16 +13,22 @@ from pathlib import Path
 
 from . import local_tela as tela, realita_lab as lab, realita_media as media
 from . import realita_engine_diagnostics as diagnostics
+from .realita_system_info import ResourceSamples
 
 ROOT = lab.ROOT
 BIN = ROOT / 'tools/ffmpeg/bin'
 MODEL = 'diffusion_models/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors'
 CHECKPOINT = (20970387212, '98abf2489c2b8ec98592bf93378e885cdb255dfdb3d2b7dea45e70bdcb5bb8f7')
-# Pinned, tested SM89 build. Do not put the experimental DLL into the ordinary Tela bin.
+# Each entry pins a complete pair. Never mix builds or reuse the ordinary Tela bin.
 BUILD = {
     'tela.exe': (45538304, '35c7edff433968dd8dc2c9944a353e5fd6709468f62bb4e180ecf0318e8b2de9'),
     'tela.dll': (44467200, 'bc5ac8e8be32f2c762fe9267b8c45f04a864e6b3ec870c3ed1ffc1455ef3d632'),
 }
+DUAL_BUILD = {
+    'tela.exe': (90281984, 'c95c9dc2d86bfccb52c66f99f3fc9a9fee51a89891d2d28abf9214d2211750db'),
+    'tela.dll': (89208320, 'e0eb77b41923fe5a0de75b07beece32dc07061b2a05460dac90f7fbb68b42117'),
+}
+ENGINE_PAIRS = {diagnostics.ENGINE_BUILD: BUILD, diagnostics.DUAL_ENGINE_BUILD: DUAL_BUILD}
 DEFAULT_PROMPT = (
     '<Picture 1> A single continuous close-up. The same person faces the camera, with precise, '
     'natural lip movements matching the original audio, expressive eyes, soft blinks and subtle '
@@ -56,21 +62,22 @@ def _match(path, spec, verify, cancelled):
         return digest.hexdigest() == spec[1]
 
 
-def _engine_error(engine, verify, cancelled=None):
-    if not engine.is_file():
-        return '未安装数字人专用 Tela C 引擎。请检查 runtime/realita/bin，不能用普通对口型引擎替代。'
-    if (engine.parent.resolve() != engine.parent
-            or {p.name.lower() for p in engine.parent.glob('*.dll')} != {'tela.dll'}
-            or not all(_match(engine.with_name(name), spec, verify, cancelled) for name, spec in BUILD.items())):
-        return '数字人专用引擎与已验证的 C 组版本不符，请检查程序和动态库。'
+def _engine_build(engine, verify, cancelled=None):
+    if (engine.name != 'tela.exe' or engine.parent.resolve() != engine.parent
+            or {p.name.lower() for p in engine.parent.glob('*.dll')} != {'tela.dll'}):
+        return ''
+    for label, pair in ENGINE_PAIRS.items():
+        if all(_match(engine.with_name(name), spec, verify, cancelled) for name, spec in pair.items()):
+            return label
     return ''
 
 
 def readiness(*, verify=False, cancelled=None):
     engine, weight = components()
-    reason = _engine_error(engine, verify, cancelled)
-    if reason:
-        return reason
+    if not engine.is_file():
+        return '未安装数字人专用 Tela C 引擎。请检查 runtime/realita/bin，不能用普通对口型引擎替代。'
+    if not _engine_build(engine, verify, cancelled):
+        return '数字人专用引擎与已验证的 C 组版本不符，请检查程序和动态库。'
     if not all((BIN / name).is_file() for name in ('ffmpeg.exe', 'ffprobe.exe')):
         return '请检查 FFmpeg 和 FFprobe 是否已安装。'
     if not _match(weight, CHECKPOINT, verify, cancelled):
@@ -97,28 +104,36 @@ def command(engine: Path, weight: Path, frames: int, *, size: media.Canvas = med
         raise ValueError('数字人帧数计划不正确。')
     models = ROOT / 'models/tela'
     target = f'{size.native_width}x{size.native_height}'
+    # The 1226 C binary supports regular windowed sampling, not the later
+    # experimental native_full renderer. Both paths condition on the original audio.
+    single = size.single_pass
+    knots = ('1,0.9375,0.83333333,0.625,0' if single else
+             '1.00000000,0.98060413,0.95238095,0.90056285,0.80000000,0.47368421,0.00000000')
+    budget = '10gb' if single else ('12gb' if low_vram else '16gb')
     return [
         str(engine), 'render', '--checkpoint', str(weight), '--text-encoder', str(models / tela.ENCODER),
         '--quant', 'dit=int8', '--quant', 'text=int8', '--quant', 'vae-video-enc=fp16',
         '--lora', f'{models / tela.LORA}:0.65:fold', '--sampler', 'euler',
-        '--knots', '1.00000000,0.98060413,0.95238095,0.90056285,0.80000000,0.47368421,0.00000000',
-        '--shift', '12/3', '--cfg', '1', '--spark', 'on', '--spark-topk', '0.2', '--spark-warmup', '0.12',
+        '--knots', knots, '--shift', '5/3' if single else '12/3',
+        '--cfg', '1', '--spark', 'on', '--spark-topk', '0.2', '--spark-warmup', '0.12',
         '--ref', f'ref.png:{target}', '--audio', 'voice.wav', '--size', f'{size.base_width}x{size.base_height}',
-        '--frames', str(frames), '--seed', '42', '--latent-upscaler',
-        f'{Path(tela.UPSCALER).name}:4+2:size={target}', '--crf', '19', '--preview', 'off',
+        '--frames', str(frames), '--seed', '42',
+        *([] if single else ['--latent-upscaler', f'{Path(tela.UPSCALER).name}:4+2:size={target}']),
+        '--crf', '19', '--preview', 'off',
         '--prompt', '@prompt.txt', '-o', 'raw.mp4', '--window-frames', '107', '--window-overlap', '22',
-        '--window-blend', 'average', '--vram-budget', '12gb' if low_vram else '16gb',
+        '--window-blend', 'average', '--vram-budget', budget,
     ]
 
 
-def _env(engine: Path, work: Path):
+def _env(engine: Path, work: Path, *, single_pass=False):
     env = lab._engine_env(work)
     system = Path(os.environ['SystemRoot'])
     env.update(PATH=os.pathsep.join(map(str, (engine.parent, ROOT / 'runtime/tela/bin', BIN,
                                               system / 'System32', system))),
                TELA_MODELS=str(ROOT / 'models/tela'), TELA_CACHE=str(work / 'cache'), COMFYUI_MODELS='off',
-               HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
-               OCV_H3_LAB_STREAM='fp8', OCV_H3_LAB_PREFETCH='1')
+               HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
+    if not single_pass:
+        env.update(OCV_H3_LAB_STREAM='fp8', OCV_H3_LAB_PREFETCH='1')
     return env
 
 
@@ -129,11 +144,24 @@ def _audit(log: str, frames: int, *, size: media.Canvas = media.DEFAULT_CANVAS):
     ticks = round(frames * 40 / 24)
     windows = 1 + (latents - 32 + 24) // 25
     steps = re.findall(r'^window_step phase=joint step=(\d+)/4 windows=(\d+)\b', log, re.M)
+    expected_steps = [(str(i), str(windows)) for i in range(1, 5)] if windows > 1 else []
+    if size.single_pass:
+        if not (
+            'schedule source=explicit --knots steps=4 shift=5/3 ' in log
+            and not re.search(r'\b(?:action=(?:skip|forecast)|phase=seq)\b', log)
+            and not any(k in log for k in ('latent_upscaler src=', 'native_handoff ', 'native_chunk ',
+                                          'native_stream ', 'native_full ', 'native_stage2 '))
+            and steps == expected_steps and log.count('window_step phase=') == len(expected_steps)
+            and log.count('audio_refs count=1 mode=forced ') == 1
+            and 'out=raw.mp4 hit=0' in log
+        ):
+            raise ValueError('数字人四步单采记录不完整，未交付。')
+        return
     ledger = re.findall(r'^native_chunk (\d+)/(\d+)\b', log, re.M)
     if not (
         'schedule source=explicit --knots steps=6 shift=12/3 ' in log
         and not re.search(r'\b(?:action=(?:skip|forecast)|phase=seq)\b', log)
-        and steps == ([(str(i), str(windows)) for i in range(1, 5)] if windows > 1 else [])
+        and steps == expected_steps
         and (f'latent_upscaler src={size.base_width}x{size.base_height} '
              f'dst={size.native_width}x{size.native_height} t={latents} ') in log
         and f'native_handoff low_windows={windows} high_t={latents} audio_t={ticks} history=continuous' in log
@@ -148,7 +176,7 @@ def _audit(log: str, frames: int, *, size: media.Canvas = media.DEFAULT_CANVAS):
 
 
 def _progress(log, *, size: media.Canvas = media.DEFAULT_CANVAS):
-    if 'native_stream mode=' in log:
+    if 'native_stream mode=' in log or (size.single_pass and 'decode video_vae:' in log):
         return '正在解码画面', 87
     chunks = re.findall(r'^native_chunk (\d+)/(\d+)\b', log, re.M)
     if chunks:
@@ -159,7 +187,9 @@ def _progress(log, *, size: media.Canvas = media.DEFAULT_CANVAS):
         return f'正在放大至 {size.native_width} × {size.native_height}', 29
     steps = re.findall(r'^window_step phase=joint step=([1-4])/4 ', log, re.M)
     if steps:
-        return f'分窗采样 · 已完成 {steps[-1]}/4 步', 8 + int(steps[-1]) * 5
+        return f'分窗采样 · 已完成 {steps[-1]}/4 步', 8 + int(steps[-1]) * (18 if size.single_pass else 5)
+    if 'dit_stream resident=' in log:
+        return '正在分窗采样', 8
     return '正在加载数字人模型与原声', 7
 
 
@@ -183,6 +213,7 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
         free = lab._gpu_check(node)
         trial16 = low_vram = False
     command_line = command(engine, weight, frames, size=size, low_vram=low_vram)
+    samples = ResourceSamples()
     diagnostics.emit(on_diagnostic, trial16=trial16, low_vram=low_vram, gpu_free_mib=free, frames=frames,
                      vram_budget=command_line[command_line.index('--vram-budget') + 1])
     # The raw log is private and temporary. Keep only structured facts after process exit.
@@ -191,7 +222,8 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
         lab._check_cancelled(cancelled)
         started = time.monotonic()
         try:
-            proc = subprocess.Popen(command_line, env=_env(engine, work), cwd=work, stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(command_line, env=_env(engine, work, single_pass=size.single_pass),
+                                    cwd=work, stdin=subprocess.DEVNULL,
                                     stdout=output, stderr=subprocess.STDOUT,
                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except OSError as exc:
@@ -202,9 +234,13 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
             diagnostics.emit(on_diagnostic, engine_started=True)
             deadline = time.monotonic() + 1800
             next_check = next_log = 0
+            observe = on_diagnostic is not None
             while proc.poll() is None:
                 lab._check_cancelled(cancelled)
                 now = time.monotonic()
+                if observe and now - started >= 1:
+                    samples.start()
+                    observe = False
                 if now >= deadline:
                     raise TimeoutError()
                 if node is not None:
@@ -221,6 +257,7 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
                 except subprocess.TimeoutExpired:
                     pass
         finally:
+            resources = samples.finish()
             killed = proc.poll() is None
             if killed:
                 proc.kill()
@@ -232,7 +269,7 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
             except (OSError, ValueError):
                 trace = None
             facts = diagnostics.summarize(trace or '', proc.returncode, killed=killed)
-            diagnostics.emit(on_diagnostic, **facts, log_readable=trace is not None,
+            diagnostics.emit(on_diagnostic, **facts, **resources, log_readable=trace is not None,
                              engine_elapsed_ms=round((time.monotonic() - started) * 1000))
     lab._check_cancelled(cancelled)
     lab._check_node(node, timeout=3)
@@ -241,8 +278,13 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
     if proc.returncode:
         error = facts.get('engine_error', 'unknown_exit')
         prefix = '数字人 16GB 试用' if trial16 else '本地数字人引擎'
-        hint = ('请释放资源后先试轻量档 4 秒短片。' if error in ('cuda_oom', 'host_oom', 'oom')
-                else '请在数字人工作室导出诊断包。')
+        if error in ('cuda_oom', 'oom'):
+            hint = ('请释放显存、缩短原声，并导出诊断包。' if size.single_pass
+                    else '请释放显存后先试省显存单采和 4 秒原声。')
+        elif error in ('win_virtual_alloc', 'host_oom'):
+            hint = '请检查 Windows 可用内存和虚拟内存设置，并导出诊断包。'
+        else:
+            hint = '请在数字人工作室导出诊断包。'
         raise ValueError(f'{prefix}：{diagnostics.error_label(error)}，未自动重试。{hint}')
     try:
         _audit(trace, frames, size=size)
@@ -268,8 +310,8 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
         info = media.prepare_c(args.image, args.audio, folder, size=size, **tools)
         if not run:
             return info
-        diagnostics.emit(on_diagnostic, engine_build=diagnostics.ENGINE_BUILD,
-                         duration_ms=round(info['duration'] * 1000), target_frames=info['target_frames'])
+        diagnostics.emit(on_diagnostic, duration_ms=round(info['duration'] * 1000),
+                         target_frames=info['target_frames'])
         lab._check_cancelled(cancelled)
         on_stage('校验本机数字人组件与权重', 3)
         reason = readiness(verify=True, cancelled=cancelled)
@@ -286,9 +328,9 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
         on_stage('等待本机显卡', 5)
         with gpu_lease(), lab._trial_lock(base):
             check_desktop()
-            engine_error = _engine_error(engine, True, cancelled)
-            diagnostics.emit(on_diagnostic, engine_verified=not engine_error)
-            if engine_error:
+            build = _engine_build(engine, True, cancelled)
+            diagnostics.emit(on_diagnostic, engine_verified=bool(build), engine_build=build)
+            if not build:
                 raise ValueError('数字人引擎校验失败，请检查本机组件。')
             on_stage('确认显卡独占与节点状态', 6)
             with node_lease() as node:

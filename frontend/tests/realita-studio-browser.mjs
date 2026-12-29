@@ -36,7 +36,7 @@ try {
   const page = await browser.newPage()
   const origin = server.resolvedUrls.local[0]
   const errors = [], submits = []
-  let occupied = true, coordinated, uploads = 0
+  let occupied = true, coordinated, uploads = 0, supportsSingle = true
   const sizes = [
     { id: 'portrait_hd', ratio: '3:4', tier: '高清', width: 1056, height: 1408, base_width: 576, base_height: 768 },
     { id: 'portrait_lite', ratio: '3:4', tier: '轻量', width: 768, height: 1024, base_width: 384, base_height: 512 },
@@ -45,10 +45,14 @@ try {
     { id: 'vertical_hd', ratio: '9:16', tier: '高清', width: 864, height: 1536, base_width: 576, base_height: 1024 },
     { id: 'vertical_lite', ratio: '9:16', tier: '轻量', width: 576, height: 1024, base_width: 288, base_height: 512 },
   ]
+  const singles = [
+    ['portrait_single', '3:4', 576, 768], ['landscape_single', '16:9', 1024, 576],
+    ['vertical_single', '9:16', 576, 1024], ['square_single', '1:1', 768, 768],
+  ].map(([id, ratio, width, height]) => ({ id, ratio, tier: '标准', width, height, base_width: width, base_height: height }))
   const sizeInfo = req => {
     const { size_id } = JSON.parse(req.postData())
     if (size_id === 'custom_1080x1920') return { size_id, width: 1080, height: 1920, native_width: 864, native_height: 1536 }
-    const { width, height } = sizes.find(s => s.id === size_id)
+    const { width, height } = [...sizes, ...singles].find(s => s.id === size_id)
     return { size_id, width, height }
   }
   const running = { id: 'active1', status: 'running', progress: 21, stage: '正在生成画面' }
@@ -65,7 +69,8 @@ try {
       case '/api/realita/status':
         return reply({ profile: 'c', ready: true, busy: false, custom_output: true,
           gpu: { available: !occupied, coordinated, free_mib: 12288, reason: 'WSL 正在运行。' },
-          sizes, default_size_id: 'portrait_hd', jobs: [{ id: 'prior', status: 'completed' }] })
+          sizes, single_sizes: supportsSingle ? singles : undefined, default_size_id: 'portrait_hd',
+          jobs: [{ id: 'prior', status: 'completed', size_id: 'vertical_single', width: 576, height: 1024 }] })
       case '/api/realita/jobs/prior/clip': return req.respond({ status: 204 })
       case '/api/editor/uploads': uploads++; return reply({ asset: { id: 'asset' } })
       case '/api/realita/preflight':
@@ -85,6 +90,8 @@ try {
   await page.goto(origin + 'studio-test')
   await page.waitForSelector('.output a[download]')
   assert.equal(await page.$eval('.output a', el => el.pathname), '/api/realita/jobs/prior/clip')
+  assert.match(await page.$eval('.history .job', el => el.innerText), /单采 · 576 × 1024/)
+  assert.match(await page.$eval('.format', el => el.innerText), /单采 · 576 × 1024/)
   await page.evaluate(() => {
     const img = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
     document.querySelectorAll('.picker input').forEach((el, index) => {
@@ -149,6 +156,30 @@ try {
   assert.equal(await page.$eval('.wide:not(.primary)', el => el.disabled), false)
   assert.ok(await page.$eval('.screen .crop', el => Math.abs(el.width - el.height) <= 1))
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await page.click('.render-mode button:last-of-type')
+  assert.equal(await page.$(target), null)
+  assert.equal(await page.$('.dimension-fields'), null)
+  assert.match(await page.$eval('.render-mode', el => el.innerText), /不做二次精修.*4 秒/)
+  const nativeOutput = 'output[aria-label="原生输出尺寸"]'
+  assert.equal(await page.$eval(nativeOutput, el => el.value), '768 × 768')
+  assert.equal(await page.$eval(ratioSelector, el => el.options.length), 4)
+  for (const size of singles) {
+    await page.select(ratioSelector, size.ratio)
+    assert.equal(await page.$(tierSelector), null)
+    assert.equal(await page.$eval(nativeOutput, el => el.value), size.width + ' × ' + size.height)
+    const label = await page.$eval('.format', el => el.innerText)
+    assert.match(label, /单采/)
+    assert.doesNotMatch(label, /精修/)
+    assert.ok(label.includes(size.ratio) && label.includes(size.width + ' × ' + size.height))
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  }
+  await page.click('.wide:not(.primary)')
+  await page.waitForSelector('.report')
+  assert.match(await page.$eval('.report', el => el.innerText), /768 × 768/)
+  assert.equal(await page.$eval('.direction + .consent input', el => el.disabled), true)
+  await page.click('.render-mode button:first-of-type')
+  assert.equal(await page.$('.report'), null)
+  assert.equal(await page.$eval(target, el => el.value), 'manual')
   await page.select(target, 'native')
   await page.click('.wide:not(.primary)')
   await page.waitForSelector('.report')
@@ -169,6 +200,7 @@ try {
   assert.equal(submits[0].exclusive_gpu, true)
   assert.equal(submits[0].size_id, 'vertical_lite')
   assert.match(await page.$eval('.history .job', el => el.innerText), /576 × 1024/)
+  assert.doesNotMatch(await page.$eval('.history .job', el => el.innerText), /单采/)
   assert.equal(await page.$eval('progress', el => el.value), 21)
   await page.click('.progress-row button')
   await page.waitForSelector('.progress-row', { hidden: true })
@@ -176,8 +208,10 @@ try {
   await page.click('.history button:last-child')
   await page.waitForSelector('video')
   coordinated = false
+  supportsSingle = false
   await page.click('.page-heading button')
   await page.waitForSelector('.direction + .consent input:enabled')
+  assert.equal(await page.$('.render-mode'), null)
   assert.match(await permission(), /我已确认没有集群/)
   assert.doesNotMatch(await permission(), /让出显卡/)
   assert.equal(submits.length, 1)

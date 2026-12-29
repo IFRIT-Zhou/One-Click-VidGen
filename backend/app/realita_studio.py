@@ -142,6 +142,7 @@ def status(user: int = Depends(_user)):
                 jobs.append(dict(id=path.stem, status='completed', stage='已完成'))
         return dict(profile='c', ready=not reason, reason=reason, gpu=gpu, jobs=jobs, busy=busy(),
                     custom_output=True, sizes=[item.public() for item in realita_media.CANVASES.values()],
+                    single_sizes=[item.public() for item in realita_media.SINGLE_CANVASES.values()],
                     default_size_id=realita_media.DEFAULT_CANVAS.id)
 
 

@@ -50,6 +50,10 @@ class Canvas:
     def aspect(self) -> Fraction:
         return Fraction(self.width, self.height)
 
+    @property
+    def single_pass(self) -> bool:
+        return self.id in SINGLE_CANVASES
+
     def public(self) -> dict:
         return dict(asdict(self), ratio=f'{self.aspect.numerator}:{self.aspect.denominator}')
 
@@ -66,10 +70,21 @@ CANVASES = {size.id: size for size in (
     Canvas('vertical_lite', '轻量', 576, 1024, 288, 512),
 )}
 
+# Explicit opt-in by preset ID, never infer the sampler from custom delivery dimensions.
+SINGLE_CANVASES = {
+    key: Canvas(key, '标准', w, h, w, h)
+    for key, w, h in (
+        ('portrait_single', 576, 768), ('landscape_single', 1024, 576),
+        ('vertical_single', 576, 1024), ('square_single', 768, 768),
+    )
+}
+
 
 def canvas(size_id: str) -> Canvas:
     if isinstance(size_id, str) and size_id in CANVASES:
         return CANVASES[size_id]
+    if isinstance(size_id, str) and size_id in SINGLE_CANVASES:
+        return SINGLE_CANVASES[size_id]
     match = isinstance(size_id, str) and re.fullmatch(r'custom_([1-9][0-9]{2,3})x([1-9][0-9]{2,3})', size_id)
     if not match:
         raise ValueError('数字人画幅或清晰度无效，请刷新后重新选择。')

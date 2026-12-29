@@ -70,7 +70,7 @@ function lab() {
     ensureH3Terms() { fixture.termsChecks++; return fixture.terms },
   }
   const panel = new Function(...Object.keys(context), setup +
-    '\nreturn { choose, sources, rights, exclusive, check, canGenerate, selected, error, needsRefresh, refresh, preflight, generate, cancel, prompt, progress, clip, format, changeSize, changeAspect, tiers, selectedId, hasDiagnostics, logsOpen, logText, loadLogs, exportDiagnostics, exportMessage, target, changeTarget, changeDimension, sizeError, belowRecommended, previewRatio }'
+    '\nreturn { choose, sources, rights, exclusive, check, canGenerate, selected, error, needsRefresh, refresh, preflight, generate, cancel, prompt, progress, clip, format, changeSize, changeAspect, tiers, selectedId, hasDiagnostics, logsOpen, logText, loadLogs, exportDiagnostics, exportMessage, target, changeTarget, changeDimension, sizeError, belowRecommended, previewRatio, changeMode, singleMode, isSingleJob, supportsOutput }'
   )(...Object.values(context))
   const pick = (index, name) => panel.choose(panel.sources[index], { files: [new File(['content'], name)] })
   return { ...panel, fixture, calls, revoked, downloads, confirmations, mount, unmount, pick,
@@ -99,6 +99,91 @@ function supportsFormats() {
   p.fixture.preflight.size_id = portrait.id
   return p
 }
+const singleSizes = [
+  ['portrait_single', '3:4', 576, 768], ['landscape_single', '16:9', 1024, 576],
+  ['vertical_single', '9:16', 576, 1024], ['square_single', '1:1', 768, 768],
+].map(([id, ratio, width, height]) => ({ id, ratio, tier: '标准', width, height, base_width: width, base_height: height }))
+test('single-pass defaults to the current aspect and cannot reuse an identically sized 4+2 preflight', async () => {
+  const p = supportsFormats()
+  Object.assign(p.fixture.status, { single_sizes: singleSizes, custom_output: true, default_size_id: small.id })
+  Object.assign(p.fixture.preflight, { size_id: small.id, width: small.width, height: small.height })
+  await p.mount()
+  assert.equal(p.singleMode.value, false)
+  await p.prepare()
+  p.exclusive.value = true
+  assert.equal(p.canGenerate.value, true)
+  p.changeMode(true)
+  assert.equal(p.format.value.id, 'landscape_single')
+  assert.equal(p.check.value, null)
+  assert.equal(p.exclusive.value, false)
+  assert.equal(p.supportsOutput.value, false)
+  p.changeTarget('1080p')
+  p.changeSize(landscape.id)
+  assert.equal(p.format.value.id, 'landscape_single')
+  await p.preflight()
+  assert.match(p.error.value, /尺寸/)
+  assert.equal(p.check.value, null)
+  p.fixture.preflight = { ...p.fixture.preflight, size_id: 'landscape_single' }
+  const checking = p.preflight()
+  p.changeMode(false)
+  await checking
+  assert.equal(p.check.value.size_id, 'landscape_single')
+  await p.refresh()
+  assert.equal(p.format.value.id, 'landscape_single')
+  assert.equal(p.isSingleJob(p.check.value), true)
+  assert.equal(p.isSingleJob({ size_id: small.id }), false)
+  p.exclusive.value = true
+  await p.generate()
+  assert.equal(p.calls.at(-1)[0], '/api/realita/jobs')
+  assert.deepEqual(JSON.parse(p.calls.at(-1)[1].body), {
+    image_id: 'person.png', audio_id: 'voice.wav', confirm_rights: true,
+    exclusive_gpu: true, size_id: 'landscape_single',
+  })
+  assert.equal(p.calls.filter(([url]) => url === '/api/editor/uploads').length, 2)
+  p.unmount()
+})
+
+test('4+2 remembers custom dimensions, old servers never receive single-pass IDs', async () => {
+  const p = supportsFormats()
+  p.fixture.status.custom_output = true
+  await p.mount()
+  p.changeTarget('720p')
+  p.changeMode(true)
+  assert.equal(p.format.value.id, 'custom_1280x720')
+  p.fixture.status = { ...p.fixture.status, single_sizes: singleSizes }
+  await p.refresh()
+  p.changeMode(true)
+  assert.equal(p.target.value, null)
+  assert.equal(p.format.value.id, 'landscape_single')
+  for (const size of singleSizes) {
+    p.changeAspect(size.ratio)
+    assert.equal(p.format.value.id, size.id)
+    assert.equal(p.tiers.value.length, 1)
+    assert.equal(p.previewRatio.value, size.width / size.height)
+  }
+  await p.refresh()
+  p.changeMode(false)
+  assert.equal(p.format.value.id, 'custom_1280x720')
+  p.changeMode(true)
+  p.pick(0, 'person.png')
+  p.pick(1, 'voice.wav')
+  p.rights.value = true
+  Object.assign(p.fixture.preflight, { size_id: 'landscape_single', width: 1024, height: 576 })
+  await p.preflight()
+  assert.ok(p.check.value)
+  p.exclusive.value = true
+  p.fixture.status = { ...p.fixture.status, single_sizes: undefined }
+  await p.refresh()
+  assert.equal(p.format.value.id, 'custom_1280x720')
+  assert.equal(p.singleMode.value, false)
+  assert.equal(p.exclusive.value, false)
+  assert.equal(p.check.value, null)
+  p.changeSize('portrait_single')
+  await p.preflight()
+  assert.equal(JSON.parse(p.calls.at(-1)[1].body).size_id, 'custom_1280x720')
+  p.unmount()
+})
+
 test('16GB trial starts light even when busy; refresh preserves user choice and never grants GPU access', async () => {
   const p = supportsFormats()
   p.fixture.status.gpu = { available: false, trial16: true }

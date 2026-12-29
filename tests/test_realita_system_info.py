@@ -88,6 +88,49 @@ class RealitaSystemInfoTests(unittest.TestCase):
             trial16_code='sensitive', last_overlay_release_id='sensitive', release_id={'x': 1},
             legacy_patch_file_present=1, gpu_total_mib=16303)), {'gpu_total_mib': 16303})
 
+    def test_commit_snapshot_only_retains_bounded_integer_mib(self):
+        with patch.object(info, '_memory', return_value={
+                'commit_available_mib': 3210, 'pagefile_path': 'sensitive', 'raw': 'sensitive'}):
+            snapshot = info.snapshot()
+        self.assertEqual(snapshot['commit_available_mib'], 3210)
+        self.assertNotIn('sensitive', repr(snapshot))
+        for value in ('3210', 'sensitive', True, -1, 3.14, 2**26 + 1, ['sensitive']):
+            self.assertEqual(info.safe_fields(dict(commit_available_mib=value)), {})
+
+    def test_resource_samples_capture_independent_minima_and_finish_returns_a_copy(self):
+        samples = info.ResourceSamples()
+        with patch.object(info, '_memory', side_effect=[
+                dict(ram_available_mib=12000, commit_available_mib=15000, path='sensitive'),
+                dict(ram_available_mib=8000, commit_available_mib=25000),
+                dict(ram_available_mib=11500, commit_available_mib=4321)]), \
+                patch.object(info, '_gpu', side_effect=[
+                    dict(gpu_free_mib=0, gpu_name='sensitive'), dict(gpu_free_mib=1000), dict(gpu_free_mib=8000)]):
+            for _ in range(3):
+                samples._sample()
+        expected = dict(resource_samples=3, gpu_min_free_mib=0, ram_min_available_mib=8000,
+                        commit_min_available_mib=4321)
+        result = samples.finish()
+        self.assertEqual(result, expected)
+        result.clear()
+        self.assertEqual(samples.finish(), expected)
+        self.gpu.assert_not_called()
+
+    def test_resource_probe_failures_do_not_erase_minima_or_count_empty_samples(self):
+        samples = info.ResourceSamples()
+        denied = OSError('sensitive')
+        timeout = subprocess.TimeoutExpired('sensitive', 2)
+        with patch.object(info, '_memory', side_effect=[
+                denied, dict(ram_available_mib=8242, commit_available_mib=12345), denied, denied,
+                dict(commit_available_mib='sensitive', ram_available_mib=-1)]), \
+                patch.object(info, '_gpu', side_effect=[
+                    timeout, timeout, dict(gpu_free_mib=100), timeout, dict(gpu_free_mib=True, gpu_count=2)]):
+            for _ in range(5):
+                samples._sample()
+        self.assertEqual(samples.finish(), dict(resource_samples=2, gpu_min_free_mib=100,
+                                                ram_min_available_mib=8242, commit_min_available_mib=12345))
+        self.assertEqual(info.ResourceSamples().finish(), {})
+        self.gpu.assert_not_called()
+
     def test_other_platforms_skip_windows_probes(self):
         with patch.object(info.sys, 'platform', 'linux'):
             report = info.snapshot()

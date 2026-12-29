@@ -88,6 +88,29 @@ class CustomMediaTests(unittest.TestCase):
                         self.assertLess(max(r, g), 16)
                         self.assertGreater(b, 239)
 
+    def test_single_pass_trims_window_padding_but_keeps_full_audio(self):
+        for key, samples, padded, frames in [('portrait_single', 192000, 107, 96),
+                                             ('vertical_single', 279600, 141, 140)]:
+            with self.subTest(size=key):
+                size = media.canvas(key)
+                self.write_audio(samples)
+                info = media.prepare_c(self.png, self.wav, self.root / key, size=size, **self.tools)
+                self.assertEqual((info['frame_count'], info['target_frames']), (padded, frames))
+                with Image.open(info['image']) as image:
+                    self.assertEqual(image.size, (size.width, size.height))
+                subprocess.run([self.tools['ffmpeg'], '-nostdin', '-v', 'error', '-y', '-f', 'lavfi',
+                                '-i', f'color=c=navy:s={size.width}x{size.height}:r=24', '-frames:v', str(padded),
+                                '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '2', self.raw],
+                               check=True, timeout=45)
+                out = self.root / (key + '.mp4')
+                result = media.finish(self.raw, info, out, width=size.width, height=size.height, **self.tools)
+                self.assertEqual((result['source_frames'], result['frame_count']), (padded, frames))
+                stream = json.loads(subprocess.check_output([
+                    self.tools['ffprobe'], '-v', 'error', '-select_streams', 'a:0', '-show_entries',
+                    'stream=sample_rate,channels,duration_ts', '-of', 'json', out], timeout=30))['streams'][0]
+                self.assertEqual((int(stream['sample_rate']), stream['channels'], stream['duration_ts']),
+                                 (48000, 2, samples))
+
     def test_only_native_input_is_accepted_then_exact_size_and_original_audio_are_delivered(self):
         size = media.canvas('custom_318x278')
         self.write_audio(16001)

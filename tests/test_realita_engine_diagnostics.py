@@ -12,6 +12,10 @@ from backend.app import realita_c as c, realita_engine_diagnostics as diag
 class EngineDiagnosticsTests(unittest.TestCase):
     def test_build_and_strict_readback_filter(self):
         self.assertEqual(diag.ENGINE_BUILD, 'Tela-C-SM89:' + ':'.join(digest[:12] for _, digest in c.BUILD.values()))
+        self.assertEqual(diag.DUAL_ENGINE_BUILD,
+                         'Tela-C-SM89+SM120:' + ':'.join(digest[:12] for _, digest in c.DUAL_BUILD.values()))
+        for label in c.ENGINE_PAIRS:
+            self.assertEqual(diag.safe_fields({'engine_build': label}), {'engine_build': label})
         self.assertEqual(diag.safe_fields({'engine_build': 'not-this-build', 'trial16': 1, 'engine_exit_code': True,
                                            'vram_budget': 'private', 'prompt': 'private', 'engine_error': [],
                                            'duration_ms': 200000, 'frames': '123', 'chunks_total': 10}),
@@ -46,6 +50,12 @@ class EngineDiagnosticsTests(unittest.TestCase):
             self.assertEqual(facts['engine_exit_code'], code)
             self.assertEqual(facts['engine_error'], 'win_access')
 
+    def test_single_pass_reports_decode_without_a_stream_handoff(self):
+        trace = 'window_step phase=joint step=4/4 windows=2\ndecode video_vae: private.safetensors'
+        facts = diag.summarize(trace, 1)
+        self.assertEqual(facts['engine_stage'], 'decode')
+        self.assertNotIn('private', repr(facts))
+
     def test_counter_and_oom_snapshots_without_private_processes(self):
         log = ('window_step phase=joint step=4/4 windows=6\nlatent_upscaler src=576x768 dst=1056x1408\n'
                'native_handoff low_windows=6\nnative_chunk 12/29 host=private\n'
@@ -56,6 +66,123 @@ class EngineDiagnosticsTests(unittest.TestCase):
             'engine_exit_code': 1, 'engine_killed': False, 'engine_error': 'cuda_oom',
             'oom_free_mib': 512, 'oom_total_mib': 16384,
         })
+
+    def test_first_window_is_not_assumed_complete_and_vram_warning_is_not_oom(self):
+        trace = ''
+        for line, stage in (
+            ('model checkpoint=D:/private/weights', 'model'),
+            ('dit_load budget_mib=11326 refiner=pinned resident=27/50 heap_used_mib=18504.0', 'dit_load'),
+            ('schedule source=explicit --knots steps=6 shift=12/3', 'schedule'),
+            ('text_encoder prefix=miss', 'text_encode'),
+            ('text_weights host=mmap gb=25.59 slot_mb=465.3 pieces=53', 'text_encode'),
+            ('cache prompt=miss sheet=miss guide=miss sound=miss', 'encode'),
+            ('audio_refs count=1 mode=forced ref_t=235', 'audio'),
+            ('context_window mode=explicit total_t=42 (141f) W=32 (107f) S=25 O=7 windows=2', 'window_plan'),
+            ('dit_stream warning: tight VRAM even at resident=0 (peak_mib=12500.0 usable_mib=11326.0)', 'dit_plan'),
+            ('dit_stream resident=0/50 streamed=50 ring=block', 'dit_ready'),
+        ):
+            trace += line + '\r\n'
+            facts = diag.summarize(trace, 1)
+            self.assertEqual(facts['engine_stage'], stage)
+            self.assertTrue(diag.stage_label(stage))
+            self.assertEqual(facts['engine_error'], 'unknown_exit')
+            self.assertNotIn('windows', facts)
+            self.assertNotIn('window_step', facts)
+            self.assertNotIn('private', repr(facts))
+        self.assertEqual(facts['planned_windows'], 2)
+        self.assertEqual(facts['dit_budget_mib'], 11326)
+        self.assertTrue(facts['dit_tight_vram'])
+        self.assertEqual((facts['dit_resident'], facts['dit_blocks']), (0, 50))
+        for step in range(1, 5):
+            trace += f'window_step phase=joint step={step}/4 windows=2 ms=100.2\n'
+            facts = diag.summarize(trace, 1)
+            self.assertEqual((facts['engine_stage'], facts['window_step'], facts['windows']), ('sampling', step, 2))
+        trace += 'native_handoff low_windows=2 high_t=42\ndit_stream resident=4/50 streamed=46\n'
+        facts = diag.summarize(trace, 0)
+        self.assertEqual(facts['engine_stage'], 'handoff')
+        self.assertEqual(facts['dit_resident'], 0)
+        self.assertNotIn('engine_error', facts)
+
+    def test_numeric_library_failure_and_virtual_alloc(self):
+        for operation in ('cublasLtMatmul', 'cublasLtCreate', 'cublasLtMatmulDescCreate', 'BIAS_POINTER'):
+            facts = diag.summarize('warning: out of memory\ntela: ' + operation + ' failed with status 15', 1)
+            self.assertEqual(facts['engine_error'], 'cuda_libraries')
+            self.assertEqual(facts['cublas_status'], 15)
+            self.assertEqual(facts['last_error_source'], 'blas')
+        facts = diag.summarize('tela: dense_gemm: cuBLASLt has no algorithm for 32 x 64 x 512 (private)', 1)
+        self.assertEqual(facts['engine_error'], 'cublas_no_algorithm')
+        self.assertNotIn('private', repr(facts))
+        alloc = 'tela: alloc_host: VirtualAlloc of 1048577 bytes failed (win32 error 1455, avail_commit=1048575)'
+        facts = diag.summarize(alloc, 1)
+        self.assertEqual(facts['engine_error'], 'win_virtual_alloc')
+        self.assertEqual(facts['last_error_source'], 'host')
+        self.assertEqual(facts['alloc_winerror'], 1455)
+        self.assertEqual(facts['alloc_request_mib'], 2)
+        self.assertEqual(facts['avail_commit_mib'], 0)
+        for ignored in (diag.summarize(alloc, 0), diag.summarize(alloc, 1, killed=True)):
+            self.assertNotIn('alloc_winerror', ignored)
+            self.assertNotIn('engine_error', ignored)
+
+    def test_only_known_native_source_location_survives(self):
+        tail = r':1209: cudaGetLastError(): unknown error'
+        facts = diag.summarize('tela: ' + r'C:\private\out of memory\dit_sampler.cpp' + tail, 1)
+        self.assertEqual((facts['native_unit'], facts['native_line']), ('dit_sampler.cpp', 1209))
+        self.assertEqual(facts['last_error_source'], 'cuda')
+        self.assertNotEqual(facts['engine_error'], 'oom')
+        self.assertNotIn('private', repr(facts))
+        for source in ('private.cpp', 'secret_dit_sampler.cpp', '/private/abc.cu', '/private/secret.wav'):
+            facts = diag.summarize('tela: ' + source + tail, 1)
+            self.assertNotIn('native_unit', facts)
+            self.assertNotIn('native_line', facts)
+        self.assertEqual(diag.safe_fields(dict(native_unit='private.cu', native_line=100000)), {})
+
+    def test_unclassified_terminal_error_and_no_log_stay_distinct(self):
+        log = ('model checkpoint=C:/private/out of memory.safetensors\n'
+               'prompt: cublasLtMatmul failed with status 13\n'
+               'warning: cudaErrorInvalidDeviceFunction\n')
+        self.assertEqual(diag.summarize(log, 1)['engine_error'], 'unknown_exit')
+        log += 'tela: out of memory\ntela: sampler: unknown issue C:/private/person.wav\n'
+        facts = diag.summarize(log, 1)
+        self.assertEqual(facts['engine_error'], 'unknown_exit')
+        self.assertEqual(facts['last_error_source'], 'sampler')
+        self.assertTrue(diag.source_label('sampler'))
+        self.assertTrue(facts['has_tela_error'])
+        self.assertFalse(facts['log_empty'])
+        self.assertNotIn('private', repr(facts))
+        self.assertNotIn('cublas_status', facts)
+        for trace in ('', '\r\n', None):
+            empty = diag.summarize(trace, 1)
+            self.assertEqual(empty['engine_error'], 'unknown_exit')
+            self.assertTrue(empty['log_empty'])
+            self.assertFalse(empty['has_tela_error'])
+            self.assertNotIn('last_error_source', empty)
+        for non_blas in ('my_script failed with status 8', 'cublasLtMatmul failed with status 12345678'):
+            facts = diag.summarize('tela: ' + non_blas, 1)
+            self.assertEqual(facts['engine_error'], 'unknown_exit')
+            self.assertNotIn('cublas_status', facts)
+
+    def test_cuda_failure_classes_and_resource_whitelist(self):
+        for message, expected in (
+            ('cudaErrorLaunchTimeout', 'cuda_timeout'),
+            ('too many resources requested for launch', 'cuda_launch'),
+            ('CUDA_ERROR_NVLINK_UNCORRECTABLE', 'cuda_hardware'),
+            ('Heap: driver failed: CUDA_ERROR_UNSUPPORTED_PTX_VERSION', 'cuda_driver'),
+            ('mma_fp4 requires a build with Blackwell sm_120/sm_121 support', 'cuda_arch'),
+            ('CUDA_ERROR_INVALID_PTX', 'cuda_runtime'),
+        ):
+            facts = diag.summarize('tela: ' + message, 1)
+            self.assertEqual(facts['engine_error'], expected)
+            self.assertTrue(diag.error_label(expected))
+        for budget in ('8gb', '10gb', '12gb', '16gb'):
+            metrics = dict(gpu_min_free_mib=0, ram_min_available_mib=2356, commit_min_available_mib=23145,
+                           resource_samples=86400, vram_budget=budget)
+            self.assertEqual(diag.safe_fields(metrics), metrics)
+        self.assertEqual(diag.safe_fields(dict(gpu_min_free_mib=2**21+1, ram_min_available_mib=2**26+1,
+                                              commit_min_available_mib=2**26+1, resource_samples=86401,
+                                              has_tela_error=1, alloc_winerror=-1, avail_commit_mib='private',
+                                              cublas_status=1000, last_error_source='private', vram_budget='11gb',
+                                              dit_tight_vram='False', dit_blocks=10000)), {})
+        self.assertEqual(diag.source_label('private'), '')
 
     def test_exit_captured_before_private_directory_cleanup(self):
         facts = {}
@@ -68,7 +195,7 @@ class EngineDiagnosticsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp, patch.object(c, 'ROOT', Path(temp)), \
                 patch.object(c.shutil, 'disk_usage', return_value=Namespace(free=5*1024**3)), \
-                patch.object(c, '_engine_error', return_value=''), patch.object(c, 'readiness', return_value=''), \
+                patch.object(c, '_engine_build', return_value=diag.ENGINE_BUILD), patch.object(c, 'readiness', return_value=''), \
                 patch.object(c.media, 'prepare_c', return_value=dict(frame_count=107, target_frames=96, duration=4)), \
                 patch.object(c.lab, '_trial_lock', return_value=nullcontext()), patch.object(c, '_env', return_value={}), \
                 patch.object(c.lab, '_gpu_preflight', return_value=dict(available=True, trial16=True, free_mib=15000)), \
@@ -81,6 +208,7 @@ class EngineDiagnosticsTests(unittest.TestCase):
             self.assertFalse(list((Path(temp) / 'runtime/temp').iterdir()))
             self.assertNotIn('private', str(caught.exception) + repr(facts))
             self.assertEqual(facts['vram_budget'], '12gb')
+            self.assertEqual(facts['engine_build'], diag.ENGINE_BUILD)
             self.assertTrue(facts['trial16'] and facts['engine_started'] and facts['engine_verified'])
             self.assertEqual(facts['engine_exit_code'], 1)
             self.assertEqual(facts['engine_error'], 'cuda_arch')

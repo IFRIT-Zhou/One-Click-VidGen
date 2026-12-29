@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +28,7 @@ _PATTERNS = {
 _LIMITS = {
     'gpu_count': 64, 'gpu_total_mib': 2**21, 'gpu_free_mib': 2**21,
     'gpu_utilization_pct': 100, 'ram_total_mib': 2**26, 'ram_available_mib': 2**26,
+    'commit_available_mib': 2**26,
     'temp_free_mib': 2**34, 'release_order': 9999999999,
 }
 
@@ -97,12 +99,14 @@ def _memory():
     class MemoryStatus(ctypes.Structure):
         _fields_ = [('length', ctypes.c_uint32), ('load', ctypes.c_uint32),
                     ('total', ctypes.c_uint64), ('available', ctypes.c_uint64),
-                    ('unused', ctypes.c_uint64 * 5)]
+                    ('commit_limit', ctypes.c_uint64), ('commit_available', ctypes.c_uint64),
+                    ('unused', ctypes.c_uint64 * 3)]
 
     status = MemoryStatus(length=ctypes.sizeof(MemoryStatus))
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
         return {}
-    return {'ram_total_mib': status.total // _MIB, 'ram_available_mib': status.available // _MIB}
+    return {'ram_total_mib': status.total // _MIB, 'ram_available_mib': status.available // _MIB,
+            'commit_available_mib': status.commit_available // _MIB}
 
 
 def _system_dir():
@@ -138,6 +142,52 @@ def _gpu():
 
 def _disk():
     return {'temp_free_mib': shutil.disk_usage(ROOT / 'runtime/temp').free // _MIB}
+
+
+class ResourceSamples:
+    """Device-wide observations, not a claim about Tela's exact peak or an admission check."""
+    def __init__(self):
+        self._done = threading.Event()
+        self._latest = {}
+        self._worker = None
+
+    def _sample(self):
+        values = {}
+        for probe in (_memory, _gpu):
+            try:
+                values.update(safe_fields(probe()))
+            except Exception:
+                continue
+        row = dict(self._latest)
+        sampled = False
+        for key, field in (('gpu_free_mib', 'gpu_min_free_mib'),
+                           ('ram_available_mib', 'ram_min_available_mib'),
+                           ('commit_available_mib', 'commit_min_available_mib')):
+            if key in values:
+                sampled = True
+                value = values[key]
+                row[field] = min(row.get(field, value), value)
+        if sampled:
+            row['resource_samples'] = row.get('resource_samples', 0) + 1
+            self._latest = row
+
+    def _observe(self):
+        while not self._done.is_set():
+            self._sample()
+            if self._done.wait(3):
+                return
+
+    def start(self):
+        # Never run nvidia-smi on the engine's cancellation / node recall polling thread.
+        try:
+            self._worker = threading.Thread(target=self._observe, name='realita-resources', daemon=True)
+            self._worker.start()
+        except RuntimeError:
+            self._worker = None
+
+    def finish(self):
+        self._done.set()
+        return dict(self._latest)
 
 
 def snapshot() -> dict:

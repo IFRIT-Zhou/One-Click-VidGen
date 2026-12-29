@@ -113,6 +113,58 @@ class RealitaStudioTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index('--ref') + 1], 'ref.png:1536x864')
         self.assertTrue(cmd[cmd.index('--latent-upscaler') + 1].endswith(':4+2:size=1536x864'))
 
+    def test_single_pass_history_retains_bounded_error_and_resource_details_only(self):
+        status = self.api.get('status').json()
+        singles = {item['id']: item for item in status['single_sizes']}
+        self.assertTrue(set(singles).isdisjoint(item['id'] for item in status['sizes']))
+        for kind in ('portrait', 'landscape', 'vertical', 'square'):
+            rejected = self.api.post('preflight', json=self.inputs | {'size_id': kind + '_fast'})
+            self.assertEqual(rejected.status_code, 422)
+        size = singles['vertical_single']
+        self.assertEqual((size['width'], size['height'], size['ratio']), (576, 1024, '9:16'))
+        self.run_lab.return_value = dict(width=576, height=1024, duration=4, target_frames=96)
+        self.trial.update(size_id=size['id'], prompt='private-prompt')
+        preflight = self.api.post('preflight', json=self.inputs | {'size_id': size['id']})
+        self.assertEqual(preflight.json(), dict(self.run_lab.return_value, size_id=size['id'], can_generate=True))
+        minima = dict(resource_samples=3, gpu_min_free_mib=234, ram_min_available_mib=5689,
+                      commit_min_available_mib=4567)
+        self.snapshot.return_value.update(commit_available_mib=13042)
+
+        def fail(args, on_diagnostic, **kwargs):
+            trace = 'model checkpoint=C:/private/weights\ndit_stream resident=12/50\ntela: ' + failure
+            on_diagnostic(engine_started=True, trial16=True, low_vram=True, vram_budget='10gb',
+                          **minima, **studio.diagnostics.engine.summarize(trace, 1), raw=trace)
+            raise ValueError('private-exception')
+
+        self.run_lab.side_effect = fail
+        for failure, field, value, text in (
+            ('cublasLtMatmul failed with status 15', 'cublas_status', 15, 'cuBLAS 状态码：15'),
+            ('alloc_host: VirtualAlloc of 4194304 bytes failed (win32 error 1455, avail_commit=2097152)',
+             'alloc_winerror', 1455, 'Windows 分配错误码：1455'),
+        ):
+            with self.subTest(field=field):
+                url = self.start_job()
+                self.wait_idle()
+                self.assertEqual(self.run_lab.call_args.args[0].size_id, size['id'])
+                studio._RECENT.clear()
+                restored = self.api.get(url).json()
+                self.assertEqual((restored['status'], restored['size_id']), ('failed', 'vertical_single'))
+                self.assertNotIn('private', repr(restored))
+                log = '\n'.join(self.api.get(url + '/logs').json()['lines'])
+                for expected in ('四步单采', '10gb', '空闲显存 234 MiB', '可用内存 5689 MiB',
+                                 '可用提交额度 4567 MiB', text):
+                    self.assertIn(expected, log)
+                self.assertNotIn('private', log)
+                with zipfile.ZipFile(io.BytesIO(self.api.get(url + '/diagnostics').content)) as bundle:
+                    report = json.loads(bundle.read('任务诊断.json'))
+                    self.assertEqual(report['system']['commit_available_mib'], 13042)
+                    self.assertEqual(report['engine'][field], value)
+                    self.assertEqual({k: report['engine'][k] for k in minima}, minima)
+                    self.assertIn(text, bundle.read('任务日志.txt').decode('utf8'))
+                    for name in bundle.namelist():
+                        self.assertNotIn(b'private', bundle.read(name))
+                        self.assertNotIn(b'0123456789_test', bundle.read(name))
+
     def test_unlisted_dimensions_rejected_before_gpu_or_disk(self):
         for change in ({'width': 1536}, {'height': 864}, {'size_id': '4096x4096'},
                        {'size_id': 'custom_719x1280'}, {'size_id': 'custom_1920x1082'},

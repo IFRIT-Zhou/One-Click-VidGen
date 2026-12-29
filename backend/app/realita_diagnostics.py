@@ -20,7 +20,7 @@ _MAX_BYTES = 48 * 1024
 _ID = re.compile('[a-f0-9]{32}')
 _STEP = re.compile(
     r'准备生成|检查素材与原声|校验本机数字人组件与权重|等待本机显卡|确认显卡独占与节点状态|'
-    r'正在加载数字人模型与原声|分窗采样 · 已完成 [1-4]/4 步|正在放大至 [0-9]{2,4} × [0-9]{2,4}|'
+    r'正在加载数字人模型与原声|正在分窗采样|分窗采样 · 已完成 [1-4]/4 步|正在放大至 [0-9]{2,4} × [0-9]{2,4}|'
     r'高清细化 · 第 [0-9]{1,4}/[0-9]{1,4} 块|正在解码画面|合成原声并校验成片|正在生成|正在取消'
 )
 _RESULTS = {'running': '运行中', 'completed': '已完成', 'failed': '生成失败', 'canceled': '已取消'}
@@ -209,16 +209,46 @@ def lines(data):
     ]
     if 'gpu_free_mib' in env:
         result.append(f"任务开始时显存空闲 {env['gpu_free_mib']} MiB（非峰值）")
+    size = canvas(data['size_id'])
+    result.append(('四步单采 · 不做二次精修' if size.single_pass else 'Streaming 4+2') +
+                  f' · {size.tier}')
     if (data['native_width'], data['native_height']) != (data['width'], data['height']):
         result.append(f"引擎画面：{data['native_width']}×{data['native_height']}，居中取景后等比缩放输出")
     if 'trial16' in fields:
-        result.append(('低显存模式' if fields.get('low_vram', fields['trial16']) else '常规模式') +
-                      ' · 引擎显存预算 ' + fields.get('vram_budget', '未知'))
+        mode = '低显存模式' if fields.get('low_vram', fields['trial16']) else '常规模式'
+        result.append(('单采模式' if size.single_pass else mode) +
+                      ' · 引擎显存预算 ' + fields.get('vram_budget', '未知') + '（不是整卡占用上限）')
+    if 'planned_windows' in fields:
+        result.append(f"引擎计划窗口数：{fields['planned_windows']}")
+    if fields.get('dit_tight_vram'):
+        result.append('引擎报告显存紧张，模型常驻层数降至 0 仍有压力')
+    if 'gpu_free_mib' in fields:
+        result.append(f"引擎启动前空闲显存 {fields['gpu_free_mib']} MiB")
+    minima = [f"{name} {fields[key]} MiB" for name, key in (
+        ('空闲显存', 'gpu_min_free_mib'), ('可用内存', 'ram_min_available_mib'),
+        ('可用提交额度', 'commit_min_available_mib')) if key in fields]
+    if minima:
+        result.append('运行期间整机采样最低值（非精确峰值）：' + '，'.join(minima))
     for ms, progress, name in data['events']:
         result.append(f'+{ms/1000:.1f} 秒 · {progress}% · {name}')
     stage = engine.stage_label(fields.get('engine_stage'))
     if stage:
         result.append('引擎最后阶段：' + stage)
+    source = engine.source_label(fields.get('last_error_source'))
+    if source:
+        result.append('错误线索：' + source)
+    if 'native_unit' in fields and 'native_line' in fields:
+        result.append(f"引擎报错位置：{fields['native_unit']}:{fields['native_line']}")
+    if 'cublas_status' in fields:
+        result.append(f"cuBLAS 状态码：{fields['cublas_status']}")
+    if 'alloc_winerror' in fields:
+        result.append(f"Windows 分配错误码：{fields['alloc_winerror']}")
+    if 'alloc_request_mib' in fields and 'avail_commit_mib' in fields:
+        result.append(f"请求分配 {fields['alloc_request_mib']} MiB，可用提交额度 {fields['avail_commit_mib']} MiB")
+    if fields.get('log_readable') is False:
+        result.append('未能读取引擎日志')
+    elif fields.get('log_empty'):
+        result.append('引擎日志为空')
     if 'engine_exit_code' in fields:
         code = fields['engine_exit_code']
         result.append(f'引擎退出码：{code} (0x{code & 0xffffffff:08X})')

@@ -1,4 +1,5 @@
 """Offline contract tests. Never launch a GPU, WSL or a cloud request."""
+import hashlib
 import os
 import tempfile
 import unittest
@@ -145,6 +146,75 @@ class DesktopTrialTests(unittest.TestCase):
 
 
 class RealitaCTests(unittest.TestCase):
+    def test_engine_pairs_reject_mixing_and_same_size_replacements(self):
+        def spec(content):
+            return len(content), hashlib.sha256(content).hexdigest()
+
+        pairs = {name: {'tela.exe': spec(exe), 'tela.dll': spec(dll)}
+                 for name, exe, dll in [('old', b'abc', b'123'), ('new', b'defg', b'4567')]}
+        with tempfile.TemporaryDirectory() as temp, patch.object(c, 'ENGINE_PAIRS', pairs):
+            binary = Path(temp).resolve() / 'tela.exe'
+            dll = binary.with_suffix('.dll')
+            binary.write_bytes(b'abc')
+            self.assertFalse(c._engine_build(binary, False))
+            dll.write_bytes(b'123')
+            self.assertEqual(c._engine_build(binary, True), 'old')
+            dll.write_bytes(b'4567')
+            self.assertFalse(c._engine_build(binary, False))
+            self.assertFalse(c._engine_build(binary, True))
+            binary.write_bytes(b'defg')
+            self.assertEqual(c._engine_build(binary, True), 'new')
+            dll.write_bytes(b'4568')
+            self.assertFalse(c._engine_build(binary, True))
+            dll.write_bytes(b'4567')
+            (binary.parent / 'other.dll').write_bytes(b'')
+            self.assertFalse(c._engine_build(binary, True))
+
+    def test_single_profiles_use_regular_four_step_windows_only(self):
+        self.assertEqual({key: (s.width, s.height) for key, s in c.media.SINGLE_CANVASES.items()}, {
+            'portrait_single': (576, 768), 'landscape_single': (1024, 576),
+            'vertical_single': (576, 1024), 'square_single': (768, 768),
+        })
+        for key, size in c.media.SINGLE_CANVASES.items():
+            with self.subTest(size=key):
+                self.assertTrue(size.single_pass)
+                self.assertIs(c.media.canvas(key), size)
+                self.assertFalse(c.media.canvas(f'custom_{size.width}x{size.height}').single_pass)
+                self.assertEqual((size.base_width, size.base_height), (size.width, size.height))
+                self.assertEqual(size.width % 32 + size.height % 32, 0)
+                cmd = c.command(*c.components(), 141, size=size)
+                resolution = f'{size.width}x{size.height}'
+                self.assertEqual(cmd[cmd.index('--size')+1], resolution)
+                self.assertEqual(cmd[cmd.index('--ref')+1], 'ref.png:' + resolution)
+                self.assertNotIn('--latent-upscaler', cmd)
+                self.assertIn('voice.wav', cmd)
+                self.assertEqual(cmd[cmd.index('--knots')+1].count(','), 4)
+                self.assertEqual(cmd[cmd.index('--shift')+1], '5/3')
+                self.assertEqual(cmd[cmd.index('--vram-budget')+1], '10gb')
+                with patch.dict(os.environ, SystemRoot='system', OCV_H3_LAB_STREAM='fp8'):
+                    env = c._env(Path('tela.exe'), Path('work'), single_pass=True)
+                self.assertNotIn('OCV_H3_LAB_STREAM', env)
+                self.assertNotIn('OCV_H3_LAB_PREFETCH', env)
+
+    def test_single_ledger_checks_window_count_audio_and_absence_of_second_pass(self):
+        size = c.media.canvas('vertical_single')
+        for frames, count in [(107, 1), (141, 2), (1450, 17)]:
+            steps = [] if count == 1 else [f'window_step phase=joint step={i}/4 windows={count}' for i in range(1, 5)]
+            log = '\n'.join(['schedule source=explicit --knots steps=4 shift=5/3 s0=first',
+                             'audio_refs count=1 mode=forced ref_t=178', *steps,
+                             'clip i=1/1 guide=none out=raw.mp4 hit=0'])
+            c._audit(log, frames, size=size)
+            with self.assertRaises(ValueError):
+                c._audit(log, frames)
+            for invalid in (log.replace('mode=forced', 'mode=auto'), log.replace('steps=4', 'steps=6'),
+                            log + '\nlatent_upscaler src=foo', log + '\nnative_chunk 1/7',
+                            log + '\nwindow_step phase=seq', log.replace('hit=0', 'hit=1')):
+                with self.assertRaises(ValueError):
+                    c._audit(invalid, frames, size=size)
+            if count > 1:
+                with self.assertRaises(ValueError):
+                    c._audit(log.replace(steps[-1], ''), frames, size=size)
+
     def test_canvas_controls_both_passes_reference_progress_and_audit(self):
         expected = {
             'portrait_hd': (576, 768, 1056, 1408), 'portrait_lite': (384, 512, 768, 1024),

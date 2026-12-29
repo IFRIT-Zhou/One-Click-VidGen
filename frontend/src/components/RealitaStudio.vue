@@ -15,8 +15,14 @@ const check = ref(null)
 const device = ref(null)
 // Older C engines expose only this fixed format and reject the size_id field.
 const legacySize = { ratio: '3:4', width: 1056, height: 1408, base_width: 576, base_height: 768 }
-const sizeId = ref('')
-const sizes = computed(() => device.value?.sizes || [])
+// Keep the user's 4+2 settings when trying single-pass, but never share a preflight.
+const hdSizeId = ref('')
+const singleSizeId = ref('')
+const singleMode = computed(() => !!singleSizeId.value)
+const singleSizes = computed(() => device.value?.single_sizes || [])
+const isSingleJob = job => singleSizes.value.some(size => size.id === job.size_id)
+const sizeId = computed(() => singleSizeId.value || hdSizeId.value)
+const sizes = computed(() => singleMode.value ? singleSizes.value : device.value?.sizes || [])
 const nativeSize = computed(() => sizes.value.find(size => size.id === sizeId.value) || legacySize)
 const aspects = computed(() => [...new Map(sizes.value.map(size => [size.ratio, orientation(size)]))])
 const tiers = computed(() => sizes.value.filter(size => size.ratio === nativeSize.value.ratio))
@@ -27,8 +33,9 @@ const outputPresets = [
   { id: '720p-vertical', width: 720, height: 1280 }, { id: '1080p-vertical', width: 1080, height: 1920 },
   { id: 'square', width: 1024, height: 1024 },
 ]
-const supportsOutput = computed(() => device.value?.custom_output === true && sizes.value.length > 0)
-const target = ref(null)
+const supportsOutput = computed(() => !singleMode.value && device.value?.custom_output === true && sizes.value.length > 0)
+const hdTarget = ref(null)
+const target = computed(() => supportsOutput.value ? hdTarget.value : null)
 const sizeError = computed(() => {
   if (!target.value) return ''
   const width = Number(target.value.width), height = Number(target.value.height)
@@ -156,14 +163,24 @@ function resetPreview() {
   exclusive.value = false
   selectedId.value = ''
 }
+function changeMode(single) {
+  if (pending.value || singleMode.value === single || !singleSizes.value.length) return
+  if (single) {
+    const matching = singleSizes.value.find(size => size.ratio === format.value.ratio)
+    singleSizeId.value = (matching || singleSizes.value[0]).id
+  } else {
+    singleSizeId.value = ''
+  }
+  resetPreview()
+}
 function changeTarget(id) {
   if (!supportsOutput.value || pending.value) return
-  if (id === 'native') target.value = null
-  else if (id === 'manual') target.value = { id, width: format.value.width, height: format.value.height }
+  if (id === 'native') hdTarget.value = null
+  else if (id === 'manual') hdTarget.value = { id, width: format.value.width, height: format.value.height }
   else {
     const preset = outputPresets.find(p => p.id === id)
     if (!preset) return
-    target.value = { ...preset }
+    hdTarget.value = { ...preset }
   }
   resetPreview()
 }
@@ -174,7 +191,8 @@ function changeDimension(key, value) {
 }
 function changeSize(id) {
   if (pending.value || target.value || id === sizeId.value || !sizes.value.some(size => size.id === id)) return
-  sizeId.value = id
+  if (singleMode.value) singleSizeId.value = id
+  else hdSizeId.value = id
   resetPreview()
 }
 function changeAspect(ratio) {
@@ -255,18 +273,21 @@ function refresh() {
     const result = await requestJSON('/api/realita/status', { signal: lifetime.signal })
     if (!Array.isArray(result?.jobs)) throw new Error('未能读取本机任务列表。')
     const options = result.sizes || []
-    if (!Array.isArray(options) || options.some(s => !s?.id || !s.ratio || !s.tier ||
-        ![s.width, s.height, s.base_width, s.base_height].every(n => Number.isInteger(n) && n > 0))) {
+    const singles = result.single_sizes || []
+    if (!Array.isArray(options) || !Array.isArray(singles) ||
+        [...options, ...singles].some(s => !s?.id || !s.ratio || !s.tier ||
+          ![s.width, s.height, s.base_width, s.base_height].every(n => Number.isInteger(n) && n > 0))) {
       throw new Error('无法读取数字人输出尺寸，请检查后端版本。')
     }
     const fallback = options.find(size => size.id === result.default_size_id) || options[0]
     const initial = result.gpu?.low_vram === true || result.gpu?.trial16 === true
       ? options.find(size => size.ratio === fallback.ratio && size.tier === '轻量') || fallback
       : fallback
-    const preferred = options.find(size => size.id === sizeId.value) || initial
+    const preferred = options.find(size => size.id === hdSizeId.value) || initial
     device.value = result
-    if (!supportsOutput.value) target.value = null
-    sizeId.value = preferred?.id || ''
+    hdSizeId.value = preferred?.id || ''
+    if (!singles.some(size => size.id === singleSizeId.value)) singleSizeId.value = ''
+    if (!options.length || result.custom_output !== true) hdTarget.value = null
     if (check.value && !matchesSize(check.value)) check.value = null
     jobs.value = result.jobs
     selectedId.value = active.value?.id || selected.value?.id || (!files.value.image && jobs.value[0]?.id) || ''
@@ -337,7 +358,7 @@ onUnmounted(() => {
   <section class="content realita" aria-labelledby="realita-title">
     <div class="page-heading">
       <div>
-        <p class="eyebrow">REALITA · TELA STREAMING 4+2</p>
+        <p class="eyebrow">REALITA · TELA</p>
         <h1 id="realita-title">数字人工作室</h1>
         <p class="muted">让角色跟着原声说话或唱歌。最长 60 秒，仅在本机生成。</p>
       </div>
@@ -355,8 +376,8 @@ onUnmounted(() => {
       <span :class="{ warning: belowRecommended }">
         <strong v-if="belowRecommended">当前空闲显存偏低。</strong>
         建议至少留出 14 GB 空闲显存，显存不足可能生成失败。
-        <template v-if="device?.gpu?.low_vram === true || device?.gpu?.trial16 === true || belowRecommended">
-          请先用轻量档和 4 秒音频测试。
+        <template v-if="!singleMode && (device?.gpu?.low_vram === true || device?.gpu?.trial16 === true || belowRecommended)">
+          {{ singleSizes.length ? '可切换到省显存单采模式，先试 4 秒音频。' : '请先用轻量档和 4 秒音频测试。' }}
         </template>
       </span>
       <span v-if="device?.busy || active">本机任务进行中</span>
@@ -392,6 +413,11 @@ onUnmounted(() => {
           </label>
           <audio v-if="source.key === 'audio' && files.audio" controls preload="metadata" :src="files.audio.url" aria-label="试听所选音频" />
         </div>
+        <div v-if="singleSizes.length" class="render-mode" role="group" aria-label="生成模式">
+          <button type="button" :aria-pressed="!singleMode" :disabled="!!pending" @click="changeMode(false)">高清 4+2</button>
+          <button type="button" :aria-pressed="singleMode" :disabled="!!pending" @click="changeMode(true)">省显存单采（实验）</button>
+          <small v-if="singleMode">单采只跑 4 步，不做二次精修，发丝和五官的细节会少一些。10 GB 是引擎预算，不是显存占用上限。建议先试 4 秒音频。</small>
+        </div>
         <div v-if="supportsOutput" class="size-fields target-mode">
           <label>目标分辨率
             <select aria-label="目标分辨率" :value="target?.id || 'native'" :disabled="!!pending"
@@ -422,7 +448,10 @@ onUnmounted(() => {
               </option>
             </select>
           </label>
-          <label>输出清晰度
+          <label v-if="singleMode && tiers.length === 1">原生输出尺寸
+            <output aria-label="原生输出尺寸">{{ dimensions(format) }}</output>
+          </label>
+          <label v-else>输出清晰度
             <select aria-label="输出清晰度" :value="sizeId" :disabled="!!pending"
               @change="changeSize($event.target.value)">
               <option v-for="size in tiers" :key="size.id" :value="size.id">
@@ -498,9 +527,11 @@ onUnmounted(() => {
         <div v-if="!selected && !sizeError" class="format">
           <strong>{{ format.ratio }} {{ orientation(format) }} · {{ dimensions(format) }} · 24 fps</strong>
           <p class="muted">图片自动等比放大或缩小、居中裁剪，透明区域填白。请确认脸和嘴没有被裁掉。</p>
-          <p v-if="!target" class="muted">C 档先生成 {{ format.base_width }} × {{ format.base_height }}，再精修至输出尺寸。</p>
+          <p v-if="singleMode" class="muted">单采 · 按所选尺寸直接生成，只有 4 步。</p>
+          <p v-else-if="!target" class="muted">4+2 先生成 {{ format.base_width }} × {{ format.base_height }}，再精修至输出尺寸。</p>
         </div>
         <p v-else-if="selected?.width && selected.height" class="format muted">
+          <template v-if="isSingleJob(selected)">单采 · </template>
           <template v-if="selected.native_width && selected.native_height &&
             (selected.native_width !== selected.width || selected.native_height !== selected.height)">
             引擎 {{ selected.native_width }} × {{ selected.native_height }} → 输出
@@ -554,7 +585,7 @@ onUnmounted(() => {
           <button v-for="job in jobs" :key="job.id" type="button" class="job" :title="job.id"
             :aria-pressed="selectedId === job.id" @click="selectedId = job.id">
             <span>任务 {{ job.id.slice(-8) }}<small v-if="job.created_at">{{ createdAt(job) }}</small>
-              <small v-if="job.width && job.height">{{ dimensions(job) }}</small></span>
+              <small v-if="job.width && job.height">{{ isSingleJob(job) ? '单采 · ' : '' }}{{ dimensions(job) }}</small></span>
             <span class="muted">{{ job.duration ? seconds(job.duration) : '—' }}</span>
             <span :class="{ ok: job.status === 'completed', warning: job.status === 'failed' }">{{ labels[job.status] }}</span>
           </button>
@@ -583,7 +614,7 @@ onUnmounted(() => {
 .realita p.muted { margin: 0; }
 .realita button, .output a { border-radius: 9px; min-height: 38px; padding: 8px 15px; }
 .realita button:not(.primary), .output a { border: 1px solid var(--rule); background: var(--surface); }
-.realita button:not(.primary, :disabled):hover, .output a:hover, .realita .job[aria-pressed=true] {
+.realita button:not(.primary, :disabled):hover, .output a:hover, .realita button[aria-pressed=true] {
   background: color-mix(in srgb, var(--mint) 7%, var(--surface));
   border-color: color-mix(in srgb, var(--mint) 60%, transparent);
 }
@@ -616,11 +647,16 @@ onUnmounted(() => {
 .filename { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pick-action { font-size: 13px; }
 .source audio { display: block; width: 100%; min-width: 0; margin-top: 10px; height: 38px; color-scheme: dark; }
+.render-mode { display: grid; grid-template-columns: 2fr 3fr; gap: 8px; }
+.render-mode small { grid-column: 1 / -1; }
+.realita .render-mode button { font-size: 14px; padding-inline: 6px; }
+.render-mode button[aria-pressed=true] { color: var(--mint); font-weight: 700; }
 .size-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px; }
 .size-fields.target-mode { grid-template-columns: minmax(0, 1fr); }
 .size-fields.dimension-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .dimension-fields small { grid-column: 1 / -1; }
 .size-fields label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; }
+.size-fields output { display: flex; align-items: center; min-height: 42px; color: var(--mint); font-size: 16px; }
 .size-fields select, .size-fields input[type=number] {
   width: 100%; min-width: 0; min-height: 42px; padding: 8px;
   font-size: 14px; font-weight: 400; color: inherit;
