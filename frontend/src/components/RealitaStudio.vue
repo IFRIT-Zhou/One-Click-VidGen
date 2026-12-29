@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { requestJSON } from '../api'
 import { ensureH3Terms } from '../h3Terms'
 
@@ -17,11 +17,34 @@ const device = ref(null)
 const legacySize = { ratio: '3:4', width: 1056, height: 1408, base_width: 576, base_height: 768 }
 const sizeId = ref('')
 const sizes = computed(() => device.value?.sizes || [])
-const format = computed(() => sizes.value.find(size => size.id === sizeId.value) || legacySize)
+const nativeSize = computed(() => sizes.value.find(size => size.id === sizeId.value) || legacySize)
 const aspects = computed(() => [...new Map(sizes.value.map(size => [size.ratio, orientation(size)]))])
-const tiers = computed(() => sizes.value.filter(size => size.ratio === format.value.ratio))
+const tiers = computed(() => sizes.value.filter(size => size.ratio === nativeSize.value.ratio))
 const orientation = size => size.width === size.height ? '方形' : size.width > size.height ? '横屏' : '竖屏'
 const dimensions = size => `${size.width} × ${size.height}`
+const outputPresets = [
+  { id: '720p', width: 1280, height: 720 }, { id: '1080p', width: 1920, height: 1080 },
+  { id: '720p-vertical', width: 720, height: 1280 }, { id: '1080p-vertical', width: 1080, height: 1920 },
+  { id: 'square', width: 1024, height: 1024 },
+]
+const supportsOutput = computed(() => device.value?.custom_output === true && sizes.value.length > 0)
+const target = ref(null)
+const sizeError = computed(() => {
+  if (!target.value) return ''
+  const width = Number(target.value.width), height = Number(target.value.height)
+  if (![width, height].every(n => Number.isInteger(n) && n >= 256 && n <= 1920 && n % 2 === 0))
+    return '宽和高都需填写 256 到 1920 之间的偶数。'
+  if (width * height > 2073600) return '总像素不能超过 1920 × 1080，请减小宽度或高度。'
+  if (width > height * 2 || height > width * 2) return '宽高比需在 1:2 到 2:1 之间。'
+  return ''
+})
+const format = computed(() => {
+  if (!target.value || sizeError.value) return nativeSize.value
+  const width = Number(target.value.width), height = Number(target.value.height)
+  let divisor = width, rest = height
+  while (rest) [divisor, rest] = [rest, divisor % rest]
+  return { id: `custom_${width}x${height}`, width, height, ratio: `${width / divisor}:${height / divisor}` }
+})
 const matchesSize = result => result?.size_id === format.value.id &&
   result?.width === format.value.width && result?.height === format.value.height
 const jobs = ref([])
@@ -39,7 +62,8 @@ const previewRatio = computed(() => {
 })
 const modelReady = computed(() => device.value?.profile === 'c' && device.value.ready === true)
 const ready = computed(() => modelReady.value && device.value.gpu?.available === true)
-const canCheck = computed(() => !pending.value && rights.value && !!files.value.image && !!files.value.audio)
+const belowRecommended = computed(() => Number.isFinite(device.value?.gpu?.free_mib) && device.value.gpu.free_mib < 14336)
+const canCheck = computed(() => !pending.value && !sizeError.value && rights.value && !!files.value.image && !!files.value.audio)
 const canReserve = computed(() => canCheck.value && ready.value && !needsRefresh.value &&
   !active.value && !device.value.busy && check.value?.can_generate === true && matchesSize(check.value) &&
   check.value.duration > 0 && check.value.duration <= 60)
@@ -50,15 +74,108 @@ const progress = computed(() => {
 })
 const clip = job => '/api/realita/jobs/' + encodeURIComponent(job.id) + '/clip'
 const seconds = duration => Number(duration).toFixed(2) + ' 秒'
+function createdAt(job) {
+  const date = new Date(job.created_at)
+  return job.created_at && Number.isFinite(date.getTime())
+    ? date.toLocaleString('zh-CN', { hour12: false }) : ''
+}
 const lifetime = new AbortController()
 let pollTimer, pollRequest
 
-function changeSize(id) {
-  if (pending.value || id === sizeId.value || !sizes.value.some(size => size.id === id)) return
-  sizeId.value = id
+// Diagnostic reads must not stop progress polling or re-submit a failed job.
+const hasDiagnostics = computed(() => selected.value?.diagnostics_available === true)
+const logsOpen = ref(false)
+const logText = ref('')
+const readingLog = ref(false)
+const exporting = ref(false)
+const exportMessage = ref('')
+let logRequest, exportRequest
+function resetDiagnostics() {
+  logRequest?.abort()
+  exportRequest?.abort()
+  logsOpen.value = readingLog.value = exporting.value = false
+  logText.value = exportMessage.value = ''
+}
+watch(() => hasDiagnostics.value && selected.value.id, resetDiagnostics, { flush: 'sync' })
+watch(() => selected.value?.status, () => {
+  if (logsOpen.value && hasDiagnostics.value) loadLogs()
+})
+async function loadLogs() {
+  if (!hasDiagnostics.value || lifetime.signal.aborted) return
+  logRequest?.abort()
+  logRequest = new AbortController()
+  const { signal } = logRequest
+  logsOpen.value = readingLog.value = true
+  try {
+    const result = await requestJSON('/api/realita/jobs/' + encodeURIComponent(selected.value.id) + '/logs',
+      { signal, cache: 'no-store' })
+    if (signal.aborted) return
+    if (!Array.isArray(result?.lines) || result.lines.some(line => typeof line !== 'string')) throw new Error()
+    logText.value = result.lines.join('\n') || '暂无阶段记录。'
+  } catch {
+    if (!signal.aborted) logText.value = '暂时无法读取日志，请刷新设备与任务后再试。'
+  } finally {
+    if (!signal.aborted) readingLog.value = false
+  }
+}
+async function exportDiagnostics() {
+  const job = selected.value
+  if (!hasDiagnostics.value || isActive(job) || exporting.value || lifetime.signal.aborted) return
+  if (!window.confirm('导出任务 ' + job.id.slice(-8) + ' 的诊断包？\n\n包含程序版本、显卡环境和脱敏任务日志，不包含原图、音频、视频或提示词。仅下载到本机，不会自动上传。分享前请先检查内容。')) return
+  exportRequest = new AbortController()
+  const { signal } = exportRequest
+  exporting.value = true
+  exportMessage.value = ''
+  try {
+    const response = await fetch('/api/realita/jobs/' + encodeURIComponent(job.id) + '/diagnostics',
+      { credentials: 'same-origin', signal, cache: 'no-store' })
+    if (!response.ok || response.headers.get('content-type')?.split(';')[0] !== 'application/zip') throw new Error()
+    const blob = await response.blob()
+    if (!blob.size || signal.aborted) throw new Error()
+    const link = document.createElement('a')
+    const url = URL.createObjectURL(blob)
+    try {
+      link.href = url
+      link.download = 'OCV-Realita-' + job.id + '.zip'
+      document.body.appendChild(link)
+      link.click()
+      exportMessage.value = '已请求下载，请查看浏览器下载记录。诊断包未上传。'
+    } finally {
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 10000)
+    }
+  } catch {
+    if (!signal.aborted) exportMessage.value = '导出失败，请刷新设备与任务后再试。无需重新生成视频。'
+  } finally {
+    if (!signal.aborted) exporting.value = false
+  }
+}
+
+function resetPreview() {
   check.value = null
   exclusive.value = false
   selectedId.value = ''
+}
+function changeTarget(id) {
+  if (!supportsOutput.value || pending.value) return
+  if (id === 'native') target.value = null
+  else if (id === 'manual') target.value = { id, width: format.value.width, height: format.value.height }
+  else {
+    const preset = outputPresets.find(p => p.id === id)
+    if (!preset) return
+    target.value = { ...preset }
+  }
+  resetPreview()
+}
+function changeDimension(key, value) {
+  if (pending.value || target.value?.id !== 'manual' || !['width', 'height'].includes(key)) return
+  target.value[key] = value
+  resetPreview()
+}
+function changeSize(id) {
+  if (pending.value || target.value || id === sizeId.value || !sizes.value.some(size => size.id === id)) return
+  sizeId.value = id
+  resetPreview()
 }
 function changeAspect(ratio) {
   const choices = sizes.value.filter(size => size.ratio === ratio)
@@ -143,11 +260,12 @@ function refresh() {
       throw new Error('无法读取数字人输出尺寸，请检查后端版本。')
     }
     const fallback = options.find(size => size.id === result.default_size_id) || options[0]
-    const initial = result.gpu?.trial16 === true
+    const initial = result.gpu?.low_vram === true || result.gpu?.trial16 === true
       ? options.find(size => size.ratio === fallback.ratio && size.tier === '轻量') || fallback
       : fallback
     const preferred = options.find(size => size.id === sizeId.value) || initial
     device.value = result
+    if (!supportsOutput.value) target.value = null
     sizeId.value = preferred?.id || ''
     if (check.value && !matchesSize(check.value)) check.value = null
     jobs.value = result.jobs
@@ -161,7 +279,7 @@ function submit(path, extra = {}) {
     method: 'POST', signal: lifetime.signal, headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       image_id: files.value.image.id, audio_id: files.value.audio.id, confirm_rights: rights.value,
-      ...(sizeId.value && { size_id: sizeId.value }), ...extra,
+      ...(format.value.id && { size_id: format.value.id }), ...extra,
     }),
   })
 }
@@ -210,6 +328,7 @@ onMounted(refresh)
 onUnmounted(() => {
   lifetime.abort()
   stopPolling()
+  resetDiagnostics()
   for (const item of Object.values(files.value)) if (item) URL.revokeObjectURL(item.url)
 })
 </script>
@@ -231,10 +350,14 @@ onUnmounted(() => {
       <span class="indicator" :class="{ ok: modelReady }">C 档模型 · {{ !device ? '待检查' : modelReady ? '已就绪' : '未就绪' }}</span>
       <span class="indicator" :class="{ ok: device?.gpu?.available }">
         显卡 · {{ !device ? '待检查' : device.gpu?.available ? '可用' : '暂不可用' }}
-        <template v-if="device?.gpu?.free_mib">（空闲 {{ (device.gpu.free_mib / 1024).toFixed(1) }} GiB）</template>
+        <template v-if="Number.isFinite(device?.gpu?.free_mib)">（空闲 {{ (device.gpu.free_mib / 1024).toFixed(1) }} GiB）</template>
       </span>
-      <span v-if="device?.gpu?.trial16 === true" class="warning">
-        <strong>16GB 试用（实验性）</strong> · 请先用 4 秒音频测试，显存不足时仍可能生成失败。
+      <span :class="{ warning: belowRecommended }">
+        <strong v-if="belowRecommended">当前空闲显存偏低。</strong>
+        建议至少留出 14 GB 空闲显存，显存不足可能生成失败。
+        <template v-if="device?.gpu?.low_vram === true || device?.gpu?.trial16 === true || belowRecommended">
+          请先用轻量档和 4 秒音频测试。
+        </template>
       </span>
       <span v-if="device?.busy || active">本机任务进行中</span>
       <span v-if="device && device.profile !== 'c'" class="warning">当前后端不支持 C 档，请更新本机 OCV 并重启。</span>
@@ -269,7 +392,28 @@ onUnmounted(() => {
           </label>
           <audio v-if="source.key === 'audio' && files.audio" controls preload="metadata" :src="files.audio.url" aria-label="试听所选音频" />
         </div>
-        <div v-if="sizes.length" class="size-fields">
+        <div v-if="supportsOutput" class="size-fields target-mode">
+          <label>目标分辨率
+            <select aria-label="目标分辨率" :value="target?.id || 'native'" :disabled="!!pending"
+              @change="changeTarget($event.target.value)">
+              <option value="native">原生档位 · 按画幅和清晰度选择</option>
+              <option v-for="preset in outputPresets" :key="preset.id" :value="preset.id">
+                {{ orientation(preset) }} {{ preset.id === 'square' ? '' : preset.id.split('-')[0] }} · {{ dimensions(preset) }}
+              </option>
+              <option value="manual">自定义宽高</option>
+            </select>
+          </label>
+        </div>
+        <div v-if="target?.id === 'manual'" class="size-fields dimension-fields">
+          <label v-for="(name, key) in { width: '宽度', height: '高度' }" :key="key">{{ name }}（像素）
+            <input type="number" min="256" max="1920" step="2" inputmode="numeric" :aria-label="'输出' + name"
+              :value="target[key]" :disabled="!!pending" :aria-invalid="!!sizeError"
+              @input="changeDimension(key, $event.target.value)" />
+          </label>
+          <small v-if="sizeError" class="warning" role="alert">{{ sizeError }}</small>
+          <small v-else>宽高为 256–1920 的偶数，宽高比 1:2–2:1，总像素不超过 1920 × 1080。</small>
+        </div>
+        <div v-if="sizes.length && !target" class="size-fields">
           <label>画幅
             <select aria-label="画幅" :value="format.ratio" :disabled="!!pending"
               @change="changeAspect($event.target.value)">
@@ -287,7 +431,8 @@ onUnmounted(() => {
             </select>
           </label>
         </div>
-        <small v-if="format.tier === '轻量'">轻量档降低生成分辨率，仍需通过本机显存检查。</small>
+        <small v-if="target">目标分辨率是成片尺寸。引擎会匹配生成尺寸，必要时缩放输出；放大不等于原生高清。</small>
+        <small v-else-if="format.tier === '轻量'">轻量档会降低生成分辨率，减少显存占用。</small>
         <p class="muted">点击预检后，图片和音频会存入本机素材库。请使用人声清晰的单轨音频，超过 60 秒需自行剪短。</p>
         <label class="consent">
           <input type="checkbox" v-model="rights" :disabled="!!pending" @change="exclusive = false" />
@@ -298,7 +443,10 @@ onUnmounted(() => {
         </button>
         <div v-if="check" class="report" role="status">
           <strong>{{ seconds(check.duration) }}</strong>
-          <span>{{ check.width }} × {{ check.height }} · 目标 {{ check.target_frames }} 帧</span>
+          <span v-if="target && check.native_width && check.native_height">
+            引擎生成 {{ check.native_width }} × {{ check.native_height }} →
+          </span>
+          <span>成片 {{ check.width }} × {{ check.height }} · 目标 {{ check.target_frames }} 帧</span>
           <span v-if="check.duration > 60" class="warning">音频超过 60 秒，请先剪短后重新预检。</span>
           <span v-else-if="!check.can_generate" class="warning">预检未通过，当前素材不可生成。</span>
         </div>
@@ -335,7 +483,7 @@ onUnmounted(() => {
         <div class="screen" :style="{ '--frame-ratio': previewRatio }">
           <video v-if="selected?.status === 'completed'" :key="selected.id" :src="clip(selected)" controls
             playsinline preload="metadata" aria-label="数字人视频预览" />
-          <img v-else-if="!selected && files.image" class="crop" :src="files.image.url"
+          <img v-else-if="!selected && files.image && !sizeError" class="crop" :src="files.image.url"
             :alt="'角色图按 ' + format.ratio + ' 居中裁切后的构图'" />
           <div v-else class="screen-state" role="status">
             <svg viewBox="0 0 84 72" aria-hidden="true">
@@ -343,16 +491,49 @@ onUnmounted(() => {
               <circle cx="42" cy="28" r="13" />
               <path d="M19 57c2-10 10-15 23-15s21 5 23 15M5 31v7m5-11v16m5-12v7m54-7v7m5-11v16m5-12v7" />
             </svg>
-            <strong>{{ selected ? labels[selected.status] : '选择一张角色图' }}</strong>
-            <span>{{ selected ? selected.error || selected.stage : '建议使用正面、脸部居中的半身像' }}</span>
+            <strong>{{ selected ? labels[selected.status] : sizeError ? '请调整目标分辨率' : '选择一张角色图' }}</strong>
+            <span>{{ selected ? selected.error || selected.stage : sizeError || '建议使用正面、脸部居中的半身像' }}</span>
           </div>
         </div>
-        <div v-if="!selected" class="format">
+        <div v-if="!selected && !sizeError" class="format">
           <strong>{{ format.ratio }} {{ orientation(format) }} · {{ dimensions(format) }} · 24 fps</strong>
-          <p class="muted">图片居中裁切，透明区域填白。请确认脸和嘴没有被裁掉。</p>
-          <p class="muted">C 档先生成 {{ format.base_width }} × {{ format.base_height }}，再精修至输出尺寸。</p>
+          <p class="muted">图片自动等比放大或缩小、居中裁剪，透明区域填白。请确认脸和嘴没有被裁掉。</p>
+          <p v-if="!target" class="muted">C 档先生成 {{ format.base_width }} × {{ format.base_height }}，再精修至输出尺寸。</p>
         </div>
-        <p v-else-if="selected.width && selected.height" class="format muted">{{ dimensions(selected) }} · 24 fps</p>
+        <p v-else-if="selected?.width && selected.height" class="format muted">
+          <template v-if="selected.native_width && selected.native_height &&
+            (selected.native_width !== selected.width || selected.native_height !== selected.height)">
+            引擎 {{ selected.native_width }} × {{ selected.native_height }} → 输出
+          </template>
+          {{ dimensions(selected) }} · 24 fps
+        </p>
+        <section v-if="hasDiagnostics" class="diagnostics" aria-label="任务日志与诊断">
+          <div class="row">
+            <strong>任务 {{ selected.id.slice(-8) }}</strong>
+            <div class="actions">
+              <button type="button" :aria-expanded="logsOpen" aria-controls="realita-log"
+                @click="logsOpen ? logsOpen = false : loadLogs()">{{ logsOpen ? '收起日志' : '查看日志' }}</button>
+              <button v-if="!isActive(selected)" type="button" :disabled="exporting" @click="exportDiagnostics">
+                {{ exporting ? '正在导出…' : '导出诊断包' }}
+              </button>
+            </div>
+          </div>
+          <p v-if="selected.status === 'failed' && selected.last_stage" class="warning">
+            失败前的阶段：{{ selected.last_stage }}
+          </p>
+          <p v-if="selected.diagnostics_persisted === false" class="warning">
+            本机未能保存这份日志，请在关闭 OCV 前导出诊断包。
+          </p>
+          <p v-if="exportMessage" class="muted" role="status">{{ exportMessage }}</p>
+          <div v-show="logsOpen" id="realita-log">
+            <div class="row">
+              <small>脱敏任务日志</small>
+              <button type="button" :disabled="readingLog" @click="loadLogs">{{ readingLog ? '正在读取…' : '刷新日志' }}</button>
+            </div>
+            <pre :aria-busy="readingLog" tabindex="0">{{ logText }}</pre>
+          </div>
+        </section>
+        <p v-else-if="selected && !isActive(selected)" class="muted">此任务未提供诊断记录，旧版日志无法补录。</p>
         <div v-if="active" class="progress-row">
           <div class="row">
             <div role="status">
@@ -372,7 +553,8 @@ onUnmounted(() => {
         <div v-else class="history">
           <button v-for="job in jobs" :key="job.id" type="button" class="job" :title="job.id"
             :aria-pressed="selectedId === job.id" @click="selectedId = job.id">
-            <span>任务 {{ job.id.slice(-8) }}<small v-if="job.width && job.height">{{ dimensions(job) }}</small></span>
+            <span>任务 {{ job.id.slice(-8) }}<small v-if="job.created_at">{{ createdAt(job) }}</small>
+              <small v-if="job.width && job.height">{{ dimensions(job) }}</small></span>
             <span class="muted">{{ job.duration ? seconds(job.duration) : '—' }}</span>
             <span :class="{ ok: job.status === 'completed', warning: job.status === 'failed' }">{{ labels[job.status] }}</span>
           </button>
@@ -435,8 +617,11 @@ onUnmounted(() => {
 .pick-action { font-size: 13px; }
 .source audio { display: block; width: 100%; min-width: 0; margin-top: 10px; height: 38px; color-scheme: dark; }
 .size-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px; }
+.size-fields.target-mode { grid-template-columns: minmax(0, 1fr); }
+.size-fields.dimension-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.dimension-fields small { grid-column: 1 / -1; }
 .size-fields label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; }
-.size-fields select {
+.size-fields select, .size-fields input[type=number] {
   width: 100%; min-width: 0; min-height: 42px; padding: 8px;
   font-size: 14px; font-weight: 400; color: inherit;
   background-color: var(--inset); border: 1px solid var(--rule); border-radius: 9px;
@@ -470,6 +655,13 @@ onUnmounted(() => {
   aspect-ratio: var(--frame-ratio); object-fit: cover; object-position: center; background: white;
 }
 .format { text-align: center; }
+.diagnostics { display: grid; gap: 8px; padding: 12px; border-radius: 10px; background: var(--inset); font-size: 13px; }
+.diagnostics button { padding: 6px 10px; font-size: 13px; }
+.diagnostics p { margin: 0; overflow-wrap: anywhere; }
+.diagnostics pre {
+  margin: 6px 0 0; max-height: 220px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  border-top: 1px solid var(--rule); padding-top: 8px; font: 13px/1.6 Consolas, monospace;
+}
 .progress-row { overflow-wrap: anywhere; }
 .progress-row progress { display: block; width: 100%; margin-top: 8px; height: 8px; accent-color: var(--mint); }
 .screen-state { display: grid; justify-items: center; gap: 5px; padding: 20px; text-align: center; overflow-wrap: anywhere; }

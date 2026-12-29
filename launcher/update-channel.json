@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.29.2",
-  "release_order": 2026122902,
-  "display_version": "2026.12.29.2 数字人工作室 · 内置 16GB 显卡试用",
+  "release_id": "2026.12.30.1",
+  "release_order": 2026123001,
+  "display_version": "2026.12.30.1 数字人工作室 · 可选分辨率与诊断包",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.29.2/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.30.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "本地数字人工作室自动识别符合条件的单张 NVIDIA 16GB 显卡（计算能力 ≥ 8.9），默认选轻量档，建议先试 4 秒。需空闲至少 14000 MiB、利用率不超过 12%。实验性支持，未在真 16GB 卡验证，仍可能显存不足。1226 完整整合包可沿用现有引擎和模型，无需另装补丁。仍使用 1226 旧补丁的用户请先用原补丁恢复原版再更新，新版不要再套用旧补丁。请等任务结束后更新并重启 OCV。",
-  "content_fingerprint": "755de6d541bf7e6878cf596e30bdff2f0423fa2d538099be43d1f53a7be12c0d"
+  "notes": "本地数字人工作室支持自选目标分辨率，等比缩放、居中裁剪。新增任务日志和可手动导出的脱敏诊断包。取消本地显存容量硬限制，建议至少 14GB 空闲显存；低于建议值可试但仍可能失败，先试轻量档 4 秒。1226 完整包可直接更新，无需另打补丁或降级，请勿再套用旧补丁。等待现有任务结束，安全更新后重启。",
+  "content_fingerprint": "a239ffb7bb7af61eeab15bacf35d4dc8319c607cb6bb88b1d6a291cb885ac437"
 }

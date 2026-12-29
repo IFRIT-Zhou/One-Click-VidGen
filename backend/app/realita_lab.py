@@ -208,6 +208,7 @@ def _check_node(node_lease=None, *, timeout=10):
 
 
 _STANDARD_FREE_MIB = 20000
+_DESKTOP_RECOMMENDED_MIB = 14 * 1024
 
 
 def _gpu_free(node_lease=None) -> int:
@@ -231,7 +232,7 @@ def _gpu_check(node_lease=None) -> int:
 
 
 def _trial16_preflight() -> dict:
-    """Only for the local C studio after the WSL check. Low free VRAM alone is not eligibility."""
+    """Desktop C fallback after the WSL check. Budget follows capacity, not current free memory."""
     try:
         raw = subprocess.check_output(
             [Path(os.environ['SystemRoot']) / 'System32/nvidia-smi.exe',
@@ -244,18 +245,19 @@ def _trial16_preflight() -> dict:
         if not all(value.isdigit() for value in (total, free, usage, major, minor)):
             raise ValueError()
         total, free, usage, major, minor = map(int, (total, free, usage, major, minor))
-        if free > total or usage > 100:
+        if not total or free > total or usage > 100:
             raise ValueError()
     except (OSError, ValueError, subprocess.SubprocessError):
-        raise ValueError('数字人 16GB 试用：无法核实单卡显存、利用率或计算能力，请检查 NVIDIA 驱动。') from None
-    if not 15360 <= total <= 16384:
-        raise ValueError('数字人 16GB 试用仅限单张 16GB 卡；其他显卡仍需空闲至少 20000 MiB。')
+        raise ValueError('数字人：无法核实单卡显存、利用率或计算能力，请检查 NVIDIA 驱动。') from None
     if (major, minor) < (8, 9):
-        raise ValueError('数字人 16GB 试用需要支持 FP8 的显卡（计算能力至少 8.9）。')
-    report = dict(available=free >= 14000 and usage <= 12, free_mib=free, exclusive=False, trial16=True)
+        raise ValueError('数字人需要支持 FP8 的显卡（计算能力至少 8.9）。')
+    report = dict(available=usage <= 12, free_mib=free, exclusive=False,
+                  low_vram=total < _STANDARD_FREE_MIB, trial16=15360 <= total <= 16384)
+    if free < _DESKTOP_RECOMMENDED_MIB:
+        report['warning'] = (f'当前空闲 {free} MiB，建议至少预留 14 GiB（{_DESKTOP_RECOMMENDED_MIB} MiB）显存。'
+                             '低于建议值可能生成失败，请先试轻量档 4 秒短片。')
     if not report['available']:
-        report['reason'] = (f'数字人 16GB 试用：当前空闲 {free} MiB，利用率 {usage}%。'
-                            '需空闲至少 14000 MiB、利用率不超过 12%，请释放显存后刷新。')
+        report['reason'] = f'数字人：当前显卡利用率 {usage}%，需不超过 12%，请等待显卡空闲后刷新。'
     return report
 
 
@@ -263,8 +265,10 @@ def _gpu_preflight(*, c_trial=False) -> dict:
     """A read-only observation, never a lease or permission to start the engine."""
     try:
         free = _gpu_free() if c_trial else _gpu_check()
-        if c_trial and free < _STANDARD_FREE_MIB:
-            return _trial16_preflight()
+        if c_trial:
+            if free < _STANDARD_FREE_MIB:
+                return _trial16_preflight()
+            return dict(available=True, free_mib=free, exclusive=False, low_vram=False, trial16=False)
         return dict(available=True, free_mib=free, exclusive=False)
     except ValueError as error:
         return dict(available=False, reason=str(error), exclusive=False)

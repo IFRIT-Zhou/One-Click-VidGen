@@ -9,11 +9,12 @@ from argparse import Namespace
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from . import editor, h3_terms, managed_comfyui, realita_c, realita_media, realita_node
 from . import realita_lab as lab
+from . import realita_diagnostics as diagnostics
 from .auth import require_user
 
 router = APIRouter(prefix='/api/realita')
@@ -85,6 +86,8 @@ def preflight(data: Inputs, user: int = Depends(_user)):
     except Exception:
         raise HTTPException(422, '预检失败，请检查本机媒体工具。') from None
     return {k: info[k] for k in ('width', 'height', 'duration', 'target_frames')} | {
+        k: info[k] for k in ('native_width', 'native_height') if k in info
+    } | {
         'size_id': data.size_id,
         'can_generate': 0 < info['duration'] <= 60,
     }
@@ -103,9 +106,12 @@ def _clip(user: int, key: str) -> Path:
 
 def _find(user: int, key: str) -> dict:
     path = _clip(user, key)
-    record = _RECENT.get(user, {}).get(key)
-    if record:
-        return record.copy()
+    entry = _RECENT.get(user, {}).get(key)
+    if entry:
+        return entry[0].copy()
+    data = diagnostics.restore(path.parent, key)
+    if data:
+        return diagnostics.summary(data)
     if path.is_file() and not path.is_symlink():
         return dict(id=key, status='completed', stage='已完成')
     raise HTTPException(404, '没有这个数字人任务。')
@@ -117,16 +123,25 @@ def status(user: int = Depends(_user)):
     gpu = realita_node.preflight(user)
     with _LOCK:
         records = _RECENT.get(user, {})
-        jobs = [r.copy() for r in reversed(records.values())]
-        # Only verified MP4 outputs survive a backend restart, never a stale 'running' job.
-        if len(jobs) < 20:
-            files = (p for p in (OUTPUT_DIR / str(user)).glob('*.mp4')
-                     if re.fullmatch('[a-f0-9]{32}', p.stem) and p.stem not in records
+        jobs = [r.copy() for r, _ in reversed(records.values())]
+        home = OUTPUT_DIR / str(user)
+        seen = set(records)
+        if len(jobs) < diagnostics.LIMIT:
+            for path in diagnostics.recent(home)[:diagnostics.LIMIT]:
+                if path.stem not in seen and (data := diagnostics.restore(home, path.stem)):
+                    jobs.append(diagnostics.summary(data))
+                    seen.add(path.stem)
+                    if len(jobs) == diagnostics.LIMIT:
+                        break
+        # Legacy MP4s have no diagnostics. Do not assign them a modern environment.
+        if len(jobs) < diagnostics.LIMIT:
+            files = (p for p in home.glob('*.mp4')
+                     if re.fullmatch('[a-f0-9]{32}', p.stem) and p.stem not in seen
                      and not p.is_symlink() and p.is_file())
-            for path in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:20-len(jobs)]:
+            for path in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:diagnostics.LIMIT-len(jobs)]:
                 jobs.append(dict(id=path.stem, status='completed', stage='已完成'))
         return dict(profile='c', ready=not reason, reason=reason, gpu=gpu, jobs=jobs, busy=busy(),
-                    sizes=[item.public() for item in realita_media.CANVASES.values()],
+                    custom_output=True, sizes=[item.public() for item in realita_media.CANVASES.values()],
                     default_size_id=realita_media.DEFAULT_CANVAS.id)
 
 
@@ -156,32 +171,46 @@ def _reserve(cancelled):
                 agent_tools._LOCAL_GPU.notify_all()
 
 
-def _execute(record: dict, args: Namespace, cancel: threading.Event, target: Path, user: int):
+def _execute(record: dict, args: Namespace, cancel: threading.Event, target: Path, user: int, journal):
     def stage(text: str, progress: int = 0):
         with _LOCK:
             if not cancel.is_set():
-                record.update(stage=text, progress=progress)
+                record.update(stage=text, progress=progress, last_stage=text)
+                journal.update(event=(text, progress))
+
+    def collect(**fields):
+        with _LOCK:
+            journal.update(metrics=fields)
 
     def lease():
         h3_terms.require(user)
         return _reserve(cancel.is_set)
 
     result = None
+    reason = 'unexpected'
     error = '本机数字人生成失败，请检查模型、显卡和输入素材。'
     try:
         stage('检查素材与原声', 1)
+        environment = diagnostics.snapshot()
+        with _LOCK:
+            journal.update(environment=environment)
         info = realita_c.run_checked(
             args, cancelled=cancel.is_set, on_stage=stage, gpu_lease=lease, check_desktop=_desktop_idle,
+            on_diagnostic=collect,
             node_lease=lambda: realita_node.lease(user, record['id'], cancel.is_set))
         if info.get('generated') is True and args.output.is_file() and not args.output.is_symlink():
             result = dict(duration=info['duration'], progress=100)
     except TimeoutError:
+        reason = 'elapsed'
         error = '本机显卡正忙或生成超时，请稍后再试。'
     except realita_node.NodeError as exc:
+        reason = 'node'
         error = str(exc)
     except HTTPException:
+        reason = 'terms'
         error = '使用条件已变化，请重新核对 H3 许可。'
     except ValueError as exc:
+        reason = 'engine' if journal.data['engine'].get('engine_exit_code') else 'invalid'
         if type(exc) is ValueError and str(exc).startswith((
                 '检测到 WSL', '无法保证 WSL', '无法确认单卡', '原声', '本机有其他活动任务',
                 '本机配音', '本地数字人引擎', '数字人', '本地 Tela', '未找到匹配', '请检查角色图')):
@@ -201,9 +230,12 @@ def _execute(record: dict, args: Namespace, cancel: threading.Event, target: Pat
                 else:
                     record.update(status='failed', stage='生成失败', error=error)
             except OSError:
+                reason = 'publish'
                 record.update(status='failed', stage='保存失败', error='请检查数字人输出目录。')
             finally:
                 _ACTIVE.pop(record['id'], None)
+                journal.update(result=(record['status'], reason if record['status'] == 'failed' else ''))
+                record['diagnostics_persisted'] = journal.persisted
                 try:
                     args.output.unlink(missing_ok=True)
                 except OSError:
@@ -227,24 +259,27 @@ def submit(data: Trial, user: int = Depends(_user)):
     target = _clip(user, key)
     args = _args(user, data, target.with_suffix('.pending.mp4'))
     size = realita_media.canvas(data.size_id)
+    journal = diagnostics.Journal(target.parent, key, size.id)
     record = dict(id=key, status='running', stage='准备生成',
+                  diagnostics_available=True, created_at=journal.data['created_at'],
+                  native_width=size.native_width, native_height=size.native_height,
                   size_id=size.id, width=size.width, height=size.height)
     cancel = threading.Event()
-    worker = threading.Thread(target=_execute, args=(record, args, cancel, target, user),
+    worker = threading.Thread(target=_execute, args=(record, args, cancel, target, user, journal),
                               name='realita-local', daemon=False)
     with _LOCK:
         if busy():
             raise HTTPException(409, '已有数字人任务在运行。')
         cache = _RECENT.setdefault(user, {})
         _ACTIVE[key] = cancel
-        cache[key] = record
+        cache[key] = record, journal
         try:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             worker.start()
         except (RuntimeError, OSError):
             del cache[key], _ACTIVE[key]
             raise HTTPException(503, '无法启动本机数字人任务。') from None
-        if len(cache) > 20:
+        if len(cache) > diagnostics.LIMIT:
             del cache[next(iter(cache))]
         return record.copy()
 
@@ -255,12 +290,37 @@ def job(key: str, user: int = Depends(_user)):
         return _find(user, key)
 
 
+def _report(user, key):
+    home = _clip(user, key).parent
+    with _LOCK:
+        entry = _RECENT.get(user, {}).get(key)
+        data = entry[1].report() if entry else diagnostics.restore(home, key)
+    if data is None:
+        raise HTTPException(404, '该任务没有可用的数字人诊断记录。')
+    return data
+
+
+@router.get('/jobs/{key}/logs')
+def logs(key: str, user: int = Depends(_user)):
+    data = _report(user, key)
+    return JSONResponse({'lines': diagnostics.lines(data)}, headers={'Cache-Control': 'no-store'})
+
+
+@router.get('/jobs/{key}/diagnostics')
+def diagnostic_package(key: str, user: int = Depends(_user)):
+    data = _report(user, key)
+    if data['status'] == 'running':
+        raise HTTPException(409, '请等待任务结束后导出完整诊断包。')
+    return Response(diagnostics.package(data), media_type='application/zip', headers={
+        'Cache-Control': 'no-store', 'Content-Disposition': f'attachment; filename="OCV-Realita-{key}.zip"'})
+
+
 @router.post('/jobs/{key}/cancel')
 def stop(key: str, user: int = Depends(_user)):
     with _LOCK:
         if _find(user, key)['status'] == 'running':
             _ACTIVE[key].set()
-            _RECENT[user][key].update(status='canceling', stage='正在取消')
+            _RECENT[user][key][0].update(status='canceling', stage='正在取消')
         return _find(user, key)
 
 

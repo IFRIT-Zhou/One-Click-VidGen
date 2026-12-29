@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { compileScript, compileStyle, compileTemplate, parse } from '@vue/compiler-sfc'
 
 function source(name) {
@@ -33,12 +33,12 @@ test('the standalone studio stays local, gated and lazy, and compiles in the exi
 const running = { id: 'abc', status: 'running', stage: '正在生成' }
 function lab() {
   let mount, unmount, timer
-  const calls = [], revoked = []
+  const calls = [], revoked = [], downloads = [], confirmations = []
   const fixture = {
     status: { ready: true, profile: 'c', gpu: { available: true }, jobs: [], busy: false },
     preflight: { duration: 60, target_frames: 1440, width: 1056, height: 1408, can_generate: true },
     terms: true, termsChecks: 0,
-    job: running,
+    job: running, logs: { lines: [] }, consent: false, zip: null,
   }
   const mock = async (path, options) => {
     assert.ok(options.signal && !options.signal.aborted)
@@ -49,10 +49,20 @@ function lab() {
     if (path === '/api/realita/jobs') return running
     if (path === '/api/realita/jobs/abc/cancel') return { ...running, status: 'canceling' }
     if (path === '/api/realita/jobs/abc') return fixture.job
+    if (path.endsWith('/logs')) return fixture.logs
     throw Error(path)
   }
   const context = {
-    ref, computed, onMounted(fn) { mount = fn }, onUnmounted(fn) { unmount = fn },
+    ref, computed, watch, onMounted(fn) { mount = fn }, onUnmounted(fn) { unmount = fn },
+    window: {
+      confirm(text) { confirmations.push(text); return fixture.consent },
+      setTimeout(fn) { fn() },
+    },
+    fetch(path, options) { calls.push([path, options]); return fixture.zip },
+    document: {
+      body: { appendChild() {} },
+      createElement() { return { click() { downloads.push(this.download) }, remove() {} } },
+    },
     URL: { createObjectURL: file => 'blob:' + file.name, revokeObjectURL: url => revoked.push(url) },
     setTimeout(fn) { assert.equal(timer, undefined); timer = fn; return 1 },
     clearTimeout() { timer = undefined },
@@ -60,10 +70,10 @@ function lab() {
     ensureH3Terms() { fixture.termsChecks++; return fixture.terms },
   }
   const panel = new Function(...Object.keys(context), setup +
-    '\nreturn { choose, sources, rights, exclusive, check, canGenerate, selected, error, needsRefresh, refresh, preflight, generate, cancel, prompt, progress, clip, format, changeSize, changeAspect, tiers }'
+    '\nreturn { choose, sources, rights, exclusive, check, canGenerate, selected, error, needsRefresh, refresh, preflight, generate, cancel, prompt, progress, clip, format, changeSize, changeAspect, tiers, selectedId, hasDiagnostics, logsOpen, logText, loadLogs, exportDiagnostics, exportMessage, target, changeTarget, changeDimension, sizeError, belowRecommended, previewRatio }'
   )(...Object.values(context))
   const pick = (index, name) => panel.choose(panel.sources[index], { files: [new File(['content'], name)] })
-  return { ...panel, fixture, calls, revoked, mount, unmount, pick,
+  return { ...panel, fixture, calls, revoked, downloads, confirmations, mount, unmount, pick,
     tick() { const fn = timer; timer = undefined; return fn() },
     stopped() { assert.equal(timer, undefined) },
     async prepare() {
@@ -134,6 +144,100 @@ test('16GB default needs an explicit backend flag and a supported light preset',
   await p.prepare()
   assert.equal(p.format.value.width, 1056)
   assert.equal('size_id' in JSON.parse(p.calls.at(-1)[1].body), false)
+  p.unmount()
+})
+
+test('free VRAM below 14 GiB is advisory; only backend eligibility controls the GPU', async () => {
+  for (const free of [0, 8192, 14335, 14336]) {
+    const p = supportsFormats()
+    p.fixture.status.gpu = { available: true, low_vram: true, free_mib: free }
+    Object.assign(p.fixture.preflight, { size_id: portraitLite.id, width: 768, height: 1024 })
+    await p.mount()
+    assert.equal(p.belowRecommended.value, free < 14336)
+    assert.equal(p.format.value.id, portraitLite.id)
+    await p.prepare()
+    p.exclusive.value = true
+    assert.equal(p.canGenerate.value, true)
+    p.fixture.status = { ...p.fixture.status, gpu: { available: false, low_vram: true, free_mib: free } }
+    await p.refresh()
+    p.exclusive.value = true
+    assert.equal(p.canGenerate.value, false)
+    p.unmount()
+  }
+})
+
+test('custom dimensions are opt-in and invalid inputs cannot upload or use earlier checks', async () => {
+  const p = supportsFormats()
+  await p.mount()
+  p.changeTarget('manual')
+  assert.equal(p.target.value, null)
+  p.fixture.status = { ...p.fixture.status, custom_output: true }
+  await p.refresh()
+  for (const [id, width, height] of [['720p',1280,720], ['1080p',1920,1080], ['720p-vertical',720,1280],
+    ['1080p-vertical',1080,1920], ['square',1024,1024]]) {
+    p.changeTarget(id)
+    assert.equal(p.format.value.id, `custom_${width}x${height}`)
+    assert.equal(p.previewRatio.value, width / height)
+  }
+  p.changeTarget('manual')
+  p.pick(0, 'avatar.png')
+  p.pick(1, 'audio.wav')
+  p.rights.value = true
+  for (const [w,h] of [['',720], [256,254], [1922,1080], [1279,720], [512,513], [512.5,512],
+    [1920,1082], [256,514], [514,256], [1442,1440]]) {
+    p.changeDimension('width', w)
+    p.changeDimension('height', h)
+    assert.ok(p.sizeError.value)
+    await p.preflight()
+  }
+  assert.equal(p.calls.length, 2, 'no upload for an invalid size')
+  for (const [width,height] of [[256,512],[512,256],[1440,1440]]) {
+    p.changeDimension('width', String(width))
+    p.changeDimension('height', String(height))
+    assert.equal(p.sizeError.value, '')
+  }
+  const requested = { size_id: 'custom_1440x1440', width: 1440, height: 1440 }
+  Object.assign(p.fixture.preflight, requested, { native_width: 1024, native_height: 1024 })
+  const checking = p.preflight()
+  p.changeDimension('width', 666)
+  p.changeTarget('native')
+  await checking
+  assert.equal(p.check.value.size_id, requested.size_id)
+  p.exclusive.value = true
+  assert.equal(p.canGenerate.value, true)
+  p.changeDimension('width', 1441)
+  assert.equal(p.check.value, null)
+  assert.equal(p.exclusive.value, false)
+  p.changeTarget('native')
+  assert.equal(p.format.value.id, portrait.id)
+  p.unmount()
+})
+
+test('target and native pixels are distinct; API accepts only the verified size_id', async () => {
+  const p = supportsFormats()
+  p.fixture.status.custom_output = true
+  await p.mount()
+  p.changeTarget('1080p-vertical')
+  Object.assign(p.fixture.preflight, { size_id: 'custom_1080x1920', width: 896, height: 1536,
+    native_width: 896, native_height: 1536 })
+  await p.prepare()
+  assert.equal(p.check.value, null)
+  Object.assign(p.fixture.preflight, { width: 1080, height: 1920 })
+  await p.preflight()
+  await p.refresh()
+  assert.equal(p.check.value.size_id, 'custom_1080x1920')
+  assert.equal(p.format.value.ratio, '9:16')
+  p.exclusive.value = true
+  await p.generate()
+  assert.deepEqual(JSON.parse(p.calls.at(-1)[1].body), {
+    image_id: 'person.png', audio_id: 'voice.wav', confirm_rights: true,
+    exclusive_gpu: true, size_id: 'custom_1080x1920',
+  })
+  p.fixture.status = { ...p.fixture.status, custom_output: false }
+  await p.refresh()
+  assert.equal(p.target.value, null)
+  assert.equal(p.check.value, null)
+  assert.equal(p.format.value.id, portrait.id)
   p.unmount()
 })
 
@@ -330,5 +434,85 @@ test('ambiguous job state stops polling and requires manual recovery', async () 
   await p.refresh()
   assert.equal(p.needsRefresh.value, false)
   assert.equal(p.selected.value.status, 'completed')
+  p.unmount()
+})
+
+const failed = { id: 'abc', status: 'failed', diagnostics_available: true, last_stage: '高清细化' }
+const zip = () => new Response('test', { headers: { 'content-type': 'application/zip' } })
+
+test('a restored failure opens sanitized logs on demand and requires consent for a local ZIP', async () => {
+  const p = lab()
+  p.fixture.status.jobs = [failed]
+  await p.mount()
+  assert.equal(p.calls.length, 1)
+  assert.equal(p.hasDiagnostics.value, true)
+  p.fixture.logs = { lines: ['开始', '高清细化', '失败'] }
+  await p.loadLogs()
+  assert.equal(p.calls.at(-1)[0], '/api/realita/jobs/abc/logs')
+  assert.equal(p.logText.value, '开始\n高清细化\n失败')
+  await p.exportDiagnostics()
+  assert.match(p.confirmations[0], /脱敏.*不包含原图、音频、视频或提示词.*不会自动上传/)
+  assert.equal(p.calls.length, 2)
+  p.fixture.consent = true
+  p.fixture.zip = zip()
+  await Promise.all([p.exportDiagnostics(), p.exportDiagnostics()])
+  assert.equal(p.calls.length, 3)
+  assert.equal(p.calls.at(-1)[0], '/api/realita/jobs/abc/diagnostics')
+  assert.deepEqual(p.downloads, ['OCV-Realita-abc.zip'])
+  assert.equal(p.revoked.length, 1)
+  assert.match(p.exportMessage.value, /未上传/)
+  assert.ok(p.calls.every(([, options]) => !options.method && !options.body))
+  p.stopped()
+  p.unmount()
+})
+
+test('old records do not fetch unavailable logs or inherit late responses from another task', async () => {
+  const p = lab()
+  p.fixture.status.jobs = [failed, { id: 'prior', status: 'completed' }]
+  await p.mount()
+  let finishLog, finishZip
+  p.fixture.logs = new Promise(done => { finishLog = done })
+  p.fixture.zip = new Promise(done => { finishZip = done })
+  p.fixture.consent = true
+  const requests = [p.loadLogs(), p.exportDiagnostics()]
+  p.selectedId.value = 'prior'
+  assert.equal(p.hasDiagnostics.value, false)
+  assert.ok(p.calls.slice(1).every(([, options]) => options.signal.aborted))
+  finishLog({ lines: ['old log'] })
+  finishZip(zip())
+  await Promise.all(requests)
+  assert.equal(p.logsOpen.value, false)
+  assert.equal(p.logText.value, '')
+  assert.equal(p.exportMessage.value, '')
+  assert.equal(p.downloads.length, 0)
+  await p.loadLogs()
+  await p.exportDiagnostics()
+  assert.equal(p.calls.length, 3)
+  assert.equal(p.confirmations.length, 1)
+  p.unmount()
+})
+
+test('log and ZIP errors cannot interrupt a running task; open logs refresh on failure', async () => {
+  const p = lab()
+  p.fixture.status.jobs = [{ ...running, diagnostics_available: true }]
+  await p.mount()
+  await p.exportDiagnostics()
+  assert.equal(p.confirmations.length, 0)
+  p.fixture.logs = { lines: [{}] }
+  await p.loadLogs()
+  assert.match(p.logText.value, /无法读取日志/)
+  p.fixture.logs = { lines: ['已停止'] }
+  p.fixture.job = failed
+  await p.tick()
+  await nextTick()
+  assert.equal(p.logText.value, '已停止')
+  p.fixture.consent = true
+  p.fixture.zip = new Response('<html>login</html>')
+  await p.exportDiagnostics()
+  assert.match(p.exportMessage.value, /导出失败/)
+  assert.equal(p.error.value, '')
+  assert.equal(p.downloads.length, 0)
+  assert.equal(p.needsRefresh.value, false)
+  p.stopped()
   p.unmount()
 })

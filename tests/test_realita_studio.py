@@ -1,8 +1,11 @@
 """In-process Realita API tests, with no accounts, native engine, WSL or GPU."""
+import io
+import json
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
@@ -24,6 +27,9 @@ class RealitaStudioTests(unittest.TestCase):
         use(patch.object(studio, 'OUTPUT_DIR', root / 'clips'))
         use(patch.object(studio, '_ACTIVE', {}))
         use(patch.object(studio, '_RECENT', {}))
+        self.snapshot = use(patch.object(studio.diagnostics.system, 'snapshot', return_value={
+            'gpu_name': 'NVIDIA GeForce RTX 5060 Ti', 'gpu_total_mib': 16303,
+            'release_id': '2026.12.29.2', 'trial16_code': 'builtin', 'raw': 'private-system'}))
         self.user = use(patch.object(studio, 'require_user', return_value={'id': 7}))
         self.ready = use(patch.object(studio, '_ready', return_value=''))
         self.terms = use(patch.object(studio.h3_terms, 'require'))
@@ -83,8 +89,33 @@ class RealitaStudioTests(unittest.TestCase):
                 self.assertEqual((job['size_id'], job['width'], job['height']),
                                  (row['id'], row['width'], row['height']))
 
+    def test_custom_target_survives_preflight_restart_and_export(self):
+        self.assertTrue(self.api.get('status').json()['custom_output'])
+        key = 'custom_1920x1080'
+        dimensions = dict(width=1920, height=1080, native_width=1536, native_height=864)
+        self.run_lab.return_value = dict(dimensions, duration=4, target_frames=96)
+        pre = self.api.post('preflight', json=self.inputs | dict(size_id=key)).json()
+        self.assertEqual(pre, dict(self.run_lab.return_value, size_id=key, can_generate=True))
+        self.trial['size_id'] = key
+        self.run_lab.side_effect = self.success
+        url = self.start_job()
+        self.wait_idle()
+        self.assertEqual(self.run_lab.call_args.args[0].size_id, key)
+        studio._RECENT.clear()
+        item = self.api.get(url).json()
+        with zipfile.ZipFile(io.BytesIO(self.api.get(url + '/diagnostics').content)) as bundle:
+            report = json.loads(bundle.read('任务诊断.json'))
+        for record in (item, report):
+            self.assertEqual(record['size_id'], key)
+            self.assertEqual({k: record[k] for k in dimensions}, dimensions)
+        size = studio.realita_media.canvas(key)
+        cmd = studio.realita_c.command(*studio.realita_c.components(), 107, size=size)
+        self.assertEqual(cmd[cmd.index('--ref') + 1], 'ref.png:1536x864')
+        self.assertTrue(cmd[cmd.index('--latent-upscaler') + 1].endswith(':4+2:size=1536x864'))
+
     def test_unlisted_dimensions_rejected_before_gpu_or_disk(self):
         for change in ({'width': 1536}, {'height': 864}, {'size_id': '4096x4096'},
+                       {'size_id': 'custom_719x1280'}, {'size_id': 'custom_1920x1082'},
                        {'size_id': ''}, {'size_id': None}, {'size_id': ['portrait_hd']},
                        {'trial16': True}, {'vram_budget': '12gb'}):
             for path, payload in (('preflight', self.inputs), ('jobs', self.trial)):
@@ -152,6 +183,8 @@ class RealitaStudioTests(unittest.TestCase):
         try:
             url = self.start_job()
             self.assertTrue(started.wait(2))
+            self.assertIn('正在生成', self.api.get(url + '/logs').text)
+            self.assertEqual(self.api.get(url + '/diagnostics').status_code, 409)
             self.assertTrue(self.api.get('status').json()['busy'])
             self.user.return_value = {'id': 8}
             self.assertEqual(self.api.post(url + '/cancel').status_code, 404)
@@ -163,6 +196,7 @@ class RealitaStudioTests(unittest.TestCase):
             self.wait_idle()
         self.assertTrue(observed.is_set())
         self.assertEqual(self.api.get(url).json()['status'], 'canceled')
+        self.assertEqual(self.api.get(url + '/diagnostics').status_code, 200)
         self.assertFalse(self.run_lab.call_args.args[0].output.exists())
         self.assertEqual(self.api.get(url + '/clip').status_code, 404)
         self.run_lab.assert_called_once()
@@ -208,3 +242,122 @@ class RealitaStudioTests(unittest.TestCase):
         self.assertEqual(job.json()['status'], 'failed')
         for response in (check, job, self.api.get('status')):
             self.assertNotIn('private-engine-diagnostics', response.text)
+
+    def test_failed_report_is_private_after_restart_and_captures_original_version(self):
+        def failure(args, on_stage, on_diagnostic, **kw):
+            on_stage('正在加载数字人模型与原声', 7)
+            on_diagnostic(engine_started=True, trial16=True, vram_budget='12gb',
+                          duration_ms=4000, engine_elapsed_ms=1411, engine_exit_code=-1073741819,
+                          engine_error='win_access', private='private-argument', engine_stage='sampling')
+            raise RuntimeError('private-process-message')
+
+        self.run_lab.side_effect = failure
+        self.trial.update(prompt='private-prompt', size_id='vertical_lite')
+        url = self.start_job()
+        self.wait_idle()
+        self.snapshot.assert_called_once()
+        job = self.api.get(url).json()
+        self.assertTrue(job['diagnostics_available'] and job['diagnostics_persisted'])
+        self.assertEqual(job['last_stage'], '正在加载数字人模型与原声')
+        self.assertNotIn('engine_exit_code', job)
+        self.assertNotIn('private', str(job))
+        self.snapshot.return_value = {'release_id': '2026.12.30.1', 'gpu_name': 'private-gpu'}
+        studio._RECENT.clear()
+        item = self.api.get('status').json()['jobs'][0]
+        self.assertEqual(item['status'], 'failed')
+        self.assertEqual(item['size_id'], 'vertical_lite')
+        self.assertIn('内存访问冲突', item['error'])
+        log = self.api.get(url + '/logs')
+        self.assertIn('0xC0000005', log.text)
+        self.assertIn('12gb', log.text)
+        self.assertEqual(log.headers['cache-control'], 'no-store')
+        self.snapshot.assert_called_once()
+        response = self.api.get(url + '/diagnostics')
+        self.assertEqual(response.headers['content-type'], 'application/zip')
+        self.assertIn(job['id'], response.headers['content-disposition'])
+        self.assertEqual(response.headers['cache-control'], 'no-store')
+        with zipfile.ZipFile(io.BytesIO(response.content)) as z:
+            self.assertEqual(set(z.namelist()), {'任务日志.txt', '任务诊断.json', '导出时环境.json', '说明.txt'})
+            report = json.loads(z.read('任务诊断.json'))
+            self.assertEqual(report['engine']['engine_error'], 'win_access')
+            self.assertEqual(report['system']['release_id'], '2026.12.29.2')
+            self.assertEqual(report['system']['gpu_name'], 'NVIDIA GeForce RTX 5060 Ti')
+            self.assertEqual(json.loads(z.read('导出时环境.json'))['release_id'], '2026.12.30.1')
+            for file in z.namelist():
+                self.assertNotIn(b'private', z.read(file))
+                self.assertNotIn(b'0123456789_test', z.read(file))
+        self.user.return_value = {'id': 8}
+        for endpoint in (url, url + '/logs', url + '/diagnostics', url + '/clip'):
+            self.assertEqual(self.api.get(endpoint).status_code, 404)
+        self.assertEqual(self.api.get('status').json()['jobs'], [])
+        self.assertEqual(self.snapshot.call_count, 2)
+        self.run_lab.assert_called_once()
+
+    def test_report_redacts_modified_disk_data_and_detects_interruption(self):
+        self.run_lab.side_effect = RuntimeError('private')
+        url = self.start_job()
+        self.wait_idle()
+        path = studio.OUTPUT_DIR / '7/diagnostics' / (url.split('/')[-1] + '.json')
+        data = json.loads(path.read_bytes())
+        data.update(status='running', events=[[123, 1, 'private-stage']], secret='private-secret',
+                    engine={'engine_error': 'private-user', 'path': 'private-file'},
+                    system={'release_id': 'private-version'})
+        path.write_text(json.dumps(data), encoding='utf8')
+        studio._RECENT.clear()
+        record = self.api.get(url).json()
+        self.assertEqual(record['status'], 'failed')
+        self.assertIn('中断', record['error'])
+        self.assertNotIn('private', self.api.get(url + '/logs').text)
+        with zipfile.ZipFile(io.BytesIO(self.api.get(url + '/diagnostics').content)) as z:
+            self.assertNotIn(b'private', z.read('任务诊断.json'))
+        for invalid in (b'{}', b'[]', b'?' * 50000, b'{'):
+            path.write_bytes(invalid)
+            self.assertEqual(self.api.get(url + '/logs').status_code, 404)
+            self.assertEqual(self.api.get('status').json()['jobs'], [])
+
+    def test_legacy_clips_and_optional_diagnostic_io_failures(self):
+        folder = studio.OUTPUT_DIR / '7'
+        folder.mkdir(parents=True)
+        key = 'b' * 32
+        (folder / (key + '.mp4')).write_bytes(b'old')
+        self.assertEqual(self.api.get('jobs/' + key + '/diagnostics').status_code, 404)
+        self.assertEqual(self.api.get('jobs/' + key + '/clip').content, b'old')
+        (folder / 'diagnostics').touch()
+        self.snapshot.side_effect = OSError('private-environment')
+        self.run_lab.side_effect = self.success
+        url = self.start_job()
+        self.wait_idle()
+        record = self.api.get(url).json()
+        self.assertEqual(record['status'], 'completed')
+        self.assertFalse(record['diagnostics_persisted'])
+        self.assertEqual(self.api.get(url + '/diagnostics').status_code, 200)
+        self.assertEqual(self.api.get(url + '/clip').content, b'mock clip')
+
+    def test_diagnostic_history_limit_never_removes_clips(self):
+        self.run_lab.side_effect = self.success
+        with patch.object(studio.diagnostics, 'LIMIT', 2):
+            urls = []
+            for i in range(3):
+                urls.append(self.start_job())
+                self.wait_idle()
+            studio._RECENT.clear()
+            self.assertEqual(len(self.api.get('status').json()['jobs']), 2)
+            folder = studio.OUTPUT_DIR / '7'
+            self.assertEqual(len(list((folder / 'diagnostics').glob('*.json'))), 2)
+            for url in urls:
+                self.assertEqual(self.api.get(url + '/clip').content, b'mock clip')
+
+    def test_later_diagnostic_recovers_after_transient_write_failure(self):
+        folder = studio.OUTPUT_DIR / '7'
+        folder.mkdir(parents=True)
+        key = 'c' * 32
+        journal = studio.diagnostics.Journal(folder, key, 'portrait_hd')
+        journal.update(event=('检查素材与原声', 1))
+        with patch.object(studio.diagnostics.os, 'replace', side_effect=PermissionError):
+            journal.update(event=('校验本机数字人组件与权重', 3))
+        self.assertFalse(journal.persisted)
+        self.assertEqual(studio.diagnostics.restore(folder, key)['events'][-1][1], 1)
+        self.assertFalse(list((folder / 'diagnostics').glob('*.tmp')))
+        journal.update(result=('failed', 'invalid'))
+        self.assertTrue(journal.persisted)
+        self.assertEqual(studio.diagnostics.restore(folder, key)['events'][-1][1], 3)

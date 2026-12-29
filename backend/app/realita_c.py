@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from . import local_tela as tela, realita_lab as lab, realita_media as media
+from . import realita_engine_diagnostics as diagnostics
 
 ROOT = lab.ROOT
 BIN = ROOT / 'tools/ffmpeg/bin'
@@ -90,12 +91,12 @@ def readiness(*, verify=False, cancelled=None):
 
 
 def command(engine: Path, weight: Path, frames: int, *, size: media.Canvas = media.DEFAULT_CANVAS,
-            trial16: bool = False):
+            low_vram: bool = False):
     """Dedicated long-form recipe; do not change the short-shot limits or profiles."""
     if type(frames) is not int or not 107 <= frames <= 1450 or (frames - 5) % 17:
         raise ValueError('数字人帧数计划不正确。')
     models = ROOT / 'models/tela'
-    target = f'{size.width}x{size.height}'
+    target = f'{size.native_width}x{size.native_height}'
     return [
         str(engine), 'render', '--checkpoint', str(weight), '--text-encoder', str(models / tela.ENCODER),
         '--quant', 'dit=int8', '--quant', 'text=int8', '--quant', 'vae-video-enc=fp16',
@@ -106,7 +107,7 @@ def command(engine: Path, weight: Path, frames: int, *, size: media.Canvas = med
         '--frames', str(frames), '--seed', '42', '--latent-upscaler',
         f'{Path(tela.UPSCALER).name}:4+2:size={target}', '--crf', '19', '--preview', 'off',
         '--prompt', '@prompt.txt', '-o', 'raw.mp4', '--window-frames', '107', '--window-overlap', '22',
-        '--window-blend', 'average', '--vram-budget', '12gb' if trial16 else '16gb',
+        '--window-blend', 'average', '--vram-budget', '12gb' if low_vram else '16gb',
     ]
 
 
@@ -134,7 +135,7 @@ def _audit(log: str, frames: int, *, size: media.Canvas = media.DEFAULT_CANVAS):
         and not re.search(r'\b(?:action=(?:skip|forecast)|phase=seq)\b', log)
         and steps == ([(str(i), str(windows)) for i in range(1, 5)] if windows > 1 else [])
         and (f'latent_upscaler src={size.base_width}x{size.base_height} '
-             f'dst={size.width}x{size.height} t={latents} ') in log
+             f'dst={size.native_width}x{size.native_height} t={latents} ') in log
         and f'native_handoff low_windows={windows} high_t={latents} audio_t={ticks} history=continuous' in log
         and log.count('audio_refs count=1 mode=forced ') == 2
         and f'stream_source locked_ticks={ticks} ' in log
@@ -155,7 +156,7 @@ def _progress(log, *, size: media.Canvas = media.DEFAULT_CANVAS):
         if 1 <= i <= n:
             return f'高清细化 · 第 {i}/{n} 块', 30 + i * 55 // n
     if 'latent_upscaler src=' in log:
-        return f'正在放大至 {size.width} × {size.height}', 29
+        return f'正在放大至 {size.native_width} × {size.native_height}', 29
     steps = re.findall(r'^window_step phase=joint step=([1-4])/4 ', log, re.M)
     if steps:
         return f'分窗采样 · 已完成 {steps[-1]}/4 步', 8 + int(steps[-1]) * 5
@@ -169,25 +170,36 @@ def _log(path):
 
 
 def _render(engine, weight, work, frames, node, cancelled, on_stage, check_desktop,
-            *, size: media.Canvas = media.DEFAULT_CANVAS):
-    # Consume diagnostics from a file (no blocked pipe). Never return native paths or prompts.
+            *, size: media.Canvas = media.DEFAULT_CANVAS, on_diagnostic=None):
     # Repeat admission under both locks. Never trust a UI flag or a stale preflight.
     if node is None:
         gpu = lab._gpu_preflight(c_trial=True)
         if not gpu['available']:
             raise ValueError(gpu['reason'])
         trial16 = gpu.get('trial16') is True
+        low_vram = gpu.get('low_vram', trial16) is True
+        free = gpu.get('free_mib')
     else:
-        lab._gpu_check(node)
-        trial16 = False
-    command_line = command(engine, weight, frames, size=size, trial16=trial16)
+        free = lab._gpu_check(node)
+        trial16 = low_vram = False
+    command_line = command(engine, weight, frames, size=size, low_vram=low_vram)
+    diagnostics.emit(on_diagnostic, trial16=trial16, low_vram=low_vram, gpu_free_mib=free, frames=frames,
+                     vram_budget=command_line[command_line.index('--vram-budget') + 1])
+    # The raw log is private and temporary. Keep only structured facts after process exit.
     log = work / 'run.log'
     with log.open('xb') as output:
         lab._check_cancelled(cancelled)
-        proc = subprocess.Popen(command_line, env=_env(engine, work), cwd=work, stdin=subprocess.DEVNULL,
-                                stdout=output, stderr=subprocess.STDOUT,
-                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        started = time.monotonic()
         try:
+            proc = subprocess.Popen(command_line, env=_env(engine, work), cwd=work, stdin=subprocess.DEVNULL,
+                                    stdout=output, stderr=subprocess.STDOUT,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except OSError as exc:
+            diagnostics.emit(on_diagnostic, engine_started=False, engine_error='launch',
+                             winerror=getattr(exc, 'winerror', None))
+            raise
+        try:
+            diagnostics.emit(on_diagnostic, engine_started=True)
             deadline = time.monotonic() + 1800
             next_check = next_log = 0
             while proc.poll() is None:
@@ -209,23 +221,39 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
                 except subprocess.TimeoutExpired:
                     pass
         finally:
-            if proc.poll() is None:
+            killed = proc.poll() is None
+            if killed:
                 proc.kill()
             proc.wait()
+            # Capture the final ledger before any cancellation, node or audit error
+            # unwinds the temporary directory. Never mask the original exception.
+            try:
+                trace = _log(log)
+            except (OSError, ValueError):
+                trace = None
+            facts = diagnostics.summarize(trace or '', proc.returncode, killed=killed)
+            diagnostics.emit(on_diagnostic, **facts, log_readable=trace is not None,
+                             engine_elapsed_ms=round((time.monotonic() - started) * 1000))
     lab._check_cancelled(cancelled)
     lab._check_node(node, timeout=3)
-    trace = _log(log)
+    if trace is None:
+        trace = _log(log)  # Preserve the normal read/size check if no trace was available.
     if proc.returncode:
-        if re.search('cudaerrormemoryallocation|out of memory', trace, re.I):
-            if trial16:
-                raise ValueError('数字人 16GB 试用：内存或显存不足，未自动重试。请释放资源后先试轻量档 4 秒短片。')
-            raise ValueError('本地数字人引擎内存或显存不足，未自动重试。')
-        raise ValueError('本地数字人引擎运行失败，请检查组件和显卡，不会自动重试。')
-    _audit(trace, frames, size=size)
+        error = facts.get('engine_error', 'unknown_exit')
+        prefix = '数字人 16GB 试用' if trial16 else '本地数字人引擎'
+        hint = ('请释放资源后先试轻量档 4 秒短片。' if error in ('cuda_oom', 'host_oom', 'oom')
+                else '请在数字人工作室导出诊断包。')
+        raise ValueError(f'{prefix}：{diagnostics.error_label(error)}，未自动重试。{hint}')
+    try:
+        _audit(trace, frames, size=size)
+    except ValueError:
+        diagnostics.emit(on_diagnostic, ledger_verified=False, engine_error='ledger_mismatch')
+        raise
+    diagnostics.emit(on_diagnostic, ledger_verified=True)
 
 
 def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
-                check_desktop=None, node_lease=None):
+                check_desktop=None, node_lease=None, on_diagnostic=None):
     """The web host supplies paths, user permissions and locks; none are request flags."""
     run = args.action == 'run'
     if (not args.confirm_rights or args.action not in ('prepare', 'run')
@@ -240,9 +268,12 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
         info = media.prepare_c(args.image, args.audio, folder, size=size, **tools)
         if not run:
             return info
+        diagnostics.emit(on_diagnostic, engine_build=diagnostics.ENGINE_BUILD,
+                         duration_ms=round(info['duration'] * 1000), target_frames=info['target_frames'])
         lab._check_cancelled(cancelled)
         on_stage('校验本机数字人组件与权重', 3)
         reason = readiness(verify=True, cancelled=cancelled)
+        diagnostics.emit(on_diagnostic, components_verified=not reason)
         if reason:
             raise ValueError(reason)
         engine, weight = components()
@@ -255,13 +286,15 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
         on_stage('等待本机显卡', 5)
         with gpu_lease(), lab._trial_lock(base):
             check_desktop()
-            if _engine_error(engine, True, cancelled):
+            engine_error = _engine_error(engine, True, cancelled)
+            diagnostics.emit(on_diagnostic, engine_verified=not engine_error)
+            if engine_error:
                 raise ValueError('数字人引擎校验失败，请检查本机组件。')
             on_stage('确认显卡独占与节点状态', 6)
             with node_lease() as node:
                 check_desktop()
                 _render(engine, weight, folder, info['frame_count'], node, cancelled, on_stage, check_desktop,
-                        size=size)
+                        size=size, on_diagnostic=on_diagnostic)
         lab._check_cancelled(cancelled)
         on_stage('合成原声并校验成片', 94)
         result = media.finish(folder / 'raw.mp4', info, args.output, width=size.width, height=size.height, **tools)

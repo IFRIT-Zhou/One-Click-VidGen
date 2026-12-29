@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
 import subprocess
 import tempfile
 import wave
@@ -30,6 +32,19 @@ class Canvas:
     height: int
     base_width: int
     base_height: int
+    native_width: int = 0
+    native_height: int = 0
+
+    def __post_init__(self):
+        if not self.native_width and not self.native_height:
+            object.__setattr__(self, 'native_width', self.width)
+            object.__setattr__(self, 'native_height', self.height)
+
+    @property
+    def content(self):
+        """Even-sized visible rectangle inside the aligned latent canvas."""
+        scale = min(self.native_width / self.width, self.native_height / self.height)
+        return round(self.width * scale / 2) * 2, round(self.height * scale / 2) * 2
 
     @property
     def aspect(self) -> Fraction:
@@ -53,9 +68,33 @@ CANVASES = {size.id: size for size in (
 
 
 def canvas(size_id: str) -> Canvas:
-    if not isinstance(size_id, str) or size_id not in CANVASES:
+    if isinstance(size_id, str) and size_id in CANVASES:
+        return CANVASES[size_id]
+    match = isinstance(size_id, str) and re.fullmatch(r'custom_([1-9][0-9]{2,3})x([1-9][0-9]{2,3})', size_id)
+    if not match:
         raise ValueError('数字人画幅或清晰度无效，请刷新后重新选择。')
-    return CANVASES[size_id]
+    w, h = map(int, match.groups())
+    if (not 256 <= min(w, h) or max(w, h) > 1920 or w % 2 or h % 2
+            or w * h > 1920 * 1080 or max(w, h) > min(w, h) * 2):
+        raise ValueError('数字人宽高需为 256–1920 的偶数，比例 1:2 到 2:1，总像素不超过 1920×1080。')
+    for preset in CANVASES.values():
+        if (w, h) == (preset.width, preset.height):
+            return Canvas(size_id, '自定义', w, h, preset.base_width, preset.base_height)
+    if (w, h) in ((1920, 1080), (1080, 1920)):
+        # Use the tested widescreen recipe rather than rounding to a different aspect.
+        preset = CANVASES['landscape_hd' if w > h else 'vertical_hd']
+        return Canvas(size_id, '自定义', w, h, preset.base_width, preset.base_height,
+                      preset.width, preset.height)
+    # Preserve the tested C workload envelope. Both passes must have the same
+    # aspect ratio and multiples of 32; the delivery crop removes alignment margins.
+    scale = max(512 / min(w, h), min(1, 1536 / max(w, h), math.sqrt(1056 * 1408 / (w * h))))
+    nw, nh = (max(512, round(d * scale / 64) * 64) for d in (w, h))
+    if nw * nh > 1056 * 1408:
+        if nw >= nh:
+            nw -= 64
+        else:
+            nh -= 64
+    return Canvas(size_id, '自定义', w, h, nw // 2, nh // 2, nw, nh)
 
 
 def _run(args, error: str) -> bytes:
@@ -119,8 +158,26 @@ def _portrait_c(src: Image.Image, png: Path, ffmpeg: Path, size: Canvas) -> None
     w, h = src.size
     a, b = size.aspect.numerator, size.aspect.denominator
     unit = min(w // a, h // b)
-    if not unit:
-        raise ValueError(f'角色参考图太小，请提供清晰的 {a}:{b} 图片。')
+    if size.id.startswith('custom_') or not unit or (w != a * unit and h != b * unit):
+        # Crop to the final field of view only once. Extend edge pixels into the
+        # alignment margins, which will be removed before the delivery resize.
+        src = src.convert('RGBA')
+        flat = Image.new('RGB', (w, h), 'white')
+        flat.paste(src, mask=src.getchannel('A'))
+        cw, ch = size.content
+        cropped = ImageOps.fit(flat, (cw, ch), method=Image.Resampling.LANCZOS)
+        nw, nh = size.native_width, size.native_height
+        x, y = (nw - cw) // 2, (nh - ch) // 2
+        ref = Image.new('RGB', (nw, nh))
+        ref.paste(cropped, (x, y))
+        if x:
+            ref.paste(cropped.crop((0, 0, 1, ch)).resize((x, ch)), (0, y))
+            ref.paste(cropped.crop((cw - 1, 0, cw, ch)).resize((x, ch)), (nw - x, y))
+        if y:
+            ref.paste(ref.crop((0, y, nw, y + 1)).resize((nw, y)), (0, 0))
+            ref.paste(ref.crop((0, nh - y - 1, nw, nh - y)).resize((nw, y)), (0, nh - y))
+        ref.save(png)
+        return
     x, y = (w - a * unit) // 2, (h - b * unit) // 2
     crop = src.crop((x, y, x + a * unit, y + b * unit)).convert('RGBA')
     rgb = Image.new('RGB', crop.size, 'white')
@@ -205,6 +262,7 @@ def _prepare(image: Path, audio: Path, folder: Path, ffmpeg: Path, ffprobe: Path
                 voice = Path(tmp) / 'voice.wav'
                 _condition(wav, voice, samples, requested)
                 info.update(profile='c', size_id=size.id, voice=str(folder / voice.name),
+                            native_width=size.native_width, native_height=size.native_height,
                             voice_sha256=_digest(voice), image_sha256=_digest(png))
             published = []
             try:
@@ -268,15 +326,24 @@ def finish(source: Path, info: dict, target: Path, *, width: int, height: int,
         raise ValueError('目标文件已存在，请换一个文件名，原文件不会被覆盖。')
     samples = info.get('samples')
     c_profile = info.get('profile') == 'c'
+    native = (width, height)
     plan = _plan_c if c_profile else _plan
     if type(samples) is not int or samples < 1 or plan(samples) != (info.get('target_frames'), info.get('frame_count')):
         raise ValueError('原声采样数与帧数计划不一致。')
+    frames = info['target_frames']
+    filters = [f'trim=end_frame={frames}']
     if c_profile:
         size = canvas(info.get('size_id', DEFAULT_CANVAS.id))
         if (native_rgb or (width, height) != (size.width, size.height)
                 or (info.get('width'), info.get('height')) != (width, height)):
             raise ValueError(f'数字人成片须为所选的 {size.width}×{size.height} MP4。')
-    frames = info['target_frames']
+        native = (size.native_width, size.native_height)
+        if native != (info.get('native_width', width), info.get('native_height', height)):
+            raise ValueError('数字人引擎画面尺寸与预检记录不匹配。')
+        if native != (width, height):
+            cw, ch = size.content
+            filters += [f'crop={cw}:{ch}:{(native[0]-cw)//2}:{(native[1]-ch)//2}:exact=1',
+                        f'scale={width}:{height}:flags=lanczos', 'setsar=1']
     try:
         master = Path(info['audio'])
         if master.is_symlink() or not master.is_file() or _digest(master) != info.get('audio_sha256'):
@@ -291,7 +358,7 @@ def finish(source: Path, info: dict, target: Path, *, width: int, height: int,
                            '-video_size', f'{width}x{height}', '-framerate', str(_FPS)]
         else:
             minimum = info['frame_count'] if c_profile else frames
-            actual = _verify(source, ffprobe, width, height, minimum, info['frame_count'], c_profile=c_profile)
+            actual = _verify(source, ffprobe, *native, minimum, info['frame_count'], c_profile=c_profile)
             video_input = _MOV
         target = target.absolute()
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -299,7 +366,7 @@ def finish(source: Path, info: dict, target: Path, *, width: int, height: int,
             staged = Path(tmp) / 'clip.mp4'
             _run([ffmpeg, '-nostdin', '-v', 'error', '-xerror', *video_input, '-i', source.absolute(),
                   *_LOCAL, '-f', 'wav', '-i', master, '-map', '0:v:0', '-map', '1:a:0',
-                  '-map_metadata', '-1', '-map_chapters', '-1', '-vf', f'trim=end_frame={frames}',
+                  '-map_metadata', '-1', '-map_chapters', '-1', '-vf', ','.join(filters),
                   '-fps_mode:v', 'passthrough', '-c:v', 'libx264', '-crf', '12', '-preset', 'veryfast',
                   '-threads', '4', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
                   '-movie_timescale', str(_RATE), '-movflags', '+faststart', staged],

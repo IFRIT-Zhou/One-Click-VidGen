@@ -47,6 +47,7 @@ try {
   ]
   const sizeInfo = req => {
     const { size_id } = JSON.parse(req.postData())
+    if (size_id === 'custom_1080x1920') return { size_id, width: 1080, height: 1920, native_width: 864, native_height: 1536 }
     const { width, height } = sizes.find(s => s.id === size_id)
     return { size_id, width, height }
   }
@@ -62,7 +63,8 @@ try {
     const reply = object => req.respond({ contentType: 'application/json', body: JSON.stringify(object) })
     switch (route) {
       case '/api/realita/status':
-        return reply({ profile: 'c', ready: true, busy: false, gpu: { available: !occupied, coordinated, reason: 'WSL 正在运行。' },
+        return reply({ profile: 'c', ready: true, busy: false, custom_output: true,
+          gpu: { available: !occupied, coordinated, free_mib: 12288, reason: 'WSL 正在运行。' },
           sizes, default_size_id: 'portrait_hd', jobs: [{ id: 'prior', status: 'completed' }] })
       case '/api/realita/jobs/prior/clip': return req.respond({ status: 204 })
       case '/api/editor/uploads': uploads++; return reply({ asset: { id: 'asset' } })
@@ -99,6 +101,7 @@ try {
   await page.waitForSelector('.report')
   assert.equal(await page.$eval('.primary', el => el.disabled), true)
   assert.match(await page.$eval('.device', el => el.innerText), /WSL/)
+  assert.match(await page.$eval('.device', el => el.innerText), /空闲显存偏低.*14 GB/)
   const permission = () => page.$eval('.direction + .consent', el => el.innerText)
   assert.match(await permission(), /我已确认没有集群/)
   assert.doesNotMatch(await permission(), /让出显卡/)
@@ -127,6 +130,26 @@ try {
     }
   }
   assert.equal(await page.$('.report'), null)
+  const target = 'select[aria-label="目标分辨率"]'
+  await page.select(target, '1080p-vertical')
+  await page.click('.wide:not(.primary)')
+  await page.waitForSelector('.report')
+  assert.match(await page.$eval('.report', el => el.innerText), /864 × 1536[\s\S]*1080 × 1920/)
+  await page.select(target, 'manual')
+  assert.equal(await page.$('.report'), null)
+  const dimension = (name, value) => page.$eval('input[aria-label="输出' + name + '"]', (el, n) => {
+    el.value = n
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+  }, value)
+  await dimension('宽度', 1025)
+  assert.equal(await page.$('.screen .crop'), null)
+  assert.equal(await page.$eval('.wide:not(.primary)', el => el.disabled), true)
+  await dimension('高度', 1024)
+  await dimension('宽度', 1024)
+  assert.equal(await page.$eval('.wide:not(.primary)', el => el.disabled), false)
+  assert.ok(await page.$eval('.screen .crop', el => Math.abs(el.width - el.height) <= 1))
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await page.select(target, 'native')
   await page.click('.wide:not(.primary)')
   await page.waitForSelector('.report')
   assert.match(await page.$eval('.report', el => el.innerText), /576 × 1024/)

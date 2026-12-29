@@ -20,7 +20,8 @@ class OptionalReleaseBoundaries(unittest.TestCase):
             self.assertTrue(is_excluded(Path(directory, leaf)))
             self.assertTrue(is_excluded(Path(directory.upper(), leaf), without_local_tts=True))
         for name in ('realita_lab.py', 'realita_c.py', 'realita_media.py', 'realita_node.py',
-                     'realita_studio.py', 'realita_weights.json'):
+                     'realita_studio.py', 'realita_weights.json', 'realita_diagnostics.py',
+                     'realita_system_info.py', 'realita_engine_diagnostics.py'):
             path = 'backend/app/' + name
             self.assertIn(path, REQUIRED_FILES)
             self.assertFalse(is_excluded(Path(path)))

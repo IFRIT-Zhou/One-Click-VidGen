@@ -46,20 +46,43 @@ class DesktopTrialTests(unittest.TestCase):
         return c.lab._gpu_preflight(c_trial=True)
 
     def test_detect_single_idle_fp8_card_by_total_not_free(self):
-        for row in (b'15360, 14000, 12, 8.9', b'16384, 15100, 0, 12.0'):
-            with self.subTest(row=row):
-                result = self.probe_trial(row)
-                self.assertTrue(result['available'] and result['trial16'])
+        for total, low_vram, trial16 in (
+                (8192, True, False), (12288, True, False), (15359, True, False),
+                (15360, True, True), (16384, True, True), (16385, True, False),
+                (19999, True, False), (20000, False, False), (24564, False, False)):
+            with self.subTest(total=total):
+                result = self.probe_trial(f'{total}, 7400, 12, 8.9'.encode())
+                self.assertTrue(result['available'])
+                self.assertIs(result['low_vram'], low_vram)
+                self.assertIs(result['trial16'], trial16)
                 self.assertFalse(result['exclusive'])
-        for row in (b'16384, 13999, 0, 8.9', b'16000, 15311, 13, 12.0'):
+                self.assertIn('建议', result['warning'])
+                self.assertNotIn('reason', result)
+
+    def test_free_memory_is_advisory_at_14_gib_even_on_larger_cards(self):
+        for total in (16384, 24564):
+            for free in (0, 13999, 14000, 14335, 14336, 15000):
+                with self.subTest(total=total, free=free):
+                    result = self.probe_trial(f'{total}, {free}, 0, 12.0'.encode())
+                    self.assertTrue(result['available'])
+                    self.assertEqual(result['free_mib'], free)
+                    self.assertEqual('warning' in result, free < 14336)
+                    if free < 14336:
+                        self.assertIn('14 GiB', result['warning'])
+        self.probe.side_effect = [b'20000']
+        result = c.lab._gpu_preflight(c_trial=True)
+        self.assertTrue(result['available'])
+        self.assertFalse(result['low_vram'] or result['trial16'])
+        self.assertNotIn('warning', result)
+
+    def test_busy_gpu_still_blocks_even_with_a_memory_warning(self):
+        for row in (b'12288, 11000, 13, 8.9', b'16000, 15311, 13, 12.0', b'24564, 13500, 100, 8.9'):
             result = self.probe_trial(row)
             self.assertFalse(result['available'])
-            self.assertTrue(result['trial16'])
-            self.assertIn('14000', result['reason'])
+            self.assertIn('利用率', result['reason'])
 
-    def test_unsupported_busy_large_or_unknown_device_is_not_a_trial(self):
-        for row in (b'24564, 15000, 1, 8.9', b'16385, 15000, 0, 8.9', b'15359, 15000, 0, 8.9',
-                    b'12288, 11000, 0, 8.9', b'16384, 15000, 0, 8.6', b'16384, 16400, 0, 8.9',
+    def test_unsupported_or_unknown_device_is_not_a_trial(self):
+        for row in (b'0, 0, 1, 8.9', b'24564, 15000, 0, 8.6', b'16384, 15000, 0, 8.6', b'16384, 16400, 0, 8.9',
                     b'16384, 15000, 0, N/A', b'16384, 15000, 0, 8.9\n16384, 15000, 0, 8.9',
                     b'16384, 15000, 101, 8.9', OSError('private')):
             with self.subTest(row=row):
@@ -75,15 +98,38 @@ class DesktopTrialTests(unittest.TestCase):
         self.assertIn('WSL', c.lab._gpu_preflight(c_trial=True)['reason'])
         self.assertEqual(self.probe.call_count, 1)
 
+    def test_coordinated_gpu_retains_dedicated_reserve(self):
+        gate = Mock()
+        self.probe.return_value = b'19999'
+        with self.assertRaisesRegex(ValueError, '20000'):
+            c.lab._gpu_check(gate)
+        gate.check.assert_called_once()
+        self.assertEqual(self.probe.call_count, 1)
+        self.probe.return_value = b'20000'
+        self.assertEqual(c.lab._gpu_check(gate), 20000)
+
+    def test_desktop_never_guesses_which_card_or_platform(self):
+        self.probe.return_value = b'24576\n16384'
+        self.assertFalse(c.lab._gpu_preflight(c_trial=True)['available'])
+        with patch.object(c.lab.sys, 'platform', 'linux'):
+            self.assertFalse(c.lab._gpu_preflight(c_trial=True)['available'])
+        self.assertEqual(self.probe.call_count, 1)
+
     def test_render_checks_again_and_only_changes_budget(self):
         for size in c.media.CANVASES.values():
-            for free, budget in ((b'20000', '16gb'), (b'15000', '12gb')):
-                self.probe.side_effect = [free, b'16384, 15000, 2, 8.9']
-                with self.subTest(size=size.id, budget=budget), tempfile.TemporaryDirectory() as temp, \
+            for total, free, budget in ((24564, 20000, '16gb'), (16384, 15000, '12gb'),
+                                        (12288, 11000, '12gb'), (24564, 11000, '16gb')):
+                self.probe.side_effect = [str(free).encode(), f'{total}, {free}, 2, 8.9'.encode()]
+                with self.subTest(size=size.id, total=total, free=free), tempfile.TemporaryDirectory() as temp, \
                         patch.object(c, '_env', return_value={}), \
                         patch.object(c.subprocess, 'Popen', side_effect=InterruptedError) as launch:
+                    reported = {}
                     with self.assertRaises(InterruptedError):
-                        c._render(*c.components(), Path(temp), 107, None, None, Mock(), Mock(), size=size)
+                        c._render(*c.components(), Path(temp), 107, None, None, Mock(), Mock(), size=size,
+                                  on_diagnostic=reported.update)
+                    self.assertEqual(reported['vram_budget'], budget)
+                    self.assertIs(reported['trial16'], total == 16384)
+                    self.assertIs(reported['low_vram'], budget == '12gb')
                     expected = c.command(*c.components(), 107, size=size)
                     self.assertEqual(expected[expected.index('--vram-budget') + 1], '16gb')
                     expected[expected.index('--vram-budget') + 1] = budget
