@@ -537,6 +537,10 @@ app.include_router(image_studio_router)
 if local_auth_enabled():
     from .drama3_component import router as drama3_component_router
     app.include_router(drama3_component_router)
+_realita_studio = None
+if local_auth_enabled() and os.getenv("OCV_REALITA_STUDIO", "1") == "1":
+    from . import realita_studio as _realita_studio
+    app.include_router(_realita_studio.router)
 from .comfyui_bridge import router as comfyui_bridge_router
 app.include_router(comfyui_bridge_router)
 from .managed_comfyui import router as managed_comfyui_router
@@ -734,6 +738,8 @@ def _launcher_tasks() -> list[dict[str, Any]]:
     # ACTIVE holds absolute project paths. Report only the count, never paths.
     tasks.extend({"id": f"video-studio-{i}", "status": "running", "step": "video_studio", "progress": 0}
                  for i in range(len(video_studio.ACTIVE)))
+    if _realita_studio is not None and _realita_studio.busy():
+        tasks.append({"id": "realita-studio", "status": "running", "step": "realita", "progress": 0})
     return tasks
 
 
@@ -747,6 +753,7 @@ def health() -> dict[str, Any]:
     return {
         "ok": True,
         "release": release_info(),
+        **({"realita_lab": True} if _realita_studio is not None else {}),
         # Stable aliases used by older launchers/frontends now describe 2.5.
         "tts_online": indextts25.ready,
         "tts_provider": "official IndexTTS-2.5 (local GPU)",

@@ -1,0 +1,209 @@
+"""In-process Realita API tests, with no accounts, native engine, WSL or GPU."""
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+with patch('backend.app.config._parse_env_lines', return_value={}):
+    from backend.app import realita_studio as studio
+
+
+class RealitaStudioTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        use = stack.enter_context
+        root = Path(use(tempfile.TemporaryDirectory()))
+        use(patch.object(studio.editor, 'EDITOR_DIR', root / 'editor'))
+        use(patch.object(studio, 'OUTPUT_DIR', root / 'clips'))
+        use(patch.object(studio, '_ACTIVE', {}))
+        use(patch.object(studio, '_RECENT', {}))
+        self.user = use(patch.object(studio, 'require_user', return_value={'id': 7}))
+        self.ready = use(patch.object(studio, '_ready', return_value=''))
+        self.terms = use(patch.object(studio.h3_terms, 'require'))
+        self.gpu = use(patch.object(studio.realita_node, 'preflight', return_value={
+            'available': True, 'exclusive': False, 'free_mib': 21000}))
+        self.run_lab = use(patch.object(studio.realita_c, 'run_checked', autospec=True))
+        self.inputs = dict(image_id='0123456789_test.png', audio_id='0123456789_test.wav',
+                           confirm_rights=True)
+        self.trial = dict(self.inputs, exclusive_gpu=True)
+        uploads = studio.editor.user_upload_dir(7)
+        for key in ('image_id', 'audio_id'):
+            (uploads / self.inputs[key]).touch()
+        app = FastAPI()
+        app.include_router(studio.router)
+        self.api = use(TestClient(app, base_url='http://testserver/api/realita/'))
+
+    def start_job(self):
+        response = self.api.post('jobs', json=self.trial)
+        self.assertEqual(response.status_code, 200, response.text)
+        return 'jobs/' + response.json()['id']
+
+    def wait_idle(self):
+        deadline = time.monotonic() + 4
+        while studio.busy() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertFalse(studio.busy())
+
+    def test_preflight_exposes_only_media_summary_and_c_limit(self):
+        for seconds, allowed in ((5, True), (5.1, True), (60, True), (60.1, False)):
+            summary = dict(duration=seconds, width=1056, height=1408, target_frames=round(seconds * 24))
+            self.run_lab.return_value = dict(summary, private_path='private')
+            self.assertEqual(self.api.post('preflight', json=self.inputs).json(),
+                             dict(summary, can_generate=allowed, size_id='portrait_hd'))
+            self.assertEqual(self.run_lab.call_args.args[0].size_id, 'portrait_hd')
+            self.assertIsNone(self.run_lab.call_args.args[0].output)
+        self.gpu.assert_not_called()
+
+    def test_advertised_sizes_reach_preflight_and_new_jobs(self):
+        status = self.api.get('status').json()
+        self.assertEqual(status['default_size_id'], 'portrait_hd')
+        self.assertEqual(len(status['sizes']), 6)
+        for row in status['sizes']:
+            with self.subTest(size=row['id']):
+                summary = dict(width=row['width'], height=row['height'], duration=4, target_frames=96)
+                self.run_lab.side_effect = None
+                self.run_lab.return_value = summary
+                preflight = self.api.post('preflight', json=self.inputs | dict(size_id=row['id']))
+                self.assertEqual(preflight.json(), summary | dict(can_generate=True, size_id=row['id']))
+                self.assertEqual(self.run_lab.call_args.args[0].size_id, row['id'])
+                self.run_lab.side_effect = self.success
+                self.trial['size_id'] = row['id']
+                url = self.start_job()
+                self.wait_idle()
+                self.assertEqual(self.run_lab.call_args.args[0].size_id, row['id'])
+                job = self.api.get(url).json()
+                self.assertEqual(job['status'], 'completed')
+                self.assertEqual((job['size_id'], job['width'], job['height']),
+                                 (row['id'], row['width'], row['height']))
+
+    def test_unlisted_dimensions_rejected_before_gpu_or_disk(self):
+        for change in ({'width': 1536}, {'height': 864}, {'size_id': '4096x4096'},
+                       {'size_id': ''}, {'size_id': None}, {'size_id': ['portrait_hd']}):
+            for path, payload in (('preflight', self.inputs), ('jobs', self.trial)):
+                self.assertEqual(self.api.post(path, json=payload | change).status_code, 422)
+        self.run_lab.assert_not_called()
+        self.gpu.assert_not_called()
+
+    def test_invalid_inputs_and_missing_consent_never_reach_lab(self):
+        for change in (dict(image_id='../0123456789_test.png'), dict(audio_id=self.inputs['image_id']),
+                       dict(engine='custom.exe'), dict(confirm_rights=False), dict(confirm_rights='yes')):
+            self.assertEqual(self.api.post('preflight', json=self.inputs | change).status_code, 422)
+        for body in (self.inputs, dict(self.trial, exclusive_gpu=False), dict(self.trial, confirm_rights=False)):
+            self.assertEqual(self.api.post('jobs', json=body).status_code, 422)
+        self.user.return_value = {'id': 8}
+        self.assertEqual(self.api.post('jobs', json=self.trial).status_code, 422)
+        self.run_lab.assert_not_called()
+
+    def test_blocked_gpu_or_engine_rejected_before_material_access(self):
+        self.gpu.return_value = dict(available=False, exclusive=False, reason='WSL')
+        with patch.object(studio.editor, 'user_upload_dir') as uploads:
+            for reason in ('', '引擎未核准'):
+                self.ready.return_value = reason
+                self.assertEqual(self.api.post('jobs', json=self.trial).status_code, 409)
+            uploads.assert_not_called()
+        self.run_lab.assert_not_called()
+
+    def test_terms_and_prompt_rejected_before_gpu_reservation(self):
+        for prompt in ('a' * 501, 'hello\x00again'):
+            self.assertEqual(self.api.post('jobs', json=self.trial | {'prompt': prompt}).status_code, 422)
+        self.terms.side_effect = studio.HTTPException(428, '请确认使用许可')
+        self.assertEqual(self.api.post('jobs', json=self.trial).status_code, 428)
+        self.gpu.assert_not_called()
+        self.run_lab.assert_not_called()
+        self.assertFalse(studio.busy())
+
+    def test_yield_does_not_steal_or_block_local_voice_queue(self):
+        from backend.app import agent_tools
+        queue = [(7, 'local-voice')]
+        with patch.object(agent_tools, '_GPU_QUEUE', queue), \
+                patch.object(studio.managed_comfyui, 'standalone_gpu_lease'):
+            with self.assertRaisesRegex(ValueError, '配音'):
+                with studio._reserve(lambda: False):
+                    self.fail('voice was already running')
+            self.assertEqual(queue, [(7, 'local-voice')])
+            queue.clear()
+            with self.assertRaises(studio.realita_node.NodeError):
+                with studio._reserve(lambda: False):
+                    self.assertEqual(len(queue), 1)
+                    queue.append((7, 'queued-voice'))
+                    raise studio.realita_node.NodeError('集群请求显卡')
+            self.assertEqual(queue, [(7, 'queued-voice')])
+
+    def test_cancel_holds_slot_and_discards_late_output(self):
+        started, release, observed = threading.Event(), threading.Event(), threading.Event()
+
+        def blocked(args, *, cancelled, on_stage, gpu_lease, **kwargs):
+            on_stage('正在生成')
+            started.set()
+            release.wait(5)
+            if cancelled():
+                observed.set()
+            return self.success(args)
+
+        self.run_lab.side_effect = blocked
+        try:
+            url = self.start_job()
+            self.assertTrue(started.wait(2))
+            self.assertTrue(self.api.get('status').json()['busy'])
+            self.user.return_value = {'id': 8}
+            self.assertEqual(self.api.post(url + '/cancel').status_code, 404)
+            self.user.return_value = {'id': 7}
+            self.assertEqual(self.api.post(url + '/cancel').json()['status'], 'canceling')
+            self.assertEqual(self.api.post('jobs', json=self.trial).status_code, 409)
+        finally:
+            release.set()
+            self.wait_idle()
+        self.assertTrue(observed.is_set())
+        self.assertEqual(self.api.get(url).json()['status'], 'canceled')
+        self.assertFalse(self.run_lab.call_args.args[0].output.exists())
+        self.assertEqual(self.api.get(url + '/clip').status_code, 404)
+        self.run_lab.assert_called_once()
+
+    @staticmethod
+    def success(args, **kwargs):
+        args.output.write_bytes(b'mock clip')
+        return dict(generated=True, duration=4.2)
+
+    def test_history_and_download_are_scoped_after_restart(self):
+        self.run_lab.side_effect = self.success
+        url = self.start_job()
+        self.wait_idle()
+        self.assertEqual(self.api.get(url).json()['duration'], 4.2)
+        studio._RECENT.clear()
+        self.assertEqual(self.api.get('status').json()['jobs'][0]['status'], 'completed')
+        clip = self.api.get(url + '/clip')
+        self.assertEqual(clip.content, b'mock clip')
+        self.assertEqual(clip.headers['content-type'], 'video/mp4')
+        self.assertIn('no-store', clip.headers['cache-control'])
+        self.user.return_value = {'id': 8}
+        self.assertEqual(self.api.get('status').json()['jobs'], [])
+        for path in (url, url + '/clip'):
+            self.assertEqual(self.api.get(path).status_code, 404)
+
+    def test_interrupted_publish_cannot_resurface_as_finished(self):
+        key = 'a' * 32
+        folder = studio.OUTPUT_DIR / '7'
+        folder.mkdir(parents=True)
+        (folder / (key + '.pending.mp4')).write_bytes(b'partial')
+        self.assertEqual(self.api.get('status').json()['jobs'], [])
+        self.assertEqual(self.api.get('jobs/' + key + '/clip').status_code, 404)
+        self.assertEqual(self.api.post('jobs', json=self.trial | {'node_lease': True}).status_code, 422)
+        self.run_lab.assert_not_called()
+
+    def test_failures_do_not_expose_native_errors(self):
+        self.run_lab.side_effect = RuntimeError('private-engine-diagnostics')
+        check = self.api.post('preflight', json=self.inputs)
+        self.assertEqual(check.status_code, 422)
+        url = self.start_job()
+        self.wait_idle()
+        job = self.api.get(url)
+        self.assertEqual(job.json()['status'], 'failed')
+        for response in (check, job, self.api.get('status')):
+            self.assertNotIn('private-engine-diagnostics', response.text)

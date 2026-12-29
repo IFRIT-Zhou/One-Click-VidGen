@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.28.2",
-  "release_order": 2026122802,
-  "display_version": "2026.12.28.2 OCV-T 音效选择与分轨混音指引",
+  "release_id": "2026.12.29.1",
+  "release_order": 2026122901,
+  "display_version": "2026.12.29.1 数字人工作室 · 横竖屏与轻量档",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.28.2/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.29.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "OCV-T 需要新制动作音效或环境声时，优先使用当前对话可用且已获授权的 OpenAI Sound。不可用时选已授权素材或留白。音效单独混入并记作外部工作，不改变配乐和配音选择。本次为 AI 制作指引更新，不内置 Sound。任务结束后更新并重启 OCV，重新连接 AI 并新开对话。",
-  "content_fingerprint": "8495379e8006c4e70760df6f35c0f33c27953cda466e24ecfede1e1c2fa979cf"
+  "notes": "本地数字人工作室支持 3:4、16:9、9:16，均可选高清或轻量。上传后可预览居中裁切，切换画幅后重新预检即可。最长 60 秒，保留原声。已有 1226 完整整合包可沿用本机 Realita 组件，本次更新不含引擎和模型。轻量档不降低显存准入要求。用过 1226 的 16GB 试用补丁请先用补丁恢复原版，再更新；请勿在新版重套旧补丁。请等任务结束后更新并重启 OCV。",
+  "content_fingerprint": "35c82ed4ad820932694362803f53583ad60a851155273ecc67c2e8016d8cbeaf"
 }

@@ -5,13 +5,13 @@
    <button class="brand" @click="goHome"><img src="/one-click-vidgen-logo.png" alt="OCV"/><span>OCV<small>创作工作台</small></span></button>
    <button class="new-button" @click="newProject()">＋ 新建图文视频</button>
    <button class="new-button" @click="newProject('dynamic')">▷ 新建动态视频</button>
-   <nav><button :class="{active:studioPage==='home'}" @click="goHome"><span>▦</span>项目首页</button><button :class="{active:studioPage==='logs'}" @click="openLogs()" aria-label="任务日志"><span>≋</span>任务日志</button><p>附加功能</p><button @click="newProject('audio')"><span>◉</span>配音工作室</button><button @click="newProject('subtitle')"><span>≡</span>字幕识别</button><button :class="{active:studioPage==='images'}" @click="studioPage='images'"><span>▧</span>图片工作室</button><button :class="{active:studioPage==='comfyui'}" @click="studioPage='comfyui'"><span>⌘</span>外部 ComfyUI</button></nav>
+   <nav><button :class="{active:studioPage==='home'}" @click="goHome"><span>▦</span>项目首页</button><button :class="{active:studioPage==='logs'}" @click="openLogs()" aria-label="任务日志"><span>≋</span>任务日志</button><p>附加功能</p><button @click="newProject('audio')"><span>◉</span>配音工作室</button><button @click="newProject('subtitle')"><span>≡</span>字幕识别</button><button :class="{active:studioPage==='images'}" @click="studioPage='images'"><span>▧</span>图片工作室</button><button v-if="health.realita_lab === true && session.user" :class="{active:studioPage==='realita'}" @click="studioPage='realita'"><span aria-hidden="true">◍</span>数字人工作室</button><button :class="{active:studioPage==='comfyui'}" @click="studioPage='comfyui'"><span>⌘</span>外部 ComfyUI</button></nav>
    <button v-for="job in studioLiveJobs" :key="job.id" class="running running-project-entry" @click="openProject(job)" :aria-label="'返回进行中项目：'+(job.request?.project_name||job.id)" title="返回此项目当前进度页面"><b>{{job.progress}}%</b><span class="dot"/> 任务进行中<progress :value="job.progress" max="100"/><span class="running-project-name">{{job.request?.project_name||job.id}} →</span></button>
    <div class="rail-bottom"><Announcements :enabled="!!session.user" /><button :class="{active:studioPage==='services'}" @click="studioDrawer='接口与服务'">⚙ <span>接口与服务</span><i v-if="health.ok" class="dot"/></button><button :class="{active:studioPage==='agent'}" @click="studioPage='agent'">✦ <span>AI 助手</span></button><button @click="studioPage='plugins';openPluginsPage()">⊞ <span>插件与设置</span></button><a class="legacy-link" href="/legacy.html">返回经典界面 ↗</a><div class="local"><span class="avatar">本</span><div>本地工作空间<small>{{health.ok?'后端已连接':'正在连接后端…'}}</small></div></div>
    </div>
   </aside>
   <main>
-   <header class="studio-topbar"><div>工作空间 <span>/</span> {{studioPage==='agent'?'AI 助手':studioPage==='services'?'接口与服务':studioPage==='videos'?'动态视频':studioPage==='images'?'图片工作室':studioPage==='comfyui'?'外部 ComfyUI':studioPage==='home'?'项目首页':studioPage==='logs'?'任务日志':studioPage==='plugins'?'插件与设置':studioTitle}}</div><div class="cloud-account-entry">
+   <header class="studio-topbar"><div>工作空间 <span>/</span> {{studioPage==='agent'?'AI 助手':studioPage==='services'?'接口与服务':studioPage==='videos'?'动态视频':studioPage==='images'?'图片工作室':studioPage==='realita'?'数字人工作室':studioPage==='comfyui'?'外部 ComfyUI':studioPage==='home'?'项目首页':studioPage==='logs'?'任务日志':studioPage==='plugins'?'插件与设置':studioTitle}}</div><div class="cloud-account-entry">
           <a
             class="cloud-website-entry"
             href="https://oneclickvidgen.com/"
@@ -51,6 +51,8 @@
    <div v-if="!health.ok" class="studio-notice">尚未连接本地后端，请通过 Launcher 启动 OCV。<button :disabled="studioBusy" @click="reconnectStudio">重新连接</button></div>
    <VideoStudio v-if="studioPage==='videos'" :pending-image-route="pendingVideoImageRoute" @project-change="activeVideoProjectId=$event" @image-route-applied="imageRouteApplied" @new-project="newProject('dynamic')" @duplicate-config="newProject('dynamic',$event)" @edit-config="newProject('dynamic',$event)" @edit-audio="openDynamicAudio($event)" />
    <ImageStudio v-else-if="studioPage==='images'" :initial-preset="studioImagePreset" @preset-consumed="studioImagePreset=null" />
+   <RealitaStudio v-else-if="studioPage==='realita' && health.realita_lab === true && session.user" :key="session.user.id" />
+   <section v-else-if="studioPage==='realita'" class="content"><button @click="goHome">返回项目首页</button></section>
    <ComfyUIWorkbench v-else-if="studioPage==='comfyui'" />
    <section v-else-if="studioPage==='home'" class="content home">
     <div class="page-heading"><div><p class="eyebrow">YOUR CREATIVE SPACE</p><h1>让想法，成为作品。</h1><p class="muted">从一段文字开始，继续上次的创作。</p></div><button class="primary" @click="newProject()">＋ 新建图文视频</button></div>
@@ -1626,7 +1628,7 @@ import TaskConsole from './components/TaskConsole.vue'
 import OperationStatus from './components/OperationStatus.vue'
 import ApiSetupGuide from './components/ApiSetupGuide.vue'
 import LanguageModelPresets from './components/LanguageModelPresets.vue'
-import {ref,reactive,computed,watch,nextTick,onMounted,onUnmounted,provide} from 'vue'
+import {defineAsyncComponent,ref,reactive,computed,watch,nextTick,onMounted,onUnmounted,provide} from 'vue'
 import AudioWorkbench from './components/workbench/AudioWorkbench.vue'
 import VisualWorkbench from './components/workbench/VisualWorkbench.vue'
 import GuidedPromptReview from './components/GuidedPromptReview.vue'
@@ -1652,7 +1654,8 @@ import DynamicTextModeSelector from './components/DynamicTextModeSelector.vue'
 import ResizableShotWorkspace from './components/ResizableShotWorkspace.vue'
 import WorkspacePanels from './components/WorkspacePanels.vue'
 import { dynamicTextModeLabel } from './dynamicTextMode'
-export default { components: { GuidedPromptReview, AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, CloudImageChannel, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, QwenVoiceControls, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, Drama3Install, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
+const RealitaStudio = defineAsyncComponent(() => import('./components/RealitaStudio.vue'))
+export default { components: { GuidedPromptReview, AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, CloudImageChannel, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, QwenVoiceControls, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, Drama3Install, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, RealitaStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
 
 // 任务时间：列表里显示相对时间，悬停显示完整时间。后端时间戳为秒。
 function formatJobTime(seconds, full = false) {

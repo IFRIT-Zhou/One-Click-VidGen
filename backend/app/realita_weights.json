@@ -1,0 +1,41 @@
+{
+  "repo": "locraftapp/h3-realtime",
+  "revision": "64c03c22a68cc1ed24b68ca78fbe816a08ae789d",
+  "components": {
+    "dit": {
+      "path": "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors",
+      "bytes": 12528659100,
+      "sha256": "dc45c0d5dcda249911d4bc08232b31eb62e12deef5570eb66a297481aac97db7"
+    },
+    "text_encoder": {
+      "path": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors",
+      "bytes": 16461063662,
+      "sha256": "cb0e95cf80efa6fe93aae47f3f9961b5b8ecfd136b42a72d99fdacf8239dc3c9"
+    },
+    "condition_vae": {
+      "path": "vae/minimax_h3_video_vae_fp16.safetensors",
+      "bytes": 5207808496,
+      "sha256": "7c1f131492e7eddacaac9069a61b81bdd39de5cc96561e677c5eab1cdce5e522"
+    },
+    "audio_vae": {
+      "path": "vae/minimax_h3_audio_vae_fp32.safetensors",
+      "bytes": 605254808,
+      "sha256": "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"
+    },
+    "video_vae": {
+      "path": "vae/fast-8L/decoder.safetensors",
+      "bytes": 1099886160,
+      "sha256": "154391a86fbb46ce299f4dc9ed705c924a992790a206dc500527998bc04f8375"
+    },
+    "config": {
+      "path": "vae/fast-8L/config.json",
+      "bytes": 1800,
+      "sha256": "b1cdbe8c8ab4a07978c5047d261a6a34c09a1e001cef02ce480894eded1c938a"
+    },
+    "tokenizer": {
+      "path": "tokenizer/tokenizer.json",
+      "bytes": 7032403,
+      "sha256": "a5d85b6dcc535e6b93115a9ef287e6132fdbf30270da6218194ba742261173c7"
+    }
+  }
+}

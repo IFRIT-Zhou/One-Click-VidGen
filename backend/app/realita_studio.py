@@ -1,0 +1,273 @@
+"""Local digital human studio. Only the server chooses the model, engine, and GPU guards."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import re
+import threading
+import uuid
+from argparse import Namespace
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+
+from . import editor, h3_terms, managed_comfyui, realita_c, realita_media, realita_node
+from . import realita_lab as lab
+from .auth import require_user
+
+router = APIRouter(prefix='/api/realita')
+OUTPUT_DIR = lab.ROOT / 'workspace/.realita'
+_LOCK = threading.RLock()
+_ACTIVE = {}
+_RECENT = {}
+
+
+class Inputs(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    image_id: str = Field(pattern=r'^[a-f0-9]{10}_[a-zA-Z0-9_.-]{1,80}\.[a-z0-9]{2,5}$')
+    audio_id: str = Field(pattern=r'^[a-f0-9]{10}_[a-zA-Z0-9_.-]{1,80}\.[a-z0-9]{2,5}$')
+    confirm_rights: StrictBool
+    size_id: str = realita_media.DEFAULT_CANVAS.id
+
+    @field_validator('size_id')
+    @classmethod
+    def check_size(cls, value: str) -> str:
+        return realita_media.canvas(value).id
+
+
+class Trial(Inputs):
+    exclusive_gpu: StrictBool
+    prompt: str = Field(default='', max_length=500, pattern=r'^[^\x00]*$')
+
+
+def _user(request: Request) -> int:
+    if request.client and request.client.host not in {'127.0.0.1', '::1', 'testclient'}:
+        raise HTTPException(403, '数字人工作室仅允许在本机使用。')
+    return int(require_user(request)['id'])
+
+
+def _ready() -> str:
+    try:
+        return realita_c.readiness()
+    except (OSError, ValueError, KeyError):
+        return '请检查数字人引擎与本地 Tela 组件。'
+
+
+def _args(user: int, data: Inputs, output: Path | None = None) -> Namespace:
+    if not data.confirm_rights:
+        raise HTTPException(422, '请先确认有权使用这张图片和原声。')
+    root = editor.user_upload_dir(user, create=False)
+    try:
+        image, audio = (root / key for key in (data.image_id, data.audio_id))
+        for path, allowed in ((image, editor.IMAGE_EXTENSIONS), (audio, editor.AUDIO_EXTENSIONS)):
+            if (path.suffix not in allowed or path.is_symlink() or not path.is_file()
+                    or path.resolve().parent != root.resolve()):
+                raise HTTPException(422, '请从本机素材库选择有效的图片与音频。')
+    except OSError:
+        raise HTTPException(422, '无法读取素材。') from None
+    return Namespace(action='run' if output else 'prepare', image=image, audio=audio,
+                     output=output, confirm_rights=data.confirm_rights, size_id=data.size_id,
+                     exclusive_gpu=isinstance(data, Trial) and data.exclusive_gpu,
+                     prompt=data.prompt if isinstance(data, Trial) else '')
+
+
+@router.post('/preflight')
+def preflight(data: Inputs, user: int = Depends(_user)):
+    args = _args(user, data)
+    try:
+        info = realita_c.run_checked(args)
+    except ValueError as error:
+        detail = str(error)
+        if type(error) is ValueError and detail.startswith(('请', '角色', '原声', '图片', '音频')):
+            raise HTTPException(422, detail) from None
+        raise HTTPException(422, '请检查数字人组件和输入素材。') from None
+    except Exception:
+        raise HTTPException(422, '预检失败，请检查本机媒体工具。') from None
+    return {k: info[k] for k in ('width', 'height', 'duration', 'target_frames')} | {
+        'size_id': data.size_id,
+        'can_generate': 0 < info['duration'] <= 60,
+    }
+
+
+def busy() -> bool:
+    with _LOCK:
+        return bool(_ACTIVE)
+
+
+def _clip(user: int, key: str) -> Path:
+    if not re.fullmatch('[a-f0-9]{32}', key):
+        raise HTTPException(404, '没有这个数字人任务。')
+    return OUTPUT_DIR / str(user) / f'{key}.mp4'
+
+
+def _find(user: int, key: str) -> dict:
+    path = _clip(user, key)
+    record = _RECENT.get(user, {}).get(key)
+    if record:
+        return record.copy()
+    if path.is_file() and not path.is_symlink():
+        return dict(id=key, status='completed', stage='已完成')
+    raise HTTPException(404, '没有这个数字人任务。')
+
+
+@router.get('/status')
+def status(user: int = Depends(_user)):
+    reason = _ready()
+    gpu = realita_node.preflight(user)
+    with _LOCK:
+        records = _RECENT.get(user, {})
+        jobs = [r.copy() for r in reversed(records.values())]
+        # Only verified MP4 outputs survive a backend restart, never a stale 'running' job.
+        if len(jobs) < 20:
+            files = (p for p in (OUTPUT_DIR / str(user)).glob('*.mp4')
+                     if re.fullmatch('[a-f0-9]{32}', p.stem) and p.stem not in records
+                     and not p.is_symlink() and p.is_file())
+            for path in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:20-len(jobs)]:
+                jobs.append(dict(id=path.stem, status='completed', stage='已完成'))
+        return dict(profile='c', ready=not reason, reason=reason, gpu=gpu, jobs=jobs, busy=busy(),
+                    sizes=[item.public() for item in realita_media.CANVASES.values()],
+                    default_size_id=realita_media.DEFAULT_CANVAS.id)
+
+
+def _desktop_idle():
+    from . import pipeline, video_studio
+    if video_studio.ACTIVE or editor.edit_store.active_job_summary() or any(
+            task.get('status') != 'waiting_confirmation' or task.get('step') != 'await_audio_review'
+            for task in pipeline.store.active_job_summary()):
+        raise ValueError('本机有其他活动任务，已停止数字人生成。')
+
+
+@contextmanager
+def _reserve(cancelled):
+    # Cross-tool exclusion, including local Drama 3 (which uses its own FIFO).
+    from . import agent_tools
+    with managed_comfyui.standalone_gpu_lease(cancelled=cancelled, timeout=3):
+        token = (-1, 'realita')
+        with agent_tools._LOCAL_GPU:
+            if agent_tools._GPU_QUEUE:
+                raise ValueError('本机配音正在占用显卡，请稍后再试。')
+            agent_tools._GPU_QUEUE.append(token)
+        try:
+            yield
+        finally:
+            with agent_tools._LOCAL_GPU:
+                agent_tools._GPU_QUEUE.remove(token)
+                agent_tools._LOCAL_GPU.notify_all()
+
+
+def _execute(record: dict, args: Namespace, cancel: threading.Event, target: Path, user: int):
+    def stage(text: str, progress: int = 0):
+        with _LOCK:
+            if not cancel.is_set():
+                record.update(stage=text, progress=progress)
+
+    def lease():
+        h3_terms.require(user)
+        return _reserve(cancel.is_set)
+
+    result = None
+    error = '本机数字人生成失败，请检查模型、显卡和输入素材。'
+    try:
+        stage('检查素材与原声', 1)
+        info = realita_c.run_checked(
+            args, cancelled=cancel.is_set, on_stage=stage, gpu_lease=lease, check_desktop=_desktop_idle,
+            node_lease=lambda: realita_node.lease(user, record['id'], cancel.is_set))
+        if info.get('generated') is True and args.output.is_file() and not args.output.is_symlink():
+            result = dict(duration=info['duration'], progress=100)
+    except TimeoutError:
+        error = '本机显卡正忙或生成超时，请稍后再试。'
+    except realita_node.NodeError as exc:
+        error = str(exc)
+    except HTTPException:
+        error = '使用条件已变化，请重新核对 H3 许可。'
+    except ValueError as exc:
+        if type(exc) is ValueError and str(exc).startswith((
+                '检测到 WSL', '无法保证 WSL', '无法确认单卡', '原声', '本机有其他活动任务',
+                '本机配音', '本地数字人引擎', '数字人', '本地 Tela', '未找到匹配', '请检查角色图')):
+            error = str(exc)
+    except Exception:
+        pass  # Do not expose paths, engine output or request details to clients.
+    finally:
+        with _LOCK:
+            try:
+                if cancel.is_set():
+                    record.update(status='canceled', stage='已取消')
+                elif result:
+                    # Cancel and publish share the same lock. A late result must not
+                    # be rediscovered as a completed clip after a process restart.
+                    lab.media._publish(args.output, target)
+                    record.update(status='completed', stage='已完成', **result)
+                else:
+                    record.update(status='failed', stage='生成失败', error=error)
+            except OSError:
+                record.update(status='failed', stage='保存失败', error='请检查数字人输出目录。')
+            finally:
+                _ACTIVE.pop(record['id'], None)
+                try:
+                    args.output.unlink(missing_ok=True)
+                except OSError:
+                    pass  # An orphaned staging file is never offered as a clip.
+
+
+@router.post('/jobs')
+def submit(data: Trial, user: int = Depends(_user)):
+    if not data.confirm_rights or not data.exclusive_gpu:
+        raise HTTPException(422, '请确认素材授权和显卡独占窗口。')
+    if busy():
+        raise HTTPException(409, '已有数字人任务在运行。')
+    h3_terms.require(user)
+    reason = _ready()
+    if reason:
+        raise HTTPException(409, reason)
+    gpu = realita_node.preflight(user)
+    if not gpu['available']:
+        raise HTTPException(409, gpu['reason'])
+    key = uuid.uuid4().hex
+    target = _clip(user, key)
+    args = _args(user, data, target.with_suffix('.pending.mp4'))
+    size = realita_media.canvas(data.size_id)
+    record = dict(id=key, status='running', stage='准备生成',
+                  size_id=size.id, width=size.width, height=size.height)
+    cancel = threading.Event()
+    worker = threading.Thread(target=_execute, args=(record, args, cancel, target, user),
+                              name='realita-local', daemon=False)
+    with _LOCK:
+        if busy():
+            raise HTTPException(409, '已有数字人任务在运行。')
+        cache = _RECENT.setdefault(user, {})
+        _ACTIVE[key] = cancel
+        cache[key] = record
+        try:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            worker.start()
+        except (RuntimeError, OSError):
+            del cache[key], _ACTIVE[key]
+            raise HTTPException(503, '无法启动本机数字人任务。') from None
+        if len(cache) > 20:
+            del cache[next(iter(cache))]
+        return record.copy()
+
+
+@router.get('/jobs/{key}')
+def job(key: str, user: int = Depends(_user)):
+    with _LOCK:
+        return _find(user, key)
+
+
+@router.post('/jobs/{key}/cancel')
+def stop(key: str, user: int = Depends(_user)):
+    with _LOCK:
+        if _find(user, key)['status'] == 'running':
+            _ACTIVE[key].set()
+            _RECENT[user][key].update(status='canceling', stage='正在取消')
+        return _find(user, key)
+
+
+@router.get('/jobs/{key}/clip')
+def clip(key: str, user: int = Depends(_user)):
+    with _LOCK:
+        path = _clip(user, key)
+        if _find(user, key)['status'] != 'completed' or not path.is_file() or path.is_symlink():
+            raise HTTPException(404, '还没有可供下载的成片。')
+        return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'private, no-store'})

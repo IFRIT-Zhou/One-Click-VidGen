@@ -12,6 +12,20 @@ class OptionalReleaseBoundaries(unittest.TestCase):
             self.assertIn(name, REQUIRED_FILES)
             self.assertFalse(is_excluded(Path(name), without_local_tts=True, without_models=True))
 
+    def test_realita_code_is_required_but_machine_and_model_data_are_separate(self):
+        from tools.portable_release_audit import REQUIRED_FILES, FORBIDDEN_PATHS
+        for directory, leaf in (('runtime/realita', 'node.json'), ('runtime/realita', 'bin/tela.dll'),
+                                ('models/realita', 'diffusion_models/checkpoint.safetensors')):
+            self.assertIn(directory, FORBIDDEN_PATHS)
+            self.assertTrue(is_excluded(Path(directory, leaf)))
+            self.assertTrue(is_excluded(Path(directory.upper(), leaf), without_local_tts=True))
+        for name in ('realita_lab.py', 'realita_c.py', 'realita_media.py', 'realita_node.py',
+                     'realita_studio.py', 'realita_weights.json'):
+            path = 'backend/app/' + name
+            self.assertIn(path, REQUIRED_FILES)
+            self.assertFalse(is_excluded(Path(path)))
+        self.assertIn('frontend/src/components/RealitaStudio.vue', REQUIRED_FILES)
+
     def test_private_optional_runtimes_never_packaged(self):
         for path in ('runtime/drama3-eval/engine/audiocpp_cli.exe',
                      'runtime/drama3-eval/models/model.gguf',

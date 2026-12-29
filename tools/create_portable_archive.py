@@ -64,7 +64,8 @@ def is_excluded(relative: Path, *, without_local_tts: bool = False, without_loca
     if lower[:1] == ('comfyui',):
         return relative.as_posix() != 'comfyui/README.md'
     if lower[:2] in {('runtime', 'comfyui'), ('models', 'comfyui'), ('components', 'comfyui'),
-                      ('runtime', 'tela'), ('models', 'tela')}:
+                      ('runtime', 'tela'), ('models', 'tela'),
+                      ('runtime', 'realita'), ('models', 'realita')}:
         return True
     if without_local_tts and parts[:1] == ('tts',):
         return relative.as_posix() != 'tts/README.md'

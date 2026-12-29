@@ -17,6 +17,16 @@ else:
 
 
 REQUIRED_FILES = (
+    "backend/app/h3_terms.py",
+    "docs/h3/TERMS.txt",
+    "docs/MiniMax-H3-LICENSE.txt",
+    "backend/app/realita_c.py",
+    "backend/app/realita_lab.py",
+    "backend/app/realita_media.py",
+    "backend/app/realita_node.py",
+    "backend/app/realita_studio.py",
+    "backend/app/realita_weights.json",
+    "frontend/src/components/RealitaStudio.vue",
     "backend/app/drama3_local.py",
     "backend/app/drama3_component.py",
     "frontend/src/components/Drama3Install.vue",
@@ -68,6 +78,8 @@ LOCAL_TTS_MODEL_FILES = (
 )
 
 FORBIDDEN_PATHS = (
+    "runtime/realita",
+    "models/realita",
     "runtime/drama3-eval",
     "runtime/agent-mailbox",
     "runtime/ocv_mcp",
