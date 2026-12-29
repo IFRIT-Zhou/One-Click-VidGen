@@ -207,7 +207,10 @@ def _check_node(node_lease=None, *, timeout=10):
         raise ValueError('检测到 WSL 正在运行，无法保证与集群互斥。未启动生成，也不会停用现有服务。')
 
 
-def _gpu_check(node_lease=None) -> int:
+_STANDARD_FREE_MIB = 20000
+
+
+def _gpu_free(node_lease=None) -> int:
     # The desktop GPU lease does not coordinate with RayWorker. Never stop it for a lab job.
     if sys.platform != 'win32':
         raise ValueError('本轮只开放 Windows 独占显卡试验，不在集群节点直接启动。')
@@ -215,15 +218,54 @@ def _gpu_check(node_lease=None) -> int:
     _check_node(node_lease)
     free = subprocess.check_output([system / 'nvidia-smi.exe', '--query-gpu=memory.free',
                                     '--format=csv,noheader,nounits'], timeout=10).strip()
-    if not free.isdigit() or int(free) < 20000:
-        raise ValueError('无法确认单卡显存空闲至少 20000 MiB，未启动生成。')
+    if not free.isdigit():
+        raise ValueError('无法确认单卡显存状态，未启动生成。')
     return int(free)
 
 
-def _gpu_preflight() -> dict:
+def _gpu_check(node_lease=None) -> int:
+    free = _gpu_free(node_lease)
+    if free < _STANDARD_FREE_MIB:
+        raise ValueError('无法确认单卡显存空闲至少 20000 MiB，未启动生成。')
+    return free
+
+
+def _trial16_preflight() -> dict:
+    """Only for the local C studio after the WSL check. Low free VRAM alone is not eligibility."""
+    try:
+        raw = subprocess.check_output(
+            [Path(os.environ['SystemRoot']) / 'System32/nvidia-smi.exe',
+             '--query-gpu=memory.total,memory.free,utilization.gpu,compute_cap',
+             '--format=csv,noheader,nounits'], stderr=subprocess.DEVNULL, timeout=5,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        row, = raw.strip().splitlines()
+        total, free, usage, arch = (value.strip() for value in row.split(b','))
+        major, minor = arch.split(b'.')
+        if not all(value.isdigit() for value in (total, free, usage, major, minor)):
+            raise ValueError()
+        total, free, usage, major, minor = map(int, (total, free, usage, major, minor))
+        if free > total or usage > 100:
+            raise ValueError()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ValueError('数字人 16GB 试用：无法核实单卡显存、利用率或计算能力，请检查 NVIDIA 驱动。') from None
+    if not 15360 <= total <= 16384:
+        raise ValueError('数字人 16GB 试用仅限单张 16GB 卡；其他显卡仍需空闲至少 20000 MiB。')
+    if (major, minor) < (8, 9):
+        raise ValueError('数字人 16GB 试用需要支持 FP8 的显卡（计算能力至少 8.9）。')
+    report = dict(available=free >= 14000 and usage <= 12, free_mib=free, exclusive=False, trial16=True)
+    if not report['available']:
+        report['reason'] = (f'数字人 16GB 试用：当前空闲 {free} MiB，利用率 {usage}%。'
+                            '需空闲至少 14000 MiB、利用率不超过 12%，请释放显存后刷新。')
+    return report
+
+
+def _gpu_preflight(*, c_trial=False) -> dict:
     """A read-only observation, never a lease or permission to start the engine."""
     try:
-        return dict(available=True, free_mib=_gpu_check(), exclusive=False)
+        free = _gpu_free() if c_trial else _gpu_check()
+        if c_trial and free < _STANDARD_FREE_MIB:
+            return _trial16_preflight()
+        return dict(available=True, free_mib=free, exclusive=False)
     except ValueError as error:
         return dict(available=False, reason=str(error), exclusive=False)
     except (KeyError, OSError, subprocess.SubprocessError):

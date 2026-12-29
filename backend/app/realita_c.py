@@ -89,7 +89,8 @@ def readiness(*, verify=False, cancelled=None):
     return ''
 
 
-def command(engine: Path, weight: Path, frames: int, *, size: media.Canvas = media.DEFAULT_CANVAS):
+def command(engine: Path, weight: Path, frames: int, *, size: media.Canvas = media.DEFAULT_CANVAS,
+            trial16: bool = False):
     """Dedicated long-form recipe; do not change the short-shot limits or profiles."""
     if type(frames) is not int or not 107 <= frames <= 1450 or (frames - 5) % 17:
         raise ValueError('数字人帧数计划不正确。')
@@ -105,7 +106,7 @@ def command(engine: Path, weight: Path, frames: int, *, size: media.Canvas = med
         '--frames', str(frames), '--seed', '42', '--latent-upscaler',
         f'{Path(tela.UPSCALER).name}:4+2:size={target}', '--crf', '19', '--preview', 'off',
         '--prompt', '@prompt.txt', '-o', 'raw.mp4', '--window-frames', '107', '--window-overlap', '22',
-        '--window-blend', 'average', '--vram-budget', '16gb',
+        '--window-blend', 'average', '--vram-budget', '12gb' if trial16 else '16gb',
     ]
 
 
@@ -170,7 +171,16 @@ def _log(path):
 def _render(engine, weight, work, frames, node, cancelled, on_stage, check_desktop,
             *, size: media.Canvas = media.DEFAULT_CANVAS):
     # Consume diagnostics from a file (no blocked pipe). Never return native paths or prompts.
-    command_line = command(engine, weight, frames, size=size)
+    # Repeat admission under both locks. Never trust a UI flag or a stale preflight.
+    if node is None:
+        gpu = lab._gpu_preflight(c_trial=True)
+        if not gpu['available']:
+            raise ValueError(gpu['reason'])
+        trial16 = gpu.get('trial16') is True
+    else:
+        lab._gpu_check(node)
+        trial16 = False
+    command_line = command(engine, weight, frames, size=size, trial16=trial16)
     log = work / 'run.log'
     with log.open('xb') as output:
         lab._check_cancelled(cancelled)
@@ -207,6 +217,8 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
     trace = _log(log)
     if proc.returncode:
         if re.search('cudaerrormemoryallocation|out of memory', trace, re.I):
+            if trial16:
+                raise ValueError('数字人 16GB 试用：内存或显存不足，未自动重试。请释放资源后先试轻量档 4 秒短片。')
             raise ValueError('本地数字人引擎内存或显存不足，未自动重试。')
         raise ValueError('本地数字人引擎运行失败，请检查组件和显卡，不会自动重试。')
     _audit(trace, frames, size=size)
@@ -248,7 +260,6 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
             on_stage('确认显卡独占与节点状态', 6)
             with node_lease() as node:
                 check_desktop()
-                lab._gpu_check(node)
                 _render(engine, weight, folder, info['frame_count'], node, cancelled, on_stage, check_desktop,
                         size=size)
         lab._check_cancelled(cancelled)

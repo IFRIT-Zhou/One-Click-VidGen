@@ -28,6 +28,76 @@ def trace(frames):
     ])
 
 
+class DesktopTrialTests(unittest.TestCase):
+    def setUp(self):
+        def mock(obj, name, **kwargs):
+            ctx = patch.object(obj, name, **kwargs)
+            self.addCleanup(ctx.stop)
+            return ctx.start()
+        ctx = patch.dict(os.environ, SystemRoot='system')
+        self.addCleanup(ctx.stop)
+        ctx.start()
+        mock(c.lab.sys, 'platform', new='win32')
+        self.wsl = mock(c.lab, '_wsl_running', return_value=False)
+        self.probe = mock(c.subprocess, 'check_output')
+
+    def probe_trial(self, row):
+        self.probe.side_effect = [b'15000', row]
+        return c.lab._gpu_preflight(c_trial=True)
+
+    def test_detect_single_idle_fp8_card_by_total_not_free(self):
+        for row in (b'15360, 14000, 12, 8.9', b'16384, 15100, 0, 12.0'):
+            with self.subTest(row=row):
+                result = self.probe_trial(row)
+                self.assertTrue(result['available'] and result['trial16'])
+                self.assertFalse(result['exclusive'])
+        for row in (b'16384, 13999, 0, 8.9', b'16000, 15311, 13, 12.0'):
+            result = self.probe_trial(row)
+            self.assertFalse(result['available'])
+            self.assertTrue(result['trial16'])
+            self.assertIn('14000', result['reason'])
+
+    def test_unsupported_busy_large_or_unknown_device_is_not_a_trial(self):
+        for row in (b'24564, 15000, 1, 8.9', b'16385, 15000, 0, 8.9', b'15359, 15000, 0, 8.9',
+                    b'12288, 11000, 0, 8.9', b'16384, 15000, 0, 8.6', b'16384, 16400, 0, 8.9',
+                    b'16384, 15000, 0, N/A', b'16384, 15000, 0, 8.9\n16384, 15000, 0, 8.9',
+                    b'16384, 15000, 101, 8.9', OSError('private')):
+            with self.subTest(row=row):
+                result = self.probe_trial(row)
+                self.assertFalse(result['available'] or result.get('trial16'))
+                self.assertNotIn('private', result['reason'])
+
+    def test_no_trial_for_cli_or_wsl(self):
+        self.probe.return_value = b'15000'
+        self.assertFalse(c.lab._gpu_preflight()['available'])
+        self.assertEqual(self.probe.call_count, 1)
+        self.wsl.return_value = True
+        self.assertIn('WSL', c.lab._gpu_preflight(c_trial=True)['reason'])
+        self.assertEqual(self.probe.call_count, 1)
+
+    def test_render_checks_again_and_only_changes_budget(self):
+        for size in c.media.CANVASES.values():
+            for free, budget in ((b'20000', '16gb'), (b'15000', '12gb')):
+                self.probe.side_effect = [free, b'16384, 15000, 2, 8.9']
+                with self.subTest(size=size.id, budget=budget), tempfile.TemporaryDirectory() as temp, \
+                        patch.object(c, '_env', return_value={}), \
+                        patch.object(c.subprocess, 'Popen', side_effect=InterruptedError) as launch:
+                    with self.assertRaises(InterruptedError):
+                        c._render(*c.components(), Path(temp), 107, None, None, Mock(), Mock(), size=size)
+                    expected = c.command(*c.components(), 107, size=size)
+                    self.assertEqual(expected[expected.index('--vram-budget') + 1], '16gb')
+                    expected[expected.index('--vram-budget') + 1] = budget
+                    self.assertEqual(launch.call_args.args[0], expected)
+
+    def test_busy_after_preflight_never_starts_engine(self):
+        self.assertTrue(self.probe_trial(b'16384, 15000, 0, 8.9')['available'])
+        self.probe.side_effect = [b'14001', b'16384, 14001, 45, 8.9']
+        with tempfile.TemporaryDirectory() as temp, patch.object(c.subprocess, 'Popen') as launch:
+            with self.assertRaisesRegex(ValueError, '利用率'):
+                c._render(*c.components(), Path(temp), 107, None, None, Mock(), Mock())
+            launch.assert_not_called()
+
+
 class RealitaCTests(unittest.TestCase):
     def test_canvas_controls_both_passes_reference_progress_and_audit(self):
         expected = {
@@ -91,9 +161,13 @@ class RealitaCTests(unittest.TestCase):
         gate = Mock()
         gate.check_live.side_effect = ValueError('recalled')
         with tempfile.TemporaryDirectory() as temp, patch.object(c.subprocess, 'Popen', return_value=proc), \
-                patch.object(c, '_env', return_value={}):
+                patch.object(c, '_env', return_value={}), \
+                patch.object(c.lab, '_gpu_check', return_value=21000) as check:
             with self.assertRaisesRegex(ValueError, 'recalled'):
                 c._render(*c.components(), Path(temp), 107, gate, lambda: False, Mock(), Mock())
+            check.assert_called_once_with(gate)
+            cmd = c.subprocess.Popen.call_args.args[0]
+            self.assertEqual(cmd[cmd.index('--vram-budget') + 1], '16gb')
             proc.kill.assert_called_once()
             proc.wait.assert_called_once()
         self.assertEqual(c._progress('native_chunk 2/7 denoise_ms=12')[0], '高清细化 · 第 2/7 块')

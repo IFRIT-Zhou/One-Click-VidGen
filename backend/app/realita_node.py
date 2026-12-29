@@ -96,10 +96,10 @@ def _idle():
 def preflight(user: int) -> dict:
     """Observation only. No worker login, cloud call, phase lock or permission grant."""
     if not _enabled(user):
-        return lab._gpu_preflight()
+        return lab._gpu_preflight(c_trial=True)
     try:
         if not _running():
-            return lab._gpu_preflight()
+            return lab._gpu_preflight(c_trial=True)
         return dict(available=True, free_mib=_idle(), exclusive=False, coordinated=True)
     except Exception as exc:
         return dict(available=False, exclusive=False, coordinated=True,

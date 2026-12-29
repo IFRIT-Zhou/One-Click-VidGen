@@ -79,7 +79,7 @@ class LeaseTests(unittest.TestCase):
         self.running.return_value = False
         with patch.object(node.lab, '_gpu_preflight', return_value={'available': True}) as check:
             self.assertEqual(node.preflight(1), {'available': True})
-            check.assert_called_once()
+            check.assert_called_once_with(c_trial=True)
         with self.lease() as gate:
             self.assertIsNone(gate)
         self.client._json_request.assert_not_called()

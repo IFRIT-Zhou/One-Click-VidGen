@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.29.1",
-  "release_order": 2026122901,
-  "display_version": "2026.12.29.1 数字人工作室 · 横竖屏与轻量档",
+  "release_id": "2026.12.29.2",
+  "release_order": 2026122902,
+  "display_version": "2026.12.29.2 数字人工作室 · 内置 16GB 显卡试用",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.29.1/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.29.2/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "本地数字人工作室支持 3:4、16:9、9:16，均可选高清或轻量。上传后可预览居中裁切，切换画幅后重新预检即可。最长 60 秒，保留原声。已有 1226 完整整合包可沿用本机 Realita 组件，本次更新不含引擎和模型。轻量档不降低显存准入要求。用过 1226 的 16GB 试用补丁请先用补丁恢复原版，再更新；请勿在新版重套旧补丁。请等任务结束后更新并重启 OCV。",
-  "content_fingerprint": "35c82ed4ad820932694362803f53583ad60a851155273ecc67c2e8016d8cbeaf"
+  "notes": "本地数字人工作室自动识别符合条件的单张 NVIDIA 16GB 显卡（计算能力 ≥ 8.9），默认选轻量档，建议先试 4 秒。需空闲至少 14000 MiB、利用率不超过 12%。实验性支持，未在真 16GB 卡验证，仍可能显存不足。1226 完整整合包可沿用现有引擎和模型，无需另装补丁。仍使用 1226 旧补丁的用户请先用原补丁恢复原版再更新，新版不要再套用旧补丁。请等任务结束后更新并重启 OCV。",
+  "content_fingerprint": "755de6d541bf7e6878cf596e30bdff2f0423fa2d538099be43d1f53a7be12c0d"
 }

@@ -78,16 +78,65 @@ function lab() {
 }
 
 const portrait = { id: 'portrait_hd', ratio: '3:4', tier: '高清', width: 1056, height: 1408, base_width: 576, base_height: 768 }
+const portraitLite = { id: 'portrait_lite', ratio: '3:4', tier: '轻量', width: 768, height: 1024, base_width: 384, base_height: 512 }
 const landscape = { id: 'landscape_hd', ratio: '16:9', tier: '高清', width: 1536, height: 864, base_width: 1024, base_height: 576 }
 const small = { id: 'landscape_lite', ratio: '16:9', tier: '轻量', width: 1024, height: 576, base_width: 512, base_height: 288 }
 const vertical = { id: 'vertical_lite', ratio: '9:16', tier: '轻量', width: 576, height: 1024, base_width: 288, base_height: 512 }
 function supportsFormats() {
   const p = lab()
-  p.fixture.status.sizes = [landscape, portrait, small, vertical]
+  p.fixture.status.sizes = [landscape, portrait, small, vertical, portraitLite]
   p.fixture.status.default_size_id = portrait.id
   p.fixture.preflight.size_id = portrait.id
   return p
 }
+test('16GB trial starts light even when busy; refresh preserves user choice and never grants GPU access', async () => {
+  const p = supportsFormats()
+  p.fixture.status.gpu = { available: false, trial16: true }
+  Object.assign(p.fixture.preflight, { size_id: portraitLite.id, width: 768, height: 1024 })
+  await p.mount()
+  assert.equal(p.format.value.id, portraitLite.id)
+  await p.prepare()
+  p.exclusive.value = true
+  await p.generate()
+  assert.equal(p.calls.at(-1)[0], '/api/realita/preflight')
+  assert.equal(p.fixture.termsChecks, 0)
+  p.fixture.status = { ...p.fixture.status, gpu: { available: true, trial16: true } }
+  await p.refresh()
+  assert.equal(p.canGenerate.value, false)
+  p.changeAspect('16:9')
+  assert.equal(p.format.value.id, small.id)
+  p.changeSize(landscape.id)
+  await p.refresh()
+  assert.equal(p.format.value.id, landscape.id)
+  Object.assign(p.fixture.preflight, { size_id: landscape.id, width: 1536, height: 864 })
+  await p.preflight()
+  p.exclusive.value = true
+  await p.generate()
+  assert.equal(p.fixture.termsChecks, 1)
+  assert.deepEqual(JSON.parse(p.calls.at(-1)[1].body), {
+    image_id: 'person.png', audio_id: 'voice.wav', confirm_rights: true, exclusive_gpu: true, size_id: landscape.id,
+  })
+  p.unmount()
+})
+
+test('16GB default needs an explicit backend flag and a supported light preset', async () => {
+  for (const trial16 of [undefined, false, 'true', true]) {
+    const p = supportsFormats()
+    p.fixture.status.default_size_id = landscape.id
+    p.fixture.status.gpu = { available: true, free_mib: 15000, trial16 }
+    await p.mount()
+    assert.equal(p.format.value.id, trial16 === true ? small.id : landscape.id)
+    p.unmount()
+  }
+  const p = lab()
+  p.fixture.status.gpu.trial16 = true
+  await p.mount()
+  await p.prepare()
+  assert.equal(p.format.value.width, 1056)
+  assert.equal('size_id' in JSON.parse(p.calls.at(-1)[1].body), false)
+  p.unmount()
+})
+
 test('screen format follows server defaults, changing it revokes checks but reuses uploads', async () => {
   const p = supportsFormats()
   await p.mount()

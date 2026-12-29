@@ -85,7 +85,8 @@ class RealitaStudioTests(unittest.TestCase):
 
     def test_unlisted_dimensions_rejected_before_gpu_or_disk(self):
         for change in ({'width': 1536}, {'height': 864}, {'size_id': '4096x4096'},
-                       {'size_id': ''}, {'size_id': None}, {'size_id': ['portrait_hd']}):
+                       {'size_id': ''}, {'size_id': None}, {'size_id': ['portrait_hd']},
+                       {'trial16': True}, {'vram_budget': '12gb'}):
             for path, payload in (('preflight', self.inputs), ('jobs', self.trial)):
                 self.assertEqual(self.api.post(path, json=payload | change).status_code, 422)
         self.run_lab.assert_not_called()

@@ -142,8 +142,11 @@ function refresh() {
         ![s.width, s.height, s.base_width, s.base_height].every(n => Number.isInteger(n) && n > 0))) {
       throw new Error('无法读取数字人输出尺寸，请检查后端版本。')
     }
-    const preferred = options.find(size => size.id === sizeId.value) ||
-      options.find(size => size.id === result.default_size_id) || options[0]
+    const fallback = options.find(size => size.id === result.default_size_id) || options[0]
+    const initial = result.gpu?.trial16 === true
+      ? options.find(size => size.ratio === fallback.ratio && size.tier === '轻量') || fallback
+      : fallback
+    const preferred = options.find(size => size.id === sizeId.value) || initial
     device.value = result
     sizeId.value = preferred?.id || ''
     if (check.value && !matchesSize(check.value)) check.value = null
@@ -229,6 +232,9 @@ onUnmounted(() => {
       <span class="indicator" :class="{ ok: device?.gpu?.available }">
         显卡 · {{ !device ? '待检查' : device.gpu?.available ? '可用' : '暂不可用' }}
         <template v-if="device?.gpu?.free_mib">（空闲 {{ (device.gpu.free_mib / 1024).toFixed(1) }} GiB）</template>
+      </span>
+      <span v-if="device?.gpu?.trial16 === true" class="warning">
+        <strong>16GB 试用（实验性）</strong> · 请先用 4 秒音频测试，显存不足时仍可能生成失败。
       </span>
       <span v-if="device?.busy || active">本机任务进行中</span>
       <span v-if="device && device.profile !== 'c'" class="warning">当前后端不支持 C 档，请更新本机 OCV 并重启。</span>
