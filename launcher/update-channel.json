@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.30.4",
-  "release_order": 2026123004,
-  "display_version": "2026.12.30.4 数字人工作室 · 音频选段、长片合成与镜头控制",
+  "release_id": "2026.12.30.5",
+  "release_order": 2026123005,
+  "display_version": "2026.12.30.5 数字人工作室 · 解除本地 GPU 利用率限制",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.30.4/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.30.5/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "数字人工作室支持试听、按秒选段和使用整条音频。单次最多选 30 分钟，超过 60 秒自动分段合成一个视频，接缝处动作可能跳变。时长增加可能增加显存消耗，建议先试 4 秒。开放系统提示词、景别预设、锁定或随机 Seed，支持复用历史种子。请等任务结束后安全更新并重启，无需另打补丁或重下模型。",
+  "notes": "本地数字人工作室不再因 GPU 瞬时利用率超过 12% 拒绝启动。诊断区分显卡复核与引擎加载，实际显存不足时明确提示 CUDA OOM。集群借卡及任务互斥保护不变。请等任务结束后安全更新并重启，无需另打补丁或重下模型。",
   "content_fingerprint": "a239ffb7bb7af61eeab15bacf35d4dc8319c607cb6bb88b1d6a291cb885ac437"
 }

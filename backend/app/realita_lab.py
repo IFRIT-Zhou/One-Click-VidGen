@@ -242,22 +242,24 @@ def _trial16_preflight() -> dict:
         row, = raw.strip().splitlines()
         total, free, usage, arch = (value.strip() for value in row.split(b','))
         major, minor = arch.split(b'.')
-        if not all(value.isdigit() for value in (total, free, usage, major, minor)):
+        if not all(value.isdigit() for value in (total, free, major, minor)):
             raise ValueError()
-        total, free, usage, major, minor = map(int, (total, free, usage, major, minor))
-        if not total or free > total or usage > 100:
+        total, free, major, minor = map(int, (total, free, major, minor))
+        if not total or free > total:
             raise ValueError()
     except (OSError, ValueError, subprocess.SubprocessError):
-        raise ValueError('数字人：无法核实单卡显存、利用率或计算能力，请检查 NVIDIA 驱动。') from None
+        raise ValueError('数字人：无法核实单卡显存或计算能力，请检查 NVIDIA 驱动。') from None
     if (major, minor) < (8, 9):
         raise ValueError('数字人需要支持 FP8 的显卡（计算能力至少 8.9）。')
-    report = dict(available=usage <= 12, free_mib=free, exclusive=False,
+    # A busy compute engine says nothing about how much memory can be allocated.
+    # Keep this sample for diagnostics only, even if the driver reports N/A.
+    report = dict(available=True, free_mib=free, exclusive=False,
                   low_vram=total < _STANDARD_FREE_MIB, trial16=15360 <= total <= 16384)
+    if usage.isdigit() and len(usage) <= 3 and int(usage) <= 100:
+        report['gpu_utilization_pct'] = int(usage)
     if free < _DESKTOP_RECOMMENDED_MIB:
         report['warning'] = (f'当前空闲 {free} MiB，建议至少预留 14 GiB（{_DESKTOP_RECOMMENDED_MIB} MiB）显存。'
                              '低于建议值可能生成失败，请先试轻量档 4 秒短片。')
-    if not report['available']:
-        report['reason'] = f'数字人：当前显卡利用率 {usage}%，需不超过 12%，请等待显卡空闲后刷新。'
     return report
 
 

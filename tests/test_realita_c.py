@@ -49,7 +49,7 @@ class DesktopTrialTests(unittest.TestCase):
         self.probe.side_effect = [b'15000', row]
         return c.lab._gpu_preflight(c_trial=True)
 
-    def test_detect_single_idle_fp8_card_by_total_not_free(self):
+    def test_detect_single_fp8_card_by_total_not_free(self):
         for total, low_vram, trial16 in (
                 (8192, True, False), (12288, True, False), (15359, True, False),
                 (15360, True, True), (16384, True, True), (16385, True, False),
@@ -79,16 +79,19 @@ class DesktopTrialTests(unittest.TestCase):
         self.assertFalse(result['low_vram'] or result['trial16'])
         self.assertNotIn('warning', result)
 
-    def test_busy_gpu_still_blocks_even_with_a_memory_warning(self):
-        for row in (b'12288, 11000, 13, 8.9', b'16000, 15311, 13, 12.0', b'24564, 13500, 100, 8.9'):
-            result = self.probe_trial(row)
-            self.assertFalse(result['available'])
-            self.assertIn('利用率', result['reason'])
+    def test_utilization_is_optional_telemetry_never_admission(self):
+        for usage in ('0', '12', '13', '97', '100', '101', 'N/A'):
+            with self.subTest(usage=usage):
+                result = self.probe_trial(f'16311, 13970, {usage}, 12.0'.encode())
+                self.assertTrue(result['available'] and result['trial16'])
+                self.assertIn('warning', result)
+                self.assertNotIn('reason', result)
+                self.assertEqual(result.get('gpu_utilization_pct'), None if usage in ('101', 'N/A') else int(usage))
 
     def test_unsupported_or_unknown_device_is_not_a_trial(self):
         for row in (b'0, 0, 1, 8.9', b'24564, 15000, 0, 8.6', b'16384, 15000, 0, 8.6', b'16384, 16400, 0, 8.9',
                     b'16384, 15000, 0, N/A', b'16384, 15000, 0, 8.9\n16384, 15000, 0, 8.9',
-                    b'16384, 15000, 101, 8.9', OSError('private')):
+                    b'16384, N/A, 0, 12.0', OSError('private')):
             with self.subTest(row=row):
                 result = self.probe_trial(row)
                 self.assertFalse(result['available'] or result.get('trial16'))
@@ -139,13 +142,23 @@ class DesktopTrialTests(unittest.TestCase):
                     expected[expected.index('--vram-budget') + 1] = budget
                     self.assertEqual(launch.call_args.args[0], expected)
 
-    def test_busy_after_preflight_never_starts_engine(self):
-        self.assertTrue(self.probe_trial(b'16384, 15000, 0, 8.9')['available'])
-        self.probe.side_effect = [b'14001', b'16384, 14001, 45, 8.9']
-        with tempfile.TemporaryDirectory() as temp, patch.object(c.subprocess, 'Popen') as launch:
-            with self.assertRaisesRegex(ValueError, '利用率'):
-                c._render(*c.components(), Path(temp), 107, None, None, Mock(), Mock())
-            launch.assert_not_called()
+    def test_busy_after_preflight_reaches_engine_and_reports_real_cuda_oom(self):
+        self.assertTrue(self.probe_trial(b'16311, 14379, 0, 12.0')['available'])
+        self.probe.side_effect = [b'13970', b'16311, 13970, 100, 12.0']
+        def fail(*args, stdout, **kwargs):
+            stdout.write(b'tela: CUDA out of memory\n')
+            stdout.flush()
+            return Mock(returncode=1, **{'poll.return_value': 1})
+        facts = {}
+        with tempfile.TemporaryDirectory() as temp, patch.object(c.subprocess, 'Popen', side_effect=fail) as launch:
+            with self.assertRaisesRegex(ValueError, 'CUDA OOM'):
+                c._render(*c.components(), Path(temp), 1450, None, None, Mock(), Mock(),
+                          size=c.media.canvas('custom_720x1280'), on_diagnostic=facts.update)
+            launch.assert_called_once()
+        self.assertTrue(facts['engine_started'])
+        self.assertEqual(facts['gpu_utilization_pct'], 100)
+        self.assertEqual(facts['gpu_free_mib'], 13970)
+        self.assertEqual(facts['engine_error'], 'cuda_oom')
 
 
 class RealitaCTests(unittest.TestCase):

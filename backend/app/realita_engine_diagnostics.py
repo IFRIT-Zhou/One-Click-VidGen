@@ -28,13 +28,14 @@ _STAGES = {
     'clip': '写出视频',
 }
 _ERRORS = {
+    'desktop_preflight': '本机显卡或 WSL 状态复核未通过，尚未启动引擎',
     'launch': '未能启动本地引擎进程',
     'tokenizer': '数字人分词器缺失或无法读取，请检查本地 Tela 的 runtime/tela/assets/qwen2-tokenizer 目录',
     'cuda_arch': 'CUDA 内核与当前显卡架构不匹配',
     'cuda_driver': 'CUDA 驱动或运行库不兼容',
-    'cuda_oom': '引擎报告 GPU 显存不足',
+    'cuda_oom': '引擎报告 GPU 显存不足（CUDA OOM）',
     'host_oom': '引擎报告系统内存分配失败',
-    'oom': '引擎报告内存或显存不足',
+    'oom': '引擎报告内存或显存不足（OOM）',
     'cuda_access': 'CUDA 设备内存访问异常',
     'cuda_device': '引擎未检测到可用的 CUDA 设备',
     'cuda_launch': 'CUDA 内核执行失败',
@@ -147,6 +148,7 @@ _NUMBERS = {
     # Selection and delivery cover the whole job; native counters cover just one render.
     'start_ms': C_MAX_SOURCE_SECONDS * 1000 - 1, 'duration_ms': C_MAX_SECONDS * 1000,
     'target_frames': C_MAX_SECONDS * 24, 'frames': 2895, 'gpu_free_mib': 1048576,
+    'gpu_utilization_pct': 100,
     'gpu_min_free_mib': 2**21, 'ram_min_available_mib': 2**26, 'commit_min_available_mib': 2**26,
     'resource_samples': 86400, 'native_line': 99999,
     'engine_elapsed_ms': 86400000, 'winerror': 0xFFFFFFFF, 'windows': 100, 'window_step': 4,

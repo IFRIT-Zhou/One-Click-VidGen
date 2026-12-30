@@ -22,7 +22,7 @@ _ID = re.compile('[a-f0-9]{32}')
 _STEP = re.compile(
     r'(?:第 ([1-9][0-9]?)/([1-9][0-9]?) 段 · )?'
     r'(?:准备生成|检查素材与原声|校验本机数字人组件与权重|等待本机显卡|确认显卡独占与节点状态|'
-    r'正在加载数字人模型与原声|正在分窗采样|分窗采样 · 已完成 [1-4]/4 步|正在放大至 [0-9]{2,4} × [0-9]{2,4}|'
+    r'复核本机显卡状态|正在加载数字人模型与原声|正在分窗采样|分窗采样 · 已完成 [1-4]/4 步|正在放大至 [0-9]{2,4} × [0-9]{2,4}|'
     r'高清细化 · 第 [0-9]{1,4}/[0-9]{1,4} 块|正在解码画面|合成原声并校验成片|正在生成|正在取消)'
 )
 _RESULTS = {'running': '运行中', 'completed': '已完成', 'failed': '生成失败', 'canceled': '已取消'}
@@ -260,6 +260,8 @@ def lines(data):
         result.append('引擎报告显存紧张，模型常驻层数降至 0 仍有压力')
     if 'gpu_free_mib' in fields:
         result.append(f"引擎启动前空闲显存 {fields['gpu_free_mib']} MiB")
+    if 'gpu_utilization_pct' in fields:
+        result.append(f"引擎启动前 GPU 利用率 {fields['gpu_utilization_pct']}%（仅供参考）")
     minima = [f"{name} {fields[key]} MiB" for name, key in (
         ('空闲显存', 'gpu_min_free_mib'), ('可用内存', 'ram_min_available_mib'),
         ('可用提交额度', 'commit_min_available_mib')) if key in fields]

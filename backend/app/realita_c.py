@@ -259,19 +259,23 @@ def _part_ranges(info):
 def _render(engine, weight, work, frames, node, cancelled, on_stage, check_desktop,
             *, size: media.Canvas = media.DEFAULT_CANVAS, seed: int = DEFAULT_SEED, on_diagnostic=None):
     # Repeat admission under both locks. Never trust a UI flag or a stale preflight.
+    usage = None
     if node is None:
         gpu = lab._gpu_preflight(c_trial=True)
         if not gpu['available']:
+            diagnostics.emit(on_diagnostic, engine_started=False, engine_error='desktop_preflight')
             raise ValueError(gpu['reason'])
         trial16 = gpu.get('trial16') is True
         low_vram = gpu.get('low_vram', trial16) is True
         free = gpu.get('free_mib')
+        usage = gpu.get('gpu_utilization_pct')
     else:
         free = lab._gpu_check(node)
         trial16 = low_vram = False
     command_line = command(engine, weight, frames, size=size, low_vram=low_vram, seed=seed)
     samples = ResourceSamples()
     diagnostics.emit(on_diagnostic, trial16=trial16, low_vram=low_vram, gpu_free_mib=free, frames=frames,
+                     gpu_utilization_pct=usage,
                      vram_budget=command_line[command_line.index('--vram-budget') + 1])
     # The raw log is private and temporary. Keep only structured facts after process exit.
     log = work / 'run.log'
@@ -289,6 +293,7 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
             raise
         try:
             diagnostics.emit(on_diagnostic, engine_started=True)
+            on_stage('正在加载数字人模型与原声', 7)
             deadline = started + PART_TIMEOUT
             next_check = next_log = 0
             observe = on_diagnostic is not None
@@ -422,7 +427,7 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
                             overall = 7 + (86 * (number - 1) + progress - 7) // count
                             on_stage(f'第 {number}/{count} 段 · {text}', overall)
 
-                    report('正在加载数字人模型与原声', 7)
+                    report('复核本机显卡状态', 7)
                     _render(engine, weight, work, part['frame_count'], node, cancelled, report, check_desktop,
                             size=size, seed=seed, on_diagnostic=on_diagnostic)
                     parts.append((work / 'raw.mp4', part))
