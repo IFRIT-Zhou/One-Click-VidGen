@@ -13,6 +13,95 @@ const rights = ref(false)
 const exclusive = ref(false)
 const check = ref(null)
 const device = ref(null)
+const trimEnabled = computed(() => Number.isSafeInteger(device.value?.max_duration_ms) && device.value.max_duration_ms > 0)
+const fileLimit = source => source.key === 'audio' && device.value?.max_audio_mib > 0 ? device.value.max_audio_mib : source.limit
+const trimStart = ref('0')
+const trimDuration = ref('')
+const audioLength = ref(0)
+const listening = ref(false)
+let player, previewTimer
+const toMs = text => /^\d+(\.\d{1,3})?$/.test(text) ? Math.round(Number(text) * 1000) : NaN
+const startMs = computed(() => toMs(trimStart.value))
+const durationMs = computed(() => trimDuration.value === '' ? null : toMs(trimDuration.value))
+const endMs = computed(() => durationMs.value === null ? audioLength.value : startMs.value + durationMs.value)
+const rangeError = computed(() => {
+  if (!trimEnabled.value) return ''
+  if (!Number.isSafeInteger(startMs.value) || startMs.value >= 86400000) return '起点需为 0 到 24 小时以内的秒数，最多三位小数。'
+  if (durationMs.value !== null && (!Number.isSafeInteger(durationMs.value) || durationMs.value <= 0))
+    return '时长需大于 0 秒，最多三位小数。留空即可用到结尾。'
+  if (audioLength.value && startMs.value >= audioLength.value) return '起点需在音频结束前。'
+  if (audioLength.value && endMs.value > audioLength.value) return '选段超出音频范围，请缩短时长或留空到结尾。'
+  if (endMs.value - startMs.value > device.value.max_duration_ms)
+    return '单次最多生成 ' + device.value.max_duration_ms / 60000 + ' 分钟，请缩短选段。'
+  return ''
+})
+const matchesRange = result => trimEnabled.value
+  ? result?.start_ms === startMs.value && result?.duration_ms === durationMs.value
+  : !Object.hasOwn(result, 'start_ms')
+const canAdvance = computed(() => !pending.value && !rangeError.value && durationMs.value && endMs.value < audioLength.value)
+const timestamp = ms => String(Math.floor(ms / 60000)).padStart(2, '0') + ':' +
+  String(Math.floor(ms / 1000) % 60).padStart(2, '0') + (ms % 1000 ? '.' + String(ms % 1000).padStart(3, '0') : '')
+function readDuration(audio) {
+  if (audio.getAttribute('src') !== files.value.audio?.url) return
+  player = audio
+  audioLength.value = Number.isFinite(audio.duration) ? Math.round(audio.duration * 1000) : 0
+}
+function stopPreview() {
+  clearTimeout(previewTimer)
+  if (listening.value) player?.pause()
+  listening.value = false
+}
+function previewTick() {
+  if (!listening.value) return
+  clearTimeout(previewTimer)
+  const remaining = endMs.value - player.currentTime * 1000
+  if (remaining <= 0 || player.ended) stopPreview()
+  else previewTimer = setTimeout(previewTick, Math.max(10, Math.min(250, remaining)))
+}
+async function listenRange() {
+  if (listening.value) return stopPreview()
+  if (!player || !audioLength.value || rangeError.value) return
+  const audio = player
+  try {
+    audio.currentTime = startMs.value / 1000
+    listening.value = true
+    await audio.play()
+    previewTick()
+  } catch {
+    if (player !== audio || !listening.value) return
+    stopPreview()
+    error.value = '浏览器无法试听这段音频，仍可用本机预检。'
+  }
+}
+function setRange(start, duration) {
+  if (pending.value) return
+  stopPreview()
+  trimStart.value = start
+  trimDuration.value = duration
+  resetPreview()
+}
+function nextRange() {
+  if (!canAdvance.value) return
+  setRange(String(endMs.value / 1000), endMs.value + durationMs.value > audioLength.value ? '' : trimDuration.value)
+}
+// Older servers forbid unknown request fields. Only offer controls they can honor.
+const presets = computed(() => device.value?.prompt_presets)
+const hasDirection = computed(() => ['follow', 'wide', 'close'].every(key =>
+  typeof presets.value?.[key] === 'string' && presets.value[key].length > 0) &&
+  Number.isSafeInteger(device.value?.max_seed) && Number.isSafeInteger(device.value?.default_seed))
+const systemPrompt = ref('')
+const seedLocked = ref(true)
+const seed = ref('')
+const validSeed = value => Number.isSafeInteger(value) && value > 0 && value <= device.value.max_seed
+const seedError = computed(() => hasDirection.value && seedLocked.value &&
+  (!/^[0-9]+$/.test(seed.value) || !validSeed(Number(seed.value))))
+const promptBody = text => text.replace(/<\s*Picture\s+1\s*>/gi, ' ').trim()
+const promptError = computed(() => hasDirection.value && !promptBody(systemPrompt.value) && !promptBody(prompt.value))
+function useSeed() {
+  if (pending.value || !hasDirection.value || !validSeed(selected.value?.seed)) return
+  seed.value = String(selected.value.seed)
+  seedLocked.value = true
+}
 // Older C engines expose only this fixed format and reject the size_id field.
 const legacySize = { ratio: '3:4', width: 1056, height: 1408, base_width: 576, base_height: 768 }
 // Keep the user's 4+2 settings when trying single-pass, but never share a preflight.
@@ -63,6 +152,7 @@ const labels = { running: '生成中', canceling: '正在取消', canceled: '已
 const isActive = job => job.status === 'running' || job.status === 'canceling'
 const active = computed(() => jobs.value.find(isActive))
 const selected = computed(() => jobs.value.find(job => job.id === selectedId.value))
+const selectedSeedLocked = computed(() => seedLocked.value && !seedError.value && Number(seed.value) === selected.value?.seed)
 const previewRatio = computed(() => {
   const source = selected.value?.width && selected.value.height ? selected.value : format.value
   return source.width / source.height
@@ -70,11 +160,12 @@ const previewRatio = computed(() => {
 const modelReady = computed(() => device.value?.profile === 'c' && device.value.ready === true)
 const ready = computed(() => modelReady.value && device.value.gpu?.available === true)
 const belowRecommended = computed(() => Number.isFinite(device.value?.gpu?.free_mib) && device.value.gpu.free_mib < 14336)
-const canCheck = computed(() => !pending.value && !sizeError.value && rights.value && !!files.value.image && !!files.value.audio)
+const canCheck = computed(() => !pending.value && !sizeError.value && !rangeError.value && rights.value && !!files.value.image && !!files.value.audio)
 const canReserve = computed(() => canCheck.value && ready.value && !needsRefresh.value &&
   !active.value && !device.value.busy && check.value?.can_generate === true && matchesSize(check.value) &&
-  check.value.duration > 0 && check.value.duration <= 60)
-const canGenerate = computed(() => canReserve.value && exclusive.value && prompt.value.length <= 500)
+  matchesRange(check.value) && check.value.duration > 0 && check.value.duration <= (trimEnabled.value ? device.value.max_duration_ms / 1000 : 60))
+const canGenerate = computed(() => canReserve.value && exclusive.value && prompt.value.length <= 500 &&
+  !seedError.value && !promptError.value && (!hasDirection.value || systemPrompt.value.length <= 1200))
 const progress = computed(() => {
   const value = active.value?.progress
   return Number.isFinite(value) ? Math.max(0, Math.min(100, Math.round(value))) : null
@@ -204,6 +295,11 @@ function choose(source, input) {
   const file = input.files?.[0]
   input.value = ''
   if (!file || pending.value) return
+  if (source.key === 'audio') {
+    setRange('0', '')
+    player = null
+    audioLength.value = 0
+  }
   const old = files.value[source.key]
   if (old) URL.revokeObjectURL(old.url)
   files.value[source.key] = null
@@ -212,8 +308,8 @@ function choose(source, input) {
   check.value = null
   error.value = ''
   if (!source.accept.split(',').some(suffix => file.name.toLowerCase().endsWith(suffix)) ||
-      !file.size || file.size > source.limit * 1024 ** 2) {
-    error.value = source.label + '格式或大小不符。请选择' + source.hint + '，不超过 ' + source.limit + ' MB。'
+      !file.size || file.size > fileLimit(source) * 1024 ** 2) {
+    error.value = source.label + '格式或大小不符。请选择' + source.hint + '，不超过 ' + fileLimit(source) + ' MB。'
     return
   }
   files.value[source.key] = { file, url: URL.createObjectURL(file), id: '' }
@@ -284,11 +380,17 @@ function refresh() {
       ? options.find(size => size.ratio === fallback.ratio && size.tier === '轻量') || fallback
       : fallback
     const preferred = options.find(size => size.id === hdSizeId.value) || initial
+    const hadDirection = hasDirection.value
     device.value = result
+    if (!hadDirection && hasDirection.value) {
+      systemPrompt.value = presets.value.follow
+      seed.value = String(result.default_seed)
+      seedLocked.value = true
+    }
     hdSizeId.value = preferred?.id || ''
     if (!singles.some(size => size.id === singleSizeId.value)) singleSizeId.value = ''
     if (!options.length || result.custom_output !== true) hdTarget.value = null
-    if (check.value && !matchesSize(check.value)) check.value = null
+    if (check.value && (!matchesSize(check.value) || !matchesRange(check.value))) check.value = null
     jobs.value = result.jobs
     selectedId.value = active.value?.id || selected.value?.id || (!files.value.image && jobs.value[0]?.id) || ''
     needsRefresh.value = false
@@ -300,6 +402,7 @@ function submit(path, extra = {}) {
     method: 'POST', signal: lifetime.signal, headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       image_id: files.value.image.id, audio_id: files.value.audio.id, confirm_rights: rights.value,
+      ...(trimEnabled.value && { start_ms: startMs.value, duration_ms: durationMs.value }),
       ...(format.value.id && { size_id: format.value.id }), ...extra,
     }),
   })
@@ -320,6 +423,7 @@ function preflight() {
     }
     const result = await submit('preflight')
     if (!matchesSize(result)) throw new Error('预检返回的尺寸与所选尺寸不符，请刷新设备后重新预检。')
+    if (!matchesRange(result)) throw new Error('预检返回的音频选段不符，请刷新设备后重新预检。')
     check.value = result
   })
 }
@@ -329,7 +433,13 @@ function generate() {
     exclusive.value = false
     if (!await ensureH3Terms() || lifetime.signal.aborted) return
     const description = prompt.value.trim()
-    const job = await submit('jobs', { exclusive_gpu: true, ...(description && { prompt: description }) })
+    const job = await submit('jobs', {
+      exclusive_gpu: true, ...(description && { prompt: description }),
+      ...(hasDirection.value && {
+        system_prompt: systemPrompt.value.trim(), seed_locked: seedLocked.value,
+        ...(seedLocked.value && { seed: Number(seed.value) }),
+      }),
+    })
     rememberJob(job)
     selectedId.value = job.id
   })
@@ -347,6 +457,7 @@ function cancel() {
 
 onMounted(refresh)
 onUnmounted(() => {
+  stopPreview()
   lifetime.abort()
   stopPolling()
   resetDiagnostics()
@@ -360,7 +471,7 @@ onUnmounted(() => {
       <div>
         <p class="eyebrow">REALITA · TELA</p>
         <h1 id="realita-title">数字人工作室</h1>
-        <p class="muted">让角色跟着原声说话或唱歌。最长 60 秒，仅在本机生成。</p>
+        <p class="muted">让角色跟着原声说话或唱歌。仅在本机生成。</p>
       </div>
       <button type="button" :disabled="!!pending" @click="refresh">
         {{ pending === 'status' ? '正在检查…' : '刷新设备与任务' }}
@@ -407,11 +518,46 @@ onUnmounted(() => {
             <span class="file-info">
               <strong>{{ source.label }}</strong>
               <span v-if="files[source.key]" class="filename" :title="files[source.key].file.name">{{ files[source.key].file.name }}</span>
-              <small v-else>{{ source.hint }} · ≤ {{ source.limit }} MB</small>
+              <small v-else>{{ source.hint }} · ≤ {{ fileLimit(source) }} MB</small>
             </span>
             <span class="pick-action">{{ files[source.key] ? '更换' : '选择' }}</span>
           </label>
-          <audio v-if="source.key === 'audio' && files.audio" controls preload="metadata" :src="files.audio.url" aria-label="试听所选音频" />
+          <audio v-if="source.key === 'audio' && files.audio" :key="files.audio.url" controls preload="metadata"
+            :src="files.audio.url" aria-label="试听所选音频" @loadedmetadata="readDuration($event.target)"
+            @durationchange="readDuration($event.target)" @timeupdate="previewTick"
+            @pause="player === $event.target && $event.target.paused && stopPreview()" />
+        </div>
+        <div v-if="trimEnabled && files.audio" class="audio-range" role="group" aria-label="音频选段">
+          <div class="range-row">
+            <strong>音频选段</strong>
+            <span v-if="audioLength" class="muted">原声 {{ timestamp(audioLength) }}</span>
+          </div>
+          <div class="size-fields dimension-fields">
+            <label>起始位置（秒）
+              <input id="realita-start" type="number" min="0" step="0.001" :value="trimStart" :disabled="!!pending"
+                @input="setRange($event.target.value, trimDuration)" />
+            </label>
+            <label>生成时长（秒）
+              <input id="realita-duration" type="number" min="0.001" step="0.001" placeholder="留空到结尾"
+                :max="device.max_duration_ms / 1000" :value="trimDuration" :disabled="!!pending"
+                @input="setRange(trimStart, $event.target.validity.badInput ? 'invalid' : $event.target.value)" />
+            </label>
+          </div>
+          <span v-if="rangeError" class="warning" role="alert">{{ rangeError }}</span>
+          <span v-else class="range-summary" aria-live="polite">
+            {{ timestamp(startMs) }} → {{ endMs ? timestamp(endMs) : '结尾' }}
+            <template v-if="endMs"> · {{ (endMs - startMs) / 1000 }} 秒</template>
+          </span>
+          <div class="range-row">
+            <button id="realita-listen" type="button" :disabled="!!pending || !!rangeError || !audioLength"
+              @click="listenRange">{{ listening ? '停止试听' : '试听选段' }}</button>
+            <button id="realita-next-range" type="button" :disabled="!canAdvance" @click="nextRange">下一段</button>
+            <button id="realita-full-audio" type="button" :disabled="!!pending" @click="setRange('0', '')">使用整段</button>
+          </div>
+          <small class="muted">选多长就生成多长，不改原文件。单次最多 {{ device.max_duration_ms / 60000 }} 分钟。时长增加可能增加显存消耗，建议先试 4 秒。</small>
+          <small v-if="!rangeError && endMs - startMs > 60000" class="warning">
+            长片耗时更久，也需要更多系统内存和磁盘空间。自动分段后合成一个视频，段与段之间人物姿势可能跳变。
+          </small>
         </div>
         <div v-if="singleSizes.length" class="render-mode" role="group" aria-label="生成模式">
           <button type="button" :aria-pressed="!singleMode" :disabled="!!pending" @click="changeMode(false)">高清 4+2</button>
@@ -462,7 +608,7 @@ onUnmounted(() => {
         </div>
         <small v-if="target">目标分辨率是成片尺寸。引擎会匹配生成尺寸，必要时缩放输出；放大不等于原生高清。</small>
         <small v-else-if="format.tier === '轻量'">轻量档会降低生成分辨率，减少显存占用。</small>
-        <p class="muted">点击预检后，图片和音频会存入本机素材库。请使用人声清晰的单轨音频，超过 60 秒需自行剪短。</p>
+        <p class="muted">预检会将图片和原音频存入本机素材库。请使用人声清晰的单轨音频。<template v-if="!trimEnabled">当前后端仅支持 60 秒以内的音频。</template></p>
         <label class="consent">
           <input type="checkbox" v-model="rights" :disabled="!!pending" @change="exclusive = false" />
           我有权使用这张角色图和这段音频制作数字人视频。
@@ -476,17 +622,48 @@ onUnmounted(() => {
             引擎生成 {{ check.native_width }} × {{ check.native_height }} →
           </span>
           <span>成片 {{ check.width }} × {{ check.height }} · 目标 {{ check.target_frames }} 帧</span>
-          <span v-if="check.duration > 60" class="warning">音频超过 60 秒，请先剪短后重新预检。</span>
+          <span v-if="trimEnabled && check.part_count > 1" class="warning">自动分 {{ check.part_count }} 段生成，合成一个视频。分段处动作可能不连续。</span>
+          <span v-if="!trimEnabled && check.duration > 60" class="warning">音频超过 60 秒，请先剪短后重新预检。</span>
           <span v-else-if="!check.can_generate" class="warning">预检未通过，当前素材不可生成。</span>
         </div>
         <div class="divider" />
+        <div v-if="hasDirection" class="direction">
+          <div class="row">
+            <label for="realita-system-prompt">系统提示词 <small>可直接修改</small></label>
+            <small>{{ systemPrompt.length }} / 1200</small>
+          </div>
+          <div class="actions framing" role="group" aria-label="镜头预设">
+            <button v-for="(label, key) in { follow: '跟随原图（默认）', wide: '固定全景', close: '原版特写' }"
+              :id="'realita-preset-' + key" :key="key" type="button" :disabled="!!pending"
+              :aria-pressed="systemPrompt === presets[key]" @click="systemPrompt = presets[key]">{{ label }}</button>
+          </div>
+          <textarea id="realita-system-prompt" v-model="systemPrompt" maxlength="1200" rows="5"
+            :disabled="!!pending" placeholder="可用中文描述镜头和人物。留空时只用下方的动作与表情。" />
+          <small>点选预设会替换上框内容。要拍全景，请用全身图，先在取景预览里确认头脚都在画面内。</small>
+        </div>
         <div class="direction">
           <div class="row">
             <label for="realita-prompt">动作与表情 <small>选填</small></label>
             <small>{{ prompt.length }} / 500</small>
           </div>
           <textarea id="realita-prompt" v-model="prompt" maxlength="500" rows="3" :disabled="!!pending"
-            placeholder="留空使用默认动作。例如：面向镜头，微笑着轻轻点头。" />
+            placeholder="例如：面向镜头，微笑着轻轻点头。" />
+          <small v-if="promptError" class="warning" role="alert">请至少填写系统提示词或动作与表情中的一项。</small>
+          <small v-else-if="hasDirection">两段文字按顺序直接送入 Tela，不经 AI 改写。图片标记 &lt;Picture 1&gt; 会自动添加。</small>
+        </div>
+        <div v-if="hasDirection" class="seed-control">
+          <div class="row">
+            <label class="consent">
+              <input id="realita-lock-seed" type="checkbox" v-model="seedLocked" :disabled="!!pending" />
+              锁定 Seed（随机种子）
+            </label>
+            <input v-if="seedLocked" id="realita-seed" v-model="seed" type="text" inputmode="numeric"
+              aria-label="Seed 值" :aria-invalid="seedError" :disabled="!!pending" />
+            <span v-else class="ok">每次生成时随机</span>
+          </div>
+          <small v-if="seedError" class="warning" role="alert">请输入 1 到 {{ device.max_seed }} 之间的整数。</small>
+          <small v-else-if="seedLocked">相同素材和参数下更便于复现。锁定 Seed 不等于固定镜头。</small>
+          <small v-else>每条视频使用一个新种子。喜欢某次效果，可在任务预览下方复用它的 Seed。</small>
         </div>
         <label class="consent">
           <input type="checkbox" v-model="exclusive" :disabled="!canReserve" />
@@ -538,6 +715,12 @@ onUnmounted(() => {
           </template>
           {{ dimensions(selected) }} · 24 fps
         </p>
+        <div v-if="hasDirection && validSeed(selected?.seed)" class="row recorded-seed">
+          <span>Seed：{{ selected.seed }} · {{ selected.seed_locked ? '锁定' : '随机' }}</span>
+          <button id="realita-use-seed" type="button" :disabled="!!pending || selectedSeedLocked" @click="useSeed">
+            {{ selectedSeedLocked ? '已锁定此 Seed' : '复用并锁定 Seed' }}
+          </button>
+        </div>
         <section v-if="hasDiagnostics" class="diagnostics" aria-label="任务日志与诊断">
           <div class="row">
             <strong>任务 {{ selected.id.slice(-8) }}</strong>
@@ -647,6 +830,11 @@ onUnmounted(() => {
 .filename { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pick-action { font-size: 13px; }
 .source audio { display: block; width: 100%; min-width: 0; margin-top: 10px; height: 38px; color-scheme: dark; }
+.audio-range { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
+.range-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.range-row .muted { margin-left: auto; }
+.range-summary { color: var(--mint); font-variant-numeric: tabular-nums; }
+.audio-range small { line-height: 1.6; }
 .render-mode { display: grid; grid-template-columns: 2fr 3fr; gap: 8px; }
 .render-mode small { grid-column: 1 / -1; }
 .realita .render-mode button { font-size: 14px; padding-inline: 6px; }
@@ -657,7 +845,7 @@ onUnmounted(() => {
 .dimension-fields small { grid-column: 1 / -1; }
 .size-fields label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; }
 .size-fields output { display: flex; align-items: center; min-height: 42px; color: var(--mint); font-size: 16px; }
-.size-fields select, .size-fields input[type=number] {
+.size-fields select, .size-fields input[type=number], #realita-seed {
   width: 100%; min-width: 0; min-height: 42px; padding: 8px;
   font-size: 14px; font-weight: 400; color: inherit;
   background-color: var(--inset); border: 1px solid var(--rule); border-radius: 9px;
@@ -671,6 +859,13 @@ onUnmounted(() => {
 .divider { height: 1px; background: var(--rule); margin: 5px 0; }
 .realita .direction label { display: flex; align-items: baseline; gap: 8px; font-size: 16px; font-weight: 600; }
 .direction small { font-weight: 400; }
+.framing { margin-top: 8px; }
+.realita .framing button, .realita .recorded-seed button { padding: 5px 10px; min-height: 32px; font-size: 13px; }
+.framing button[aria-pressed=true] { color: var(--mint); }
+.seed-control, .recorded-seed { font-size: 14px; }
+#realita-seed { width: 148px; min-height: 36px; font-variant-numeric: tabular-nums; }
+#realita-seed[aria-invalid=true] { border-color: var(--ocv-warning, #d6bc87); }
+.seed-control small, .direction > small { display: block; margin-top: 5px; }
 .realita .direction textarea {
   display: block; width: 100%; min-height: 80px; margin-top: 8px; padding: 12px;
   resize: vertical; font: inherit; line-height: 1.5; color: inherit;

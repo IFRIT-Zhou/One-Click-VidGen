@@ -58,7 +58,8 @@ class RealitaStudioTests(unittest.TestCase):
         self.assertFalse(studio.busy())
 
     def test_preflight_exposes_only_media_summary_and_c_limit(self):
-        for seconds, allowed in ((5, True), (5.1, True), (60, True), (60.1, False)):
+        for seconds, allowed in ((5, True), (5.1, True), (60, True), (60.1, True),
+                                 (300, True), (studio.realita_media.C_MAX_SECONDS + .01, False)):
             summary = dict(duration=seconds, width=1056, height=1408, target_frames=round(seconds * 24))
             self.run_lab.return_value = dict(summary, private_path='private')
             self.assertEqual(self.api.post('preflight', json=self.inputs).json(),
@@ -66,6 +67,96 @@ class RealitaStudioTests(unittest.TestCase):
             self.assertEqual(self.run_lab.call_args.args[0].size_id, 'portrait_hd')
             self.assertIsNone(self.run_lab.call_args.args[0].output)
         self.gpu.assert_not_called()
+
+    def test_selection_in_preflight_and_render_uses_identical_milliseconds(self):
+        status = self.api.get('status').json()
+        self.assertEqual(status['max_duration_ms'], 1800000)
+        self.assertGreaterEqual(status['max_audio_mib'], 100)
+        for start, length, seconds, parts in ((150000, 30000, 30, 1), (0, None, 300, 5)):
+            selection = dict(start_ms=start, duration_ms=length)
+            self.run_lab.side_effect = None
+            self.run_lab.return_value = dict(width=1056, height=1408, duration=seconds,
+                                             target_frames=seconds * 24, part_count=parts)
+            check = self.api.post('preflight', json=self.inputs | selection).json()
+            self.assertEqual((check['start_ms'], check['duration_ms'], check['part_count']), (start, length, parts))
+            self.assertTrue(check['can_generate'])
+            args = self.run_lab.call_args.args[0]
+            self.assertEqual((args.start_ms, args.duration_ms), (start, length))
+            self.trial.update(selection)
+            self.run_lab.side_effect = self.success
+            self.start_job()
+            self.wait_idle()
+            job = self.run_lab.call_args.args[0]
+            self.assertEqual((job.start_ms, job.duration_ms), (start, length))
+
+    def test_invalid_audio_ranges_rejected_before_gpu(self):
+        for key, values in (('start_ms', [-1, None, False, '0', 1.5, 86400000]),
+                            ('duration_ms', [0, -1, True, '30000', 1.5, 1800001])):
+            for value in values:
+                for path, body in (('preflight', self.inputs), ('jobs', self.trial)):
+                    self.assertEqual(self.api.post(path, json=body | {key: value}).status_code, 422)
+        self.run_lab.assert_not_called()
+        self.gpu.assert_not_called()
+
+    def test_prompt_controls_and_seed_replay_survive_restart_without_storing_prompts(self):
+        status = self.api.get('status').json()
+        self.assertEqual(set(status['prompt_presets']), {'follow', 'wide', 'close'})
+        self.assertEqual((status['default_seed'], status['max_seed']), (42, 4294967295))
+        self.run_lab.side_effect = self.success
+        self.trial.update(system_prompt='private framing', prompt='private motion', seed_locked=False)
+        with patch.object(studio.secrets, 'randbelow', side_effect=[0, 4294967294]) as draw:
+            for expected in (1, 4294967295):
+                url = self.start_job()
+                self.wait_idle()
+                args = self.run_lab.call_args.args[0]
+                self.assertEqual((args.seed, args.system_prompt, args.prompt),
+                                 (expected, 'private framing', 'private motion'))
+                current = self.api.get(url).json()
+                studio._RECENT.clear()
+                for item in (current, self.api.get(url).json(), self.api.get('status').json()['jobs'][0]):
+                    self.assertEqual(item['seed'], expected)
+                    self.assertIs(item['seed_locked'], False)
+                    self.assertNotIn('private', str(item))
+                with zipfile.ZipFile(io.BytesIO(self.api.get(url + '/diagnostics').content)) as bundle:
+                    self.assertIn(f'Seed：{expected}（随机）', bundle.read('任务日志.txt').decode())
+                    for name in bundle.namelist():
+                        self.assertNotIn(b'private', bundle.read(name))
+            self.trial.update(system_prompt='', seed_locked=True, seed=expected)
+            replay = self.start_job()
+            self.wait_idle()
+            self.assertEqual(draw.call_count, 2)
+            self.assertEqual(self.run_lab.call_args.args[0].system_prompt, '')
+            self.assertEqual(self.run_lab.call_args.args[0].seed, expected)
+            self.assertTrue(self.api.get(replay).json()['seed_locked'])
+
+    def test_legacy_requests_keep_original_framing_without_fabricating_history(self):
+        self.run_lab.side_effect = self.success
+        url = self.start_job()
+        self.wait_idle()
+        args = self.run_lab.call_args.args[0]
+        self.assertEqual(args.seed, 42)
+        self.assertEqual(args.system_prompt, studio.realita_c.PROMPT_PRESETS['close'])
+        self.assertTrue(self.api.get(url).json()['seed_locked'])
+        path = studio.OUTPUT_DIR / '7/diagnostics' / (url.split('/')[-1] + '.json')
+        data = json.loads(path.read_bytes())
+        del data['seed'], data['seed_locked']
+        studio._RECENT.clear()
+        for extra in ({}, {'seed': 0, 'seed_locked': True}, {'seed': 42, 'seed_locked': 'private'},
+                      {'seed': True, 'seed_locked': True}, {'seed': 4294967296, 'seed_locked': False}):
+            path.write_text(json.dumps(data | extra), encoding='utf8')
+            item = self.api.get(url).json()
+            self.assertEqual(item['status'], 'completed')
+            self.assertNotIn('seed', item)
+            self.assertNotIn('seed_locked', item)
+            self.assertNotIn('Seed', self.api.get(url + '/logs').text)
+
+    def test_invalid_controls_are_rejected_before_reserving_gpu(self):
+        for change in [*({'seed': n} for n in (0, -1, True, '42', 2.5, 4294967296, None)),
+                       {'seed_locked': 1}, {'system_prompt': 'x' * 1201}, {'system_prompt': 'a\x00b'},
+                       {'system_prompt': '  '}, {'system_prompt': '<Picture 1>', 'prompt': '  '}]:
+            self.assertEqual(self.api.post('jobs', json=self.trial | change).status_code, 422)
+        self.gpu.assert_not_called()
+        self.run_lab.assert_not_called()
 
     def test_advertised_sizes_reach_preflight_and_new_jobs(self):
         status = self.api.get('status').json()

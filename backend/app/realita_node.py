@@ -210,7 +210,9 @@ def main():
             phase = trusted(router.phase)
             require(router._reserved())
         signal.alarm(0)
-        deadline = time.monotonic() + 1890  # renderer limit plus handshake/cleanup margin
+        render_seconds = int(sys.argv[3])
+        require(1800 <= render_seconds <= 86400)
+        deadline = time.monotonic() + render_seconds + 90  # handshake/cleanup margin
         try:
             while True:
                 require(time.monotonic() < deadline and trusted(LOCK) == identity)
@@ -347,10 +349,11 @@ def _close(process):
 
 
 class _Gate:
-    def __init__(self, user, cancelled, mode='sleeping'):
+    def __init__(self, user, cancelled, mode='sleeping', render_seconds=1800):
         self.user = user
         self.cancelled = cancelled
         self.mode = mode
+        self.render_seconds = render_seconds
         self.stop = threading.Event()
         self.cloud_last = None
         self.marker = self.holder = None
@@ -370,7 +373,7 @@ class _Gate:
             raise NodeError(_DENIED)
         self.holder = _spawn([_system('wsl.exe'), '-d', 'RayWorker', '-u', 'root', '--exec',
                               '/usr/bin/python3', '-I', '-B', '-S', '-X', 'pycache_prefix=/dev/null',
-                              '-c', _HOLDER, str(self.marker.pid), self.mode])
+                              '-c', _HOLDER, str(self.marker.pid), self.mode, str(self.render_seconds)])
         threading.Thread(target=self._observe, daemon=True, name='realita-phase').start()
         deadline = time.monotonic() + 26
         while not self.first.wait(.15):
@@ -483,10 +486,12 @@ def _restored(client):
 
 
 @contextmanager
-def lease(user: int, job_id: str, cancelled=None):
+def lease(user: int, job_id: str, cancelled=None, *, render_seconds=1800):
     """Yield None only if no WSL is running; the caller still runs lab._gpu_check."""
     try:
         _cancel(cancelled)
+        if type(render_seconds) is not int or not 1800 <= render_seconds <= 86400:
+            raise NodeError(_DENIED)
         if not isinstance(job_id, str) or not re.fullmatch('[0-9a-f]{32}', job_id):
             raise NodeError(_DENIED)
         coordinated = _running()
@@ -505,7 +510,7 @@ def lease(user: int, job_id: str, cancelled=None):
         yield None
         return
 
-    gate = _Gate(user, cancelled, mode)
+    gate = _Gate(user, cancelled, mode, render_seconds)
     completed = False
     try:
         try:

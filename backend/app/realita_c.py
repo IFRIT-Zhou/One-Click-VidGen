@@ -18,6 +18,10 @@ from .realita_system_info import ResourceSamples
 ROOT = lab.ROOT
 BIN = ROOT / 'tools/ffmpeg/bin'
 TOKENIZER = 'assets/qwen2-tokenizer'
+# The portable engine's streaming grid is finite and its decoder retains
+# RGB frames for an entire invocation. Bound a single pass, not the user's job.
+PART_FRAMES = 60 * 24
+PART_TIMEOUT = 1800
 MODEL = 'diffusion_models/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors'
 CHECKPOINT = (20970387212, '98abf2489c2b8ec98592bf93378e885cdb255dfdb3d2b7dea45e70bdcb5bb8f7')
 # Each entry pins a complete pair. Never mix builds or reuse the ordinary Tela bin.
@@ -30,12 +34,44 @@ DUAL_BUILD = {
     'tela.dll': (89208320, 'e0eb77b41923fe5a0de75b07beece32dc07061b2a05460dac90f7fbb68b42117'),
 }
 ENGINE_PAIRS = {diagnostics.ENGINE_BUILD: BUILD, diagnostics.DUAL_ENGINE_BUILD: DUAL_BUILD}
-DEFAULT_PROMPT = (
-    '<Picture 1> A single continuous close-up. The same person faces the camera, with precise, '
+DEFAULT_SEED = 42
+MAX_SEED = 4294967295
+_PERFORMANCE = (
+    'The same person faces the camera, with precise, '
     'natural lip movements matching the original audio, expressive eyes, soft blinks and subtle '
     'head movements. Preserve the identity, hairstyle, clothing and background. Steady camera, '
     'clear facial details, unobstructed mouth, no subtitles or text.'
 )
+PROMPT_PRESETS = {
+    'follow': ('A single continuous shot. Keep the original framing, subject scale and camera distance '
+               'of the reference image throughout. No zoom or camera movement. ' + _PERFORMANCE),
+    'wide': ('A single continuous wide shot with a fixed camera. Keep the entire person visible from '
+             'head to toe throughout, with space above the head and below the feet. No zoom. ' + _PERFORMANCE),
+    'close': 'A single continuous close-up. ' + _PERFORMANCE,
+}
+# Old clients did not supply a system prompt; explicit empty text must not re-enable the close-up.
+DEFAULT_PROMPT = '<Picture 1> ' + PROMPT_PRESETS['close']
+
+
+def compose_prompt(system_prompt: str, prompt: str) -> str:
+    """The single uploaded reference owns the H3 marker, even for pasted H3 prompts."""
+    parts = []
+    for text in (system_prompt, prompt):
+        if not isinstance(text, str) or '\x00' in text:
+            raise ValueError('请检查数字人提示词。')
+        cleaned = re.sub(r'<\s*Picture\s+1\s*>', ' ', text, flags=re.IGNORECASE).strip()
+        if cleaned:
+            parts.append(cleaned)
+    if not parts:
+        raise ValueError('请填写系统提示词或动作描述。')
+    return '<Picture 1> ' + ' '.join(parts)
+
+
+def _checked_seed(seed: int) -> int:
+    # Tela interprets zero as random. The studio resolves randomness once per job.
+    if type(seed) is not int or not 1 <= seed <= MAX_SEED:
+        raise ValueError(f'数字人 Seed 必须是 1 到 {MAX_SEED} 之间的整数。')
+    return seed
 
 
 def components() -> tuple[Path, Path]:
@@ -101,9 +137,9 @@ def readiness(*, verify=False, cancelled=None):
 
 
 def command(engine: Path, weight: Path, frames: int, *, size: media.Canvas = media.DEFAULT_CANVAS,
-            low_vram: bool = False):
+            low_vram: bool = False, seed: int = DEFAULT_SEED):
     """Dedicated long-form recipe; do not change the short-shot limits or profiles."""
-    if type(frames) is not int or not 107 <= frames <= 1450 or (frames - 5) % 17:
+    if type(frames) is not int or not 107 <= frames <= media._plan_c(PART_FRAMES * 2000)[1] or (frames - 5) % 17:
         raise ValueError('数字人帧数计划不正确。')
     models = ROOT / 'models/tela'
     target = f'{size.native_width}x{size.native_height}'
@@ -122,7 +158,7 @@ def command(engine: Path, weight: Path, frames: int, *, size: media.Canvas = med
         '--knots', knots, '--shift', '5/3' if single else '12/3',
         '--cfg', '1', '--spark', 'on', '--spark-topk', '0.2', '--spark-warmup', '0.12',
         '--ref', f'ref.png:{target}', '--audio', 'voice.wav', '--size', f'{size.base_width}x{size.base_height}',
-        '--frames', str(frames), '--seed', '42',
+        '--frames', str(frames), '--seed', str(_checked_seed(seed)),
         *([] if single else ['--latent-upscaler', f'{Path(tela.UPSCALER).name}:4+2:size={target}']),
         '--crf', '19', '--preview', 'off',
         '--prompt', '@prompt.txt', '-o', 'raw.mp4', '--window-frames', '107', '--window-overlap', '22',
@@ -204,8 +240,24 @@ def _log(path):
     return path.read_text('utf8', errors='replace')
 
 
+def _part_ranges(info):
+    """Balance parts on 24 fps frame boundaries; only the last may be a partial frame."""
+    total = info['target_frames']
+    count = (total + PART_FRAMES - 1) // PART_FRAMES
+    if count == 1:
+        return [(0, info)]
+    parts = []
+    start = 0
+    for i in range(1, count + 1):
+        end = info['samples'] if i == count else (total * i // count) * 2000
+        target, padded = media._plan_c(end - start)
+        parts.append((start, dict(samples=end - start, target_frames=target, frame_count=padded)))
+        start = end
+    return parts
+
+
 def _render(engine, weight, work, frames, node, cancelled, on_stage, check_desktop,
-            *, size: media.Canvas = media.DEFAULT_CANVAS, on_diagnostic=None):
+            *, size: media.Canvas = media.DEFAULT_CANVAS, seed: int = DEFAULT_SEED, on_diagnostic=None):
     # Repeat admission under both locks. Never trust a UI flag or a stale preflight.
     if node is None:
         gpu = lab._gpu_preflight(c_trial=True)
@@ -217,7 +269,7 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
     else:
         free = lab._gpu_check(node)
         trial16 = low_vram = False
-    command_line = command(engine, weight, frames, size=size, low_vram=low_vram)
+    command_line = command(engine, weight, frames, size=size, low_vram=low_vram, seed=seed)
     samples = ResourceSamples()
     diagnostics.emit(on_diagnostic, trial16=trial16, low_vram=low_vram, gpu_free_mib=free, frames=frames,
                      vram_budget=command_line[command_line.index('--vram-budget') + 1])
@@ -237,7 +289,7 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
             raise
         try:
             diagnostics.emit(on_diagnostic, engine_started=True)
-            deadline = time.monotonic() + 1800
+            deadline = started + PART_TIMEOUT
             next_check = next_log = 0
             observe = on_diagnostic is not None
             while proc.poll() is None:
@@ -307,16 +359,24 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
             or run and not (args.exclusive_gpu and gpu_lease and node_lease and check_desktop and on_stage)):
         raise ValueError('请先确认素材授权和显卡使用条件。')
     size = media.canvas(getattr(args, 'size_id', media.DEFAULT_CANVAS.id))
+    if run:
+        seed = _checked_seed(getattr(args, 'seed', DEFAULT_SEED))
+        prompt = compose_prompt(getattr(args, 'system_prompt', PROMPT_PRESETS['close']), args.prompt)
     tools = dict(ffmpeg=BIN / 'ffmpeg.exe', ffprobe=BIN / 'ffprobe.exe')
     base = ROOT / 'runtime/temp'
     base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=base, prefix='realita_c_') as temp:
         folder = Path(temp)
-        info = media.prepare_c(args.image, args.audio, folder, size=size, **tools)
+        start_ms = getattr(args, 'start_ms', 0)
+        info = media.prepare_c(args.image, args.audio, folder, size=size, start_ms=start_ms,
+                               duration_ms=getattr(args, 'duration_ms', None), **tools)
+        ranges = _part_ranges(info)
+        count = len(ranges)
+        info['part_count'] = count
         if not run:
             return info
-        diagnostics.emit(on_diagnostic, duration_ms=round(info['duration'] * 1000),
-                         target_frames=info['target_frames'])
+        diagnostics.emit(on_diagnostic, start_ms=start_ms, duration_ms=round(info['duration'] * 1000),
+                         target_frames=info['target_frames'], part_count=count)
         lab._check_cancelled(cancelled)
         on_stage('校验本机数字人组件与权重', 3)
         reason = readiness(verify=True, cancelled=cancelled)
@@ -324,13 +384,12 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
         if reason:
             raise ValueError(reason)
         engine, weight = components()
-        if shutil.disk_usage(folder).free < 4 * 1024**3:
-            raise ValueError('数字人暂存空间不足，请至少保留 4 GiB 可用空间。')
-        prompt = DEFAULT_PROMPT + (' ' + args.prompt.strip() if args.prompt.strip() else '')
-        (folder / 'prompt.txt').write_text(prompt, encoding='utf8')
-        (folder / 'cache').mkdir()
+        required_gib = 3 + count
+        if shutil.disk_usage(folder).free < required_gib * 1024**3:
+            raise ValueError(f'数字人暂存空间不足，请至少保留 {required_gib} GiB 可用空间。')
         lab._check_cancelled(cancelled)
         on_stage('等待本机显卡', 5)
+        parts = []
         with gpu_lease(), lab._trial_lock(base):
             check_desktop()
             build = _engine_build(engine, True, cancelled)
@@ -338,11 +397,38 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
             if not build:
                 raise ValueError('数字人引擎校验失败，请检查本机组件。')
             on_stage('确认显卡独占与节点状态', 6)
-            with node_lease() as node:
-                check_desktop()
-                _render(engine, weight, folder, info['frame_count'], node, cancelled, on_stage, check_desktop,
-                        size=size, on_diagnostic=on_diagnostic)
+            budget = PART_TIMEOUT * count + 60 * (count - 1)
+            with node_lease(render_seconds=budget) as node:
+                for index, (offset, part) in enumerate(ranges, 1):
+                    lab._check_cancelled(cancelled)
+                    check_desktop()
+                    if node is not None:
+                        node.check_live()
+                    diagnostics.emit(on_diagnostic, part_index=index)
+                    work = folder
+                    if count > 1:
+                        work = folder / f'part-{index}'
+                        work.mkdir()
+                        shutil.copyfile(folder / 'ref.png', work / 'ref.png')
+                        media._condition(folder / 'master.wav', work / 'voice.wav', part['samples'],
+                                         part['frame_count'], start_sample=offset)
+                    (work / 'prompt.txt').write_text(prompt, encoding='utf8')
+                    (work / 'cache').mkdir()
+
+                    def report(text, progress, number=index):
+                        if count == 1:
+                            on_stage(text, progress)
+                        else:
+                            overall = 7 + (86 * (number - 1) + progress - 7) // count
+                            on_stage(f'第 {number}/{count} 段 · {text}', overall)
+
+                    report('正在加载数字人模型与原声', 7)
+                    _render(engine, weight, work, part['frame_count'], node, cancelled, report, check_desktop,
+                            size=size, seed=seed, on_diagnostic=on_diagnostic)
+                    parts.append((work / 'raw.mp4', part))
         lab._check_cancelled(cancelled)
         on_stage('合成原声并校验成片', 94)
-        result = media.finish(folder / 'raw.mp4', info, args.output, width=size.width, height=size.height, **tools)
+        finish = media.finish if count == 1 else media.finish_parts
+        result = finish(parts[0][0] if count == 1 else parts, info, args.output,
+                        width=size.width, height=size.height, **tools)
         return dict(generated=True, **result)

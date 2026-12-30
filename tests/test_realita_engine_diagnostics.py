@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from backend.app import realita_c as c, realita_engine_diagnostics as diag
+from backend.app import realita_c as c, realita_diagnostics as journal, realita_engine_diagnostics as diag
 
 
 class EngineDiagnosticsTests(unittest.TestCase):
@@ -18,11 +18,57 @@ class EngineDiagnosticsTests(unittest.TestCase):
             self.assertEqual(diag.safe_fields({'engine_build': label}), {'engine_build': label})
         self.assertEqual(diag.safe_fields({'engine_build': 'not-this-build', 'trial16': 1, 'engine_exit_code': True,
                                            'vram_budget': 'private', 'prompt': 'private', 'engine_error': [],
-                                           'duration_ms': 200000, 'frames': '123', 'chunks_total': 10}),
+                                           'duration_ms': 1800001, 'frames': '123', 'chunks_total': 10}),
                          {'chunks_total': 10})
         self.assertEqual(diag.error_label('private user data'), '')
         self.assertEqual(diag.stage_label(None), '')
         self.assertEqual(diag.safe_fields('private user data'), {})
+
+    def test_selection_and_render_counters_have_separate_bounds(self):
+        maximum = dict(start_ms=86399999, duration_ms=1800000, target_frames=43200,
+                       part_index=30, part_count=30, frames=2895, chunks=171, chunks_total=171)
+        self.assertEqual(diag.safe_fields(maximum), maximum)
+        self.assertEqual(diag.safe_fields({k: v + 1 for k, v in maximum.items()}), {})
+        self.assertEqual(diag.safe_fields(dict(start_ms=True, part_index=0, part_count=0,
+                                               duration_ms='private', target_frames=1.5)), {})
+        self.assertEqual(diag.safe_fields(dict(part_index=2, part_count=1)), {'part_count': 1})
+        facts = diag.summarize('context_window mode=auto windows=100\n'
+                               'window_step phase=joint step=4/4 windows=100\n'
+                               'native_chunk 170/171 path=private', 1)
+        self.assertEqual((facts['planned_windows'], facts['windows']), (100, 100))
+        self.assertEqual((facts['chunks'], facts['chunks_total']), (170, 171))
+        self.assertNotIn('private', repr(facts))
+        self.assertNotIn('chunks', diag.summarize('native_chunk 171/172', 1))
+
+    def test_segment_journal_reports_selection_and_current_render_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            key = 'a' * 32
+            log = journal.Journal(Path(temp), key, 'portrait_hd', seed=123, seed_locked=True)
+            log.update(metrics=dict(start_ms=150125, duration_ms=300000, target_frames=7200,
+                                    part_count=5, part_index=1, engine_exit_code=0, ledger_verified=True,
+                                    chunks=86, chunks_total=86, components_verified=True))
+            log.update(event=('第 1/5 段 · 高清细化 · 第 86/86 块', 20))
+            log.update(metrics=dict(part_index=2, engine_started=False, engine_error='launch',
+                                    prompt='private', audio='private.wav'))
+            stage = '第 2/5 段 · 正在加载数字人模型与原声'
+            log.update(event=(stage, 21))
+            for invalid in ('第 6/5 段 · 正在生成', '第 2/31 段 · 正在生成', '第 1/5 段 · private'):
+                log.update(event=(invalid, 22))
+            log.update(result=('failed', 'engine'))
+            self.assertTrue(log.persisted)
+            report = journal.restore(Path(temp), key)
+            summary = journal.summary(report)
+            self.assertEqual((summary['start_ms'], summary['part_index'], summary['part_count']), (150125, 2, 5))
+            self.assertEqual(summary['last_stage'], stage)
+            self.assertTrue(summary['seed_locked'])
+            self.assertEqual(report['engine']['target_frames'], 7200)
+            self.assertTrue(report['engine']['components_verified'])
+            self.assertFalse({'engine_exit_code', 'ledger_verified', 'chunks', 'chunks_total'} & report['engine'].keys())
+            text = '\n'.join(journal.lines(report))
+            self.assertIn('从 150.125 秒开始，时长 300.000 秒', text)
+            self.assertIn('第 2/5 段', text)
+            self.assertIn('第 1/5 段 · 高清细化', text)
+            self.assertNotIn('private', repr(report))
 
     def test_known_errors_and_unknown_exit_do_not_echo_text(self):
         for line, expected in [
@@ -32,6 +78,7 @@ class EngineDiagnosticsTests(unittest.TestCase):
             ('CUDA driver version is insufficient for CUDA runtime version', 'cuda_driver'),
             ('H3 history: insufficient pinned host memory', 'host_oom'),
             ('stream lab: incompatible execution plan', 'stream_plan'),
+            ('invalid H3 latent grid or prompt boundaries', 'stream_plan'),
             ('FP8 path unavailable', 'stream_attention'),
             ('cudaErrorMemoryAllocation', 'cuda_oom'), ('std::bad_alloc', 'host_oom'),
             ('out of memory', 'oom'), ('an illegal memory access was encountered', 'cuda_access'),
@@ -217,7 +264,7 @@ class EngineDiagnosticsTests(unittest.TestCase):
             args = Namespace(action='run', confirm_rights=True, exclusive_gpu=True, image=None, audio=None,
                              prompt='private prompt')
             with self.assertRaisesRegex(ValueError, '显卡架构') as caught:
-                c.run_checked(args, on_diagnostic=facts.update, gpu_lease=nullcontext, node_lease=nullcontext,
+                c.run_checked(args, on_diagnostic=facts.update, gpu_lease=nullcontext, node_lease=lambda **kw: nullcontext(),
                               on_stage=Mock(), check_desktop=Mock())
             self.assertFalse(list((Path(temp) / 'runtime/temp').iterdir()))
             self.assertNotIn('private', str(caught.exception) + repr(facts))

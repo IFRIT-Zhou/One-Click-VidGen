@@ -23,11 +23,20 @@ class FrameTests(unittest.TestCase):
 
     def test_c_window_floor_and_long_samples(self):
         for samples, expected in ((1, (1, 107)), (48001, (25, 107)), (214000, (107, 107)),
-                                  (214001, (108, 124)), (960000, (480, 481)), (2880000, (1440, 1450))):
+                                  (214001, (108, 124)), (960000, (480, 481)), (2880000, (1440, 1450)),
+                                  (2880001, (1441, 1450)), (300 * 48000, (7200, 7213)),
+                                  (media.C_MAX_SECONDS * 48000, (media.C_MAX_SECONDS * 24, media.C_MAX_FRAMES))):
             self.assertEqual(media._plan_c(samples), expected)
-        for samples in (0, -1, 2880001):
+        for samples in (0, -1, True, media.C_MAX_SECONDS * 48000 + 1):
             with self.assertRaises(ValueError):
                 media._plan_c(samples)
+
+    def test_c_rejects_invalid_selection_before_decoding(self):
+        for key, bad in (('start_ms', (-1, 1.5, False, media.C_MAX_SOURCE_SECONDS * 1000)),
+                         ('duration_ms', (-1, 0, 1.5, True, media.C_MAX_SECONDS * 1000 + 1))):
+            for value in bad:
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, '^原声'):
+                    media.prepare_c(None, None, None, ffmpeg=None, ffprobe=None, **{key: value})
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg and FFprobe')
@@ -156,6 +165,100 @@ class OriginalAudioTests(unittest.TestCase):
                     tail = frames * 2000 - n
                     self.assertEqual(voice.readframes(tail), bytes(4 * tail))
 
+    def test_c_five_minutes_and_exact_selected_stereo_content(self):
+        # Each stereo pair identifies its second in the original file.
+        with wave.open(str(self.wav), 'wb') as f:
+            f.setparams((2, 2, 48000, 0, 'NONE', 'NONE'))
+            for i in range(300):
+                f.writeframesraw(struct.pack('<hh', i, -i) * 48000)
+        before = media._digest(self.wav)
+        with self.assertRaisesRegex(ValueError, '超过 60 秒'):
+            media.prepare(self.png, self.wav, self.folder, **self.tools)
+        full = media.prepare_c(self.png, self.wav, self.folder, **self.tools)
+        self.assertEqual((full['duration'], full['target_frames'], full['frame_count']), (300, 7200, 7213))
+        selected = media.prepare_c(self.png, self.wav, self.root / 'middle', **self.tools,
+                                   start_ms=150000, duration_ms=30000)
+        self.assertEqual((selected['duration'], selected['samples'], selected['target_frames']), (30, 1440000, 720))
+        for key in ('audio', 'voice'):
+            with wave.open(selected[key]) as f:
+                for i in range(150, 180):
+                    self.assertEqual(f.readframes(48000), struct.pack('<hh', i, -i) * 48000)
+                pad = 0 if key == 'audio' else selected['frame_count'] * 2000 - selected['samples']
+                self.assertEqual(f.readframes(pad + 1), bytes(4 * pad))
+        tail = media.prepare_c(self.png, self.wav, self.root / 'tail', **self.tools, start_ms=299999)
+        self.assertEqual(tail['samples'], 48)
+        with wave.open(tail['audio']) as f:
+            self.assertEqual(f.readframes(49), struct.pack('<hh', 299, -299) * 48)
+        driver = self.root / 'segment.wav'
+        media._condition(Path(full['audio']), driver, 48000, 107, start_sample=153 * 48000)
+        with wave.open(str(driver)) as f:
+            self.assertEqual(f.readframes(48000), struct.pack('<hh', 153, -153) * 48000)
+            self.assertEqual(f.readframes(200000), bytes((107 * 2000 - 48000) * 4))
+        self.assertEqual(media._digest(self.wav), before)
+
+    def test_c_trim_after_resample_and_exact_end(self):
+        full = self.prepare_c(44100, 44100)
+        part = media.prepare_c(self.png, self.wav, self.root / 'part', **self.tools,
+                               start_ms=321, duration_ms=679)
+        self.assertEqual(part['samples'], 679 * 48)
+        with wave.open(full['audio']) as ref, wave.open(part['audio']) as cut:
+            ref.setpos(321 * 48)
+            self.assertEqual(cut.readframes(48000), ref.readframes(48000))
+
+    def test_c_rejects_past_eof_or_short_selection_without_publishing(self):
+        self.write_audio(48000)
+        for start, duration in ((999, 2), (1000, None), (1001, 1)):
+            with self.subTest(start=start), self.assertRaisesRegex(ValueError, '^原声.*结尾'):
+                media.prepare_c(self.png, self.wav, self.folder, **self.tools, start_ms=start, duration_ms=duration)
+            self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_c_delivers_long_selection_without_driver_padding(self):
+        self.write_audio(62 * 48000)
+        size = media.canvas('custom_512x512')
+        info = media.prepare_c(self.png, self.wav, self.folder, **self.tools, size=size, start_ms=1000)
+        subprocess.run([self.tools['ffmpeg'], '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                        'color=c=navy:s=512x512:r=24', '-frames:v', str(info['frame_count']), '-c:v', 'libx264',
+                        '-preset', 'ultrafast', '-threads', '2', self.raw], check=True, timeout=45)
+        result = media.finish(self.raw, info, self.target, width=512, height=512, **self.tools)
+        self.assertGreater(result['source_frames'], result['frame_count'])
+        self.assertEqual((result['frame_count'], result['audio_duration']), (61 * 24, 61))
+
+    def test_c_join_checks_each_source_and_drops_each_padded_tail(self):
+        self.write_audio(96001)
+        size = media.canvas('custom_256x256')
+        info = media.prepare_c(self.png, self.wav, self.folder, **self.tools, size=size)
+        first, last = self.root / 'first.mp4', self.root / '第二 片.mp4'
+        p = dict(samples=48000, target_frames=24, frame_count=107)
+        q = dict(samples=48001, target_frames=25, frame_count=107)
+
+        def deliver(parts):
+            return media.finish_parts(parts, info, self.target, width=256, height=256, **self.tools)
+
+        def encode(path, color, frames):
+            subprocess.run([self.tools['ffmpeg'], '-nostdin', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+                            f'color=c={color}:s=512x512:r=24', '-frames:v', str(frames), '-c:v', 'libx264',
+                            '-preset', 'ultrafast', '-threads', '2', path], check=True, timeout=45)
+
+        with self.assertRaisesRegex(ValueError, '分段计划'):
+            deliver([(first, p), (last, p)])
+        with self.assertRaisesRegex(ValueError, '分段帧数'):
+            deliver([(first, q), (last, p)])  # a partial frame is only legal at the end
+        parts = [(first, p), (last, q)]
+        encode(first, 'red', 107)
+        encode(last, 'blue', 106)
+        with self.assertRaisesRegex(ValueError, '视频损坏'):
+            deliver(parts)
+        self.assertFalse(self.target.exists())
+        encode(last, 'blue', 107)
+        result = deliver(parts)
+        self.assertEqual((result['frame_count'], result['source_frames']), (49, 214))
+        self.assertEqual(result['audio_duration'], 96001 / 48000)
+        rgb = subprocess.check_output([self.tools['ffmpeg'], '-v', 'error', '-i', self.target, '-map', '0:v:0',
+                                       '-vf', 'scale=2:2', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'], timeout=30)
+        self.assertEqual([rgb[i] > rgb[i+2] for i in range(0, len(rgb), 12)], [True] * 24 + [False] * 25)
+        with self.assertRaisesRegex(ValueError, '已存在'):
+            deliver(parts)
+
     def test_c_center_crop_after_orientation_and_flatten_transparency(self):
         # 2:1 source tagged to rotate clockwise becomes 1:2. Outer red strips
         # are then cropped, the transparent side should turn white, not black.
@@ -200,9 +303,11 @@ class OriginalAudioTests(unittest.TestCase):
                 self.assertEqual(result['audio_duration'], 48001 / 48000)
 
     def test_c_refuses_overrun_and_animated_sources(self):
-        for samples, rate in ((60 * 48000 + 1, 48000), (61 * 8000, 8000)):
-            with self.subTest(samples=samples), self.assertRaisesRegex(ValueError, '超过 60 秒'):
-                self.prepare_c(samples, rate)
+        # Exercise the real safety bound without generating half an hour of PCM.
+        with patch.object(media, 'C_MAX_SECONDS', 2):
+            for samples, rate in ((2 * 48000 + 1, 48000), (3 * 8000, 8000)):
+                with self.subTest(samples=samples), self.assertRaisesRegex(ValueError, '超过 2 秒'):
+                    self.prepare_c(samples, rate)
         src = Image.new('RGB', (80, 120), 'green')
         src.save(self.png, save_all=True, append_images=[Image.new('RGB', src.size, 'red')])
         with self.assertRaisesRegex(ValueError, '单张静态图片'):

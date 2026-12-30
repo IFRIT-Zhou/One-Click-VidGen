@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import re
+import secrets
 import threading
 import uuid
 from argparse import Namespace
@@ -30,6 +31,8 @@ class Inputs(BaseModel):
     audio_id: str = Field(pattern=r'^[a-f0-9]{10}_[a-zA-Z0-9_.-]{1,80}\.[a-z0-9]{2,5}$')
     confirm_rights: StrictBool
     size_id: str = realita_media.DEFAULT_CANVAS.id
+    start_ms: int = Field(default=0, strict=True, ge=0, lt=realita_media.C_MAX_SOURCE_SECONDS * 1000)
+    duration_ms: int | None = Field(default=None, strict=True, ge=1, le=realita_media.C_MAX_SECONDS * 1000)
 
     @field_validator('size_id')
     @classmethod
@@ -40,6 +43,11 @@ class Inputs(BaseModel):
 class Trial(Inputs):
     exclusive_gpu: StrictBool
     prompt: str = Field(default='', max_length=500, pattern=r'^[^\x00]*$')
+    # Legacy clients only supplied motion instructions. The new UI explicitly
+    # sends the visible framing prompt, including an intentional empty string.
+    system_prompt: str = Field(default=realita_c.PROMPT_PRESETS['close'], max_length=1200, pattern=r'^[^\x00]*$')
+    seed_locked: StrictBool = True
+    seed: int = Field(default=realita_c.DEFAULT_SEED, strict=True, ge=1, le=realita_c.MAX_SEED)
 
 
 def _user(request: Request) -> int:
@@ -67,10 +75,16 @@ def _args(user: int, data: Inputs, output: Path | None = None) -> Namespace:
                 raise HTTPException(422, '请从本机素材库选择有效的图片与音频。')
     except OSError:
         raise HTTPException(422, '无法读取素材。') from None
-    return Namespace(action='run' if output else 'prepare', image=image, audio=audio,
+    args = Namespace(action='run' if output else 'prepare', image=image, audio=audio,
                      output=output, confirm_rights=data.confirm_rights, size_id=data.size_id,
+                     start_ms=data.start_ms, duration_ms=data.duration_ms,
                      exclusive_gpu=isinstance(data, Trial) and data.exclusive_gpu,
                      prompt=data.prompt if isinstance(data, Trial) else '')
+    if isinstance(data, Trial):
+        args.system_prompt = data.system_prompt
+        # Resolve once per job, never per window. Tela treats zero as a new random seed.
+        args.seed = data.seed if data.seed_locked else 1 + secrets.randbelow(realita_c.MAX_SEED)
+    return args
 
 
 @router.post('/preflight')
@@ -89,7 +103,9 @@ def preflight(data: Inputs, user: int = Depends(_user)):
         k: info[k] for k in ('native_width', 'native_height') if k in info
     } | {
         'size_id': data.size_id,
-        'can_generate': 0 < info['duration'] <= 60,
+        'can_generate': 0 < info['duration'] <= realita_media.C_MAX_SECONDS,
+        **({'start_ms': data.start_ms, 'duration_ms': data.duration_ms, 'part_count': info['part_count']}
+           if {'start_ms', 'duration_ms'} & data.model_fields_set else {}),
     }
 
 
@@ -141,6 +157,10 @@ def status(user: int = Depends(_user)):
             for path in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:diagnostics.LIMIT-len(jobs)]:
                 jobs.append(dict(id=path.stem, status='completed', stage='已完成'))
         return dict(profile='c', ready=not reason, reason=reason, gpu=gpu, jobs=jobs, busy=busy(),
+                    max_duration_ms=realita_media.C_MAX_SECONDS * 1000,
+                    max_audio_mib=min(realita_media.C_AUDIO_MIB, editor.editor_upload_limit('audio') // 1024**2),
+                    prompt_presets=realita_c.PROMPT_PRESETS, default_seed=realita_c.DEFAULT_SEED,
+                    max_seed=realita_c.MAX_SEED,
                     custom_output=True, sizes=[item.public() for item in realita_media.CANVASES.values()],
                     single_sizes=[item.public() for item in realita_media.SINGLE_CANVASES.values()],
                     default_size_id=realita_media.DEFAULT_CANVAS.id)
@@ -181,6 +201,9 @@ def _execute(record: dict, args: Namespace, cancel: threading.Event, target: Pat
 
     def collect(**fields):
         with _LOCK:
+            for key in ('part_count', 'part_index'):
+                if key in fields:
+                    record[key] = fields[key]
             journal.update(metrics=fields)
 
     def lease():
@@ -198,7 +221,8 @@ def _execute(record: dict, args: Namespace, cancel: threading.Event, target: Pat
         info = realita_c.run_checked(
             args, cancelled=cancel.is_set, on_stage=stage, gpu_lease=lease, check_desktop=_desktop_idle,
             on_diagnostic=collect,
-            node_lease=lambda: realita_node.lease(user, record['id'], cancel.is_set))
+            node_lease=lambda render_seconds: realita_node.lease(user, record['id'], cancel.is_set,
+                                                                 render_seconds=render_seconds))
         if info.get('generated') is True and args.output.is_file() and not args.output.is_symlink():
             result = dict(duration=info['duration'], progress=100)
     except TimeoutError:
@@ -247,6 +271,10 @@ def _execute(record: dict, args: Namespace, cancel: threading.Event, target: Pat
 def submit(data: Trial, user: int = Depends(_user)):
     if not data.confirm_rights or not data.exclusive_gpu:
         raise HTTPException(422, '请确认素材授权和显卡独占窗口。')
+    try:
+        realita_c.compose_prompt(data.system_prompt, data.prompt)
+    except ValueError:
+        raise HTTPException(422, '请填写系统提示词或动作与表情。') from None
     if busy():
         raise HTTPException(409, '已有数字人任务在运行。')
     h3_terms.require(user)
@@ -260,8 +288,10 @@ def submit(data: Trial, user: int = Depends(_user)):
     target = _clip(user, key)
     args = _args(user, data, target.with_suffix('.pending.mp4'))
     size = realita_media.canvas(data.size_id)
-    journal = diagnostics.Journal(target.parent, key, size.id)
+    journal = diagnostics.Journal(target.parent, key, size.id, seed=args.seed, seed_locked=data.seed_locked)
     record = dict(id=key, status='running', stage='准备生成',
+                  seed=args.seed, seed_locked=data.seed_locked,
+                  start_ms=data.start_ms,
                   diagnostics_available=True, created_at=journal.data['created_at'],
                   native_width=size.native_width, native_height=size.native_height,
                   size_id=size.id, width=size.width, height=size.height)

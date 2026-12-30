@@ -3,6 +3,9 @@ import hashlib
 import os
 import tempfile
 import unittest
+import wave
+from argparse import Namespace
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -146,6 +149,107 @@ class DesktopTrialTests(unittest.TestCase):
 
 
 class RealitaCTests(unittest.TestCase):
+    def test_parts_balance_up_to_thirty_minutes_without_losing_a_sample(self):
+        for samples in (1, 2880000, 2880001, 300 * 48000, 1800 * 48000):
+            total, padded = c.media._plan_c(samples)
+            ranges = c._part_ranges(dict(samples=samples, target_frames=total, frame_count=padded))
+            self.assertEqual(len(ranges), (samples + 2879999) // 2880000)
+            self.assertEqual(sum(p['target_frames'] for _, p in ranges), total)
+            pos = 0
+            for offset, part in ranges:
+                self.assertEqual(offset, pos)
+                self.assertEqual(offset % 2000, 0)
+                self.assertLessEqual(part['frame_count'], 1450)
+                pos += part['samples']
+            self.assertEqual(pos, samples)
+
+    def test_five_minute_audio_one_job_five_serial_runs_and_one_original_master(self):
+        args = Namespace(action='run', confirm_rights=True, exclusive_gpu=True, image=None, audio=None,
+                         output=None, prompt='test', seed=123, start_ms=150000, duration_ms=300000)
+        def prepare(image, audio, folder, **kwargs):
+            self.assertEqual((kwargs['start_ms'], kwargs['duration_ms']), (150000, 300000))
+            (folder / 'ref.png').touch()
+            with wave.open(str(folder / 'master.wav'), 'wb') as out:
+                out.setparams((2, 2, 48000, 0, 'NONE', ''))
+                for i in range(1, 6):
+                    out.writeframesraw(bytes([i]) * (48000 * 4 * 60))
+            return dict(samples=300 * 48000, duration=300, target_frames=7200, frame_count=7213)
+        runs = []
+        def render(engine, weight, work, frames, node, cancelled, report, desktop, **kwargs):
+            self.assertEqual((frames, kwargs['seed']), (1450, 123))
+            with wave.open(str(work / 'voice.wav'), 'rb') as voice:
+                runs.append(voice.readframes(1)[0])
+                voice.setpos(2880000)
+                self.assertEqual(voice.readframes(1), bytes(4))
+            report('正在解码画面', 87)
+        lease = Mock(return_value=nullcontext())
+        progress = Mock()
+        with tempfile.TemporaryDirectory() as temp, patch.object(c, 'ROOT', Path(temp)), \
+                patch.object(c.media, 'prepare_c', side_effect=prepare), \
+                patch.object(c, 'readiness', return_value=''), patch.object(c, '_engine_build', return_value='ok'), \
+                patch.object(c.shutil, 'disk_usage', return_value=Namespace(free=10*1024**3)), \
+                patch.object(c.lab, '_trial_lock', return_value=nullcontext()), \
+                patch.object(c, '_render', side_effect=render), \
+                patch.object(c.media, 'finish_parts', return_value=dict(duration=300)) as finish:
+            result = c.run_checked(args, gpu_lease=nullcontext, node_lease=lease, on_stage=progress, check_desktop=Mock())
+        self.assertEqual(runs, [1, 2, 3, 4, 5])
+        lease.assert_called_once_with(render_seconds=9240)
+        self.assertEqual(result['duration'], 300)
+        self.assertEqual(len(finish.call_args.args[0]), 5)
+        values = [call.args[1] for call in progress.call_args_list]
+        self.assertEqual(values, sorted(values))
+
+    def test_single_reference_marker_and_explicit_prompt_override(self):
+        self.assertEqual(c.compose_prompt(c.PROMPT_PRESETS['close'], ''), c.DEFAULT_PROMPT)
+        self.assertTrue(c.DEFAULT_PROMPT.startswith('<Picture 1> A single continuous close-up.'))
+        for key in ('follow', 'wide', 'close'):
+            text = c.PROMPT_PRESETS[key]
+            self.assertNotIn('<Picture', text)
+            self.assertIn('lip movements', text)
+            if key != 'close':
+                self.assertNotIn('close-up', text)
+        self.assertEqual(c.compose_prompt('<Picture 1> 全身固定机位', ' <picture  1> 微笑 '),
+                         '<Picture 1> 全身固定机位 微笑')
+        self.assertEqual(c.compose_prompt('', '  保持全景  '), '<Picture 1> 保持全景')
+        for system, prompt in (('', ' \n'), ('<Picture 1>', '<Picture 1>'), ('\0', 'ok'), ('ok', None)):
+            with self.assertRaisesRegex(ValueError, '^请'):
+                c.compose_prompt(system, prompt)
+
+    def test_seed_must_be_an_explicit_positive_integer(self):
+        for seed in (0, -1, 4294967296, True, 1.0, '42', None):
+            with self.subTest(seed=seed), self.assertRaisesRegex(ValueError, 'Seed'):
+                c.command(*c.components(), 107, seed=seed)
+
+    def test_submitted_seed_and_private_prompt_reach_both_engine_profiles(self):
+        def intercept(command, *, cwd, **kwargs):
+            self.assertEqual(command.count('--seed'), 1)
+            self.assertEqual(command[command.index('--seed') + 1], str(expected_seed))
+            self.assertEqual(command[command.index('--prompt') + 1], '@prompt.txt')
+            self.assertNotIn('微笑', repr(command))
+            self.assertEqual((cwd / 'prompt.txt').read_text(encoding='utf8'), expected_prompt)
+            raise InterruptedError  # Stop at the subprocess boundary.
+
+        for fields, expected_seed, expected_prompt in (
+            ({}, 42, c.DEFAULT_PROMPT + ' 微笑'),
+            ({'system_prompt': '固定全景', 'seed': 1}, 1, '<Picture 1> 固定全景 微笑'),
+            ({'system_prompt': '', 'size_id': 'portrait_single', 'seed': c.MAX_SEED}, c.MAX_SEED, '<Picture 1> 微笑'),
+        ):
+            args = Namespace(action='run', confirm_rights=True, exclusive_gpu=True, image=None, audio=None,
+                             prompt='微笑', **fields)
+            with self.subTest(fields=fields), tempfile.TemporaryDirectory() as temp, \
+                    patch.object(c, 'ROOT', Path(temp)), patch.object(c, 'readiness', return_value=''), \
+                    patch.object(c, '_engine_build', return_value=c.diagnostics.ENGINE_BUILD), \
+                    patch.object(c.shutil, 'disk_usage', return_value=Namespace(free=5*1024**3)), \
+                    patch.object(c.media, 'prepare_c', return_value=dict(frame_count=107, target_frames=96, duration=4)), \
+                    patch.object(c.lab, '_trial_lock', return_value=nullcontext()), patch.object(c, '_env', return_value={}), \
+                    patch.object(c.lab, '_gpu_preflight', return_value=dict(available=True, free_mib=15000)), \
+                    patch.object(c.subprocess, 'Popen', side_effect=intercept) as launch:
+                with self.assertRaises(InterruptedError):
+                    c.run_checked(args, gpu_lease=nullcontext, node_lease=lambda **kw: nullcontext(),
+                                  on_stage=Mock(), check_desktop=Mock())
+                launch.assert_called_once()
+                self.assertFalse(launch.call_args.kwargs['cwd'].exists())
+
     def test_portable_engine_uses_shared_tokenizer_for_both_recipes(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(c, 'ROOT', Path(tmp).resolve() / '数字人 OCV'):
             (c.ROOT / 'runtime/realita/bin').mkdir(parents=True)

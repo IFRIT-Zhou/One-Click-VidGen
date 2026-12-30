@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import re
 
+from .realita_media import C_MAX_SECONDS, C_MAX_SOURCE_SECONDS
+
 # Expected build, not proof of the installed files. engine_verified records the hash check.
 ENGINE_BUILD = 'Tela-C-SM89:35c7edff4339:bc5ac8e8be32'
 DUAL_ENGINE_BUILD = 'Tela-C-SM89+SM120:c95c9dc2d86b:e0eb77b41923'
+MAX_PARTS = 30
 _STAGES = {
     'launch': '启动引擎',
     'model': '解析模型配置',
@@ -86,7 +89,8 @@ _SIGNATURES = (
     ('cuda_libraries', r'\b(?:CUBLAS|CUDNN)_STATUS_(?:ALLOC_FAILED|EXECUTION_FAILED|NOT_SUPPORTED|INTERNAL_ERROR)'),
     ('stream_attention', r'FP8 path unavailable|stream lab: missed attention dispatch|H3 history: invalid attention workspace'),
     ('stream_plan', r'stream lab: (?:incompatible execution plan|unexpected prefix lengths|chunk exceeds capacity)|'
-                    r'H3 history exceeds bridge context|stream (?:reference size|grid) mismatch'),
+                    r'H3 history exceeds bridge context|stream (?:reference size|grid) mismatch|'
+                    r'invalid H3 latent grid or prompt boundaries'),
     ('disk_full', r'no space left on device|not enough space on the disk'),
     ('cuda_runtime', r'\bCUDA_ERROR_[A-Z_]+\b|\bcudaError[A-Z][a-zA-Z]+\b|\bCUDA error:\s*invalid argument|'
                      r'device kernel image is invalid|the provided PTX was invalid'),
@@ -140,11 +144,13 @@ _LOCATION = re.compile(r'(?:^|[\\/])([a-z0-9_]{1,32}\.(?:cpp|cu)):([1-9][0-9]{0,
 _FLAGS = ('components_verified', 'engine_verified', 'engine_started', 'engine_killed',
           'trial16', 'low_vram', 'ledger_verified', 'log_readable', 'log_empty', 'has_tela_error', 'dit_tight_vram')
 _NUMBERS = {
-    'frames': 1450, 'target_frames': 1440, 'duration_ms': 60000, 'gpu_free_mib': 1048576,
+    # Selection and delivery cover the whole job; native counters cover just one render.
+    'start_ms': C_MAX_SOURCE_SECONDS * 1000 - 1, 'duration_ms': C_MAX_SECONDS * 1000,
+    'target_frames': C_MAX_SECONDS * 24, 'frames': 2895, 'gpu_free_mib': 1048576,
     'gpu_min_free_mib': 2**21, 'ram_min_available_mib': 2**26, 'commit_min_available_mib': 2**26,
     'resource_samples': 86400, 'native_line': 99999,
     'engine_elapsed_ms': 86400000, 'winerror': 0xFFFFFFFF, 'windows': 100, 'window_step': 4,
-    'chunks': 100, 'chunks_total': 100, 'oom_free_mib': 1048576, 'oom_total_mib': 1048576,
+    'chunks': 171, 'chunks_total': 171, 'oom_free_mib': 1048576, 'oom_total_mib': 1048576,
     'cublas_status': 999, 'alloc_winerror': 0xFFFFFFFF, 'alloc_request_mib': 16777216, 'avail_commit_mib': 16777216,
     'dit_budget_mib': 1048576, 'dit_resident': 256, 'dit_blocks': 256, 'planned_windows': 100,
 }
@@ -161,6 +167,12 @@ def safe_fields(mapping):
         value = mapping.get(k)
         if type(value) is int and 0 <= value <= limit:
             facts[k] = value
+    count, index = mapping.get('part_count'), mapping.get('part_index')
+    if type(count) is int and 1 <= count <= MAX_PARTS:
+        facts['part_count'] = count
+    # The renderer may emit the index separately, after the full selection.
+    if type(index) is int and 1 <= index <= facts.get('part_count', MAX_PARTS):
+        facts['part_index'] = index
     code = mapping.get('engine_exit_code')
     if type(code) is int and -(1 << 31) <= code <= 0xFFFFFFFF:
         facts['engine_exit_code'] = code
@@ -201,7 +213,7 @@ def _pre_sampling(lines, facts):
             facts['engine_stage'] = 'audio'
         elif line.startswith('context_window mode='):
             facts['engine_stage'] = 'window_plan'
-            windows = re.search(r'\bwindows=([1-9][0-9]?)\b', line)
+            windows = re.search(r'\bwindows=([1-9][0-9]{0,2})\b', line)
             if windows:
                 facts['planned_windows'] = int(windows[1])
         elif line.startswith('dit_stream warning: tight VRAM even at resident=0'):
@@ -265,7 +277,7 @@ def summarize(trace, code, *, killed=False):
     facts = dict(engine_exit_code=code, engine_killed=killed, engine_stage='launch')
     lines = trace.splitlines()
     _pre_sampling(lines, facts)
-    steps = re.findall(r'^window_step phase=joint step=([1-4])/4 windows=([1-9][0-9]?)\b', trace, re.M)
+    steps = re.findall(r'^window_step phase=joint step=([1-4])/4 windows=([1-9][0-9]{0,2})\b', trace, re.M)
     if steps:
         step, windows = steps[-1]
         facts.update(engine_stage='sampling', window_step=int(step), windows=int(windows))
@@ -273,10 +285,10 @@ def summarize(trace, code, *, killed=False):
         facts.update(engine_stage='upscale')
     if re.search(r'^native_handoff low_windows=', trace, re.M):
         facts.update(engine_stage='handoff')
-    chunks = re.findall(r'^native_chunk ([0-9]{1,2})/([0-9]{1,2})\b', trace, re.M)
+    chunks = re.findall(r'^native_chunk ([1-9][0-9]{0,2})/([1-9][0-9]{0,2})\b', trace, re.M)
     if chunks:
         i, total = map(int, chunks[-1])
-        if 1 <= i <= total:
+        if i <= total <= _NUMBERS['chunks_total']:
             facts.update(engine_stage='stream', chunks=i, chunks_total=total)
     if re.search(r'^(?:native_stream mode=|decode video_vae:)', trace, re.M):
         facts.update(engine_stage='decode')

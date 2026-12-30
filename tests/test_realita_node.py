@@ -121,6 +121,14 @@ class LeaseTests(unittest.TestCase):
             self.fail()
         self.boot.assert_not_called()
 
+    def test_long_render_window_preserves_release_and_rejects_invalid_budgets(self):
+        for deadline in (1799, True, 86401, '9000'):
+            with self.assertRaises(node.NodeError), node.lease(1, JOB, render_seconds=deadline):
+                self.fail('invalid budget admitted')
+        with node.lease(1, JOB, render_seconds=9240) as gate:
+            self.assertEqual(gate.render_seconds, 9240)
+        self.assertEqual(self.events[-1], 'available')
+
     def test_order_and_verified_restore(self):
         with self.lease() as gate:
             gate.check_live()

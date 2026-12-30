@@ -13,15 +13,17 @@ from datetime import datetime
 from pathlib import Path
 
 from . import realita_engine_diagnostics as engine, realita_system_info as system
+from .realita_c import MAX_SEED
 from .realita_media import canvas
 
 LIMIT = 20
 _MAX_BYTES = 48 * 1024
 _ID = re.compile('[a-f0-9]{32}')
 _STEP = re.compile(
-    r'准备生成|检查素材与原声|校验本机数字人组件与权重|等待本机显卡|确认显卡独占与节点状态|'
+    r'(?:第 ([1-9][0-9]?)/([1-9][0-9]?) 段 · )?'
+    r'(?:准备生成|检查素材与原声|校验本机数字人组件与权重|等待本机显卡|确认显卡独占与节点状态|'
     r'正在加载数字人模型与原声|正在分窗采样|分窗采样 · 已完成 [1-4]/4 步|正在放大至 [0-9]{2,4} × [0-9]{2,4}|'
-    r'高清细化 · 第 [0-9]{1,4}/[0-9]{1,4} 块|正在解码画面|合成原声并校验成片|正在生成|正在取消'
+    r'高清细化 · 第 [0-9]{1,4}/[0-9]{1,4} 块|正在解码画面|合成原声并校验成片|正在生成|正在取消)'
 )
 _RESULTS = {'running': '运行中', 'completed': '已完成', 'failed': '生成失败', 'canceled': '已取消'}
 _REASONS = {
@@ -76,6 +78,11 @@ def _bounded(value, maximum):
     return type(value) is int and 0 <= value <= maximum
 
 
+def _valid_step(text):
+    match = _STEP.fullmatch(text) if isinstance(text, str) else None
+    return bool(match and (not match[1] or int(match[1]) <= int(match[2]) <= engine.MAX_PARTS))
+
+
 def _validated(data, key):
     # Validate again on disk reads. Whitelist typed data only; no arbitrary log text.
     if (not isinstance(data, dict) or data.get('schema') != 1 or data.get('id') != key
@@ -90,16 +97,20 @@ def _validated(data, key):
         if not isinstance(event, list) or len(event) != 3:
             continue
         ms, progress, text = event
-        if (_bounded(ms, 86400000) and _bounded(progress, 100)
-                and isinstance(text, str) and _STEP.fullmatch(text)):
+        if _bounded(ms, 86400000) and _bounded(progress, 100) and _valid_step(text):
             events.append([ms, progress, text])
     size = canvas(data['size_id'])
-    return dict(schema=1, id=key, created_at=created, size_id=size.id,
-                width=size.width, height=size.height, status=data['status'],
-                native_width=size.native_width, native_height=size.native_height,
-                events=events, elapsed_ms=data['elapsed_ms'] if _bounded(data.get('elapsed_ms'), 86400000) else 0,
-                reason=data['reason'] if data.get('reason') in _REASONS else '',
-                system=system.safe_fields(data.get('system', {})), engine=engine.safe_fields(data.get('engine', {})))
+    report = dict(schema=1, id=key, created_at=created, size_id=size.id,
+                  width=size.width, height=size.height, status=data['status'],
+                  native_width=size.native_width, native_height=size.native_height,
+                  events=events, elapsed_ms=data['elapsed_ms'] if _bounded(data.get('elapsed_ms'), 86400000) else 0,
+                  reason=data['reason'] if data.get('reason') in _REASONS else '',
+                  system=system.safe_fields(data.get('system', {})), engine=engine.safe_fields(data.get('engine', {})))
+    # Older tasks have no recorded seed. Do not infer one from current defaults.
+    if (_bounded(data.get('seed'), MAX_SEED) and data['seed'] > 0
+            and type(data.get('seed_locked')) is bool):
+        report.update(seed=data['seed'], seed_locked=data['seed_locked'])
+    return report
 
 
 def restore(home, key):
@@ -129,10 +140,11 @@ def restore(home, key):
 
 
 class Journal:
-    def __init__(self, home, key, size_id):
+    def __init__(self, home, key, size_id, *, seed=None, seed_locked=None):
         self.home = home
         self.start = time.monotonic()
         self.data = dict(schema=1, id=key, size_id=size_id, status='running',
+                         seed=seed, seed_locked=seed_locked,
                          created_at=datetime.now().astimezone().isoformat(timespec='seconds'),
                          engine={}, system={}, events=[[0, 0, '准备生成']], elapsed_ms=0, reason='')
         self.persisted = False
@@ -142,7 +154,7 @@ class Journal:
         ms = int((time.monotonic() - self.start) * 1000)
         if event:
             text, progress = event
-            if not _STEP.fullmatch(text) or data['events'][-1][1:] == [progress, text]:
+            if not _valid_step(text) or data['events'][-1][1:] == [progress, text]:
                 return
             data['events'].append([ms, progress, text])
             if len(data['events']) > 128:
@@ -150,7 +162,14 @@ class Journal:
         if environment is not None:
             data['system'] = environment
         if metrics:
-            data['engine'].update(engine.safe_fields(metrics))
+            fields = engine.safe_fields(metrics)
+            previous = data['engine']
+            if 'part_index' in fields and 'part_index' in previous and previous['part_index'] != fields['part_index']:
+                # Do not report a previous render's successful exit or sampling counters for a failed launch.
+                shared = ('start_ms', 'duration_ms', 'target_frames', 'part_count',
+                          'components_verified', 'engine_verified', 'engine_build')
+                data['engine'] = {k: previous[k] for k in shared if k in previous}
+            data['engine'].update(fields)
         if result:
             data['status'], data['reason'] = result
         data['elapsed_ms'] = ms
@@ -191,6 +210,11 @@ def summary(data):
     item = {k: data[k] for k in ('id', 'status', 'size_id', 'width', 'height', 'created_at',
                                  'native_width', 'native_height')}
     item.update(diagnostics_available=True, stage=_RESULTS[data['status']])
+    for field in ('start_ms', 'part_count', 'part_index'):
+        if field in data['engine']:
+            item[field] = data['engine'][field]
+    if 'seed' in data:
+        item.update(seed=data['seed'], seed_locked=data['seed_locked'])
     if data['events']:
         item['last_stage'] = data['events'][-1][2]
     if data['status'] == 'failed':
@@ -212,6 +236,18 @@ def lines(data):
     size = canvas(data['size_id'])
     result.append(('四步单采 · 不做二次精修' if size.single_pass else 'Streaming 4+2') +
                   f' · {size.tier}')
+    if 'seed' in data:
+        result.append(f"Seed：{data['seed']}（{'锁定' if data['seed_locked'] else '随机'}）")
+    if 'start_ms' in fields:
+        selection = f"原声选段：从 {fields['start_ms'] / 1000:.3f} 秒开始"
+        if 'duration_ms' in fields:
+            selection += f"，时长 {fields['duration_ms'] / 1000:.3f} 秒"
+        result.append(selection)
+    if fields.get('part_count', 0) > 1:
+        if 'part_index' in fields:
+            result.append(f"分段生成：第 {fields['part_index']}/{fields['part_count']} 段（引擎数据仅对应本段）")
+        else:
+            result.append(f"分段生成：共 {fields['part_count']} 段")
     if (data['native_width'], data['native_height']) != (data['width'], data['height']):
         result.append(f"引擎画面：{data['native_width']}×{data['native_height']}，居中取景后等比缩放输出")
     if 'trial16' in fields:
