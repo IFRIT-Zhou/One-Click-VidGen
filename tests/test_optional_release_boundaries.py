@@ -21,11 +21,15 @@ class OptionalReleaseBoundaries(unittest.TestCase):
             self.assertTrue(is_excluded(Path(directory.upper(), leaf), without_local_tts=True))
         for name in ('realita_lab.py', 'realita_c.py', 'realita_media.py', 'realita_node.py',
                      'realita_studio.py', 'realita_weights.json', 'realita_diagnostics.py',
-                     'realita_system_info.py', 'realita_engine_diagnostics.py'):
+                     'realita_system_info.py', 'realita_engine_diagnostics.py',
+                     'realita_inputs.py', 'realita_outputs.py'):
             path = 'backend/app/' + name
             self.assertIn(path, REQUIRED_FILES)
             self.assertFalse(is_excluded(Path(path)))
         self.assertIn('frontend/src/components/RealitaStudio.vue', REQUIRED_FILES)
+        for path in ('workspace/input/realita/7/images/avatar.png', 'workspace/input/realita/7/audio/voice.wav',
+                     'workspace/input/realita/7/last.json', 'output/数字人/7/clip.mp4'):
+            self.assertTrue(is_excluded(Path(path)), path)
 
     def test_private_optional_runtimes_never_packaged(self):
         for path in ('runtime/drama3-eval/engine/audiocpp_cli.exe',

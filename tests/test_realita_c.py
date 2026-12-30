@@ -15,7 +15,7 @@ from backend.app import realita_c as c
 def trace(frames):
     chunks = (frames - 5) // 17 + 1
     t = (chunks - 1) * 5 + 2
-    windows = {107: 1, 124: 2, 481: 6, 1450: 17}[frames]
+    windows = {107: 1, 124: 2, 481: 6, 1450: 17, 3711: 44}[frames]
     ticks = round(frames * 40 / 24)
     return '\n'.join([
         'schedule source=explicit --knots steps=6 shift=12/3 s0=first',
@@ -162,6 +162,60 @@ class DesktopTrialTests(unittest.TestCase):
 
 
 class RealitaCTests(unittest.TestCase):
+    def test_continuous_never_splits_or_silently_discards_the_end(self):
+        self.assertEqual(c.CONTINUOUS_MAX_MS, 154625)
+        for samples in (1, 60 * 48000 + 1, 150 * 48000, 154625 * 48):
+            target, padded = c.media._plan_c(samples)
+            info = dict(samples=samples, target_frames=target, frame_count=padded)
+            self.assertEqual(c._part_ranges(info, auto_split=False), [(0, info)])
+            self.assertEqual(c._part_ranges(info), c._part_ranges(info, auto_split=True))
+        self.assertEqual((target, padded), (3711, 3711))
+        self.assertEqual((2 + 5 * ((padded - 5) // 17), round(padded * 40 / 24)), (1092, 6185))
+        self.assertEqual(c.media._plan_c(samples + 1), (3712, 3728))
+        self.assertGreater(round(3728 * 40 / 24), 6200)
+        for invalid in ('false', 0, None):
+            with self.assertRaisesRegex(ValueError, '自动分段'):
+                c._part_ranges(info, auto_split=invalid)
+
+    def test_continuous_over_limit_rejected_at_preflight_and_render_before_gpu(self):
+        args = Namespace(action='prepare', confirm_rights=True, exclusive_gpu=True, image=None,
+                         audio=None, prompt='test', auto_split=False)
+        gpu = Mock()
+        info = dict(samples=154625 * 48 + 1, target_frames=3712, frame_count=3728)
+        with tempfile.TemporaryDirectory() as temp, patch.object(c, 'ROOT', Path(temp)), \
+                patch.object(c.media, 'prepare_c', return_value=info), patch.object(c, 'readiness') as check:
+            for args.action in ('prepare', 'run'):
+                with self.assertRaisesRegex(ValueError, '^原声.*154.625 秒.*开启自动分段'):
+                    c.run_checked(args, gpu_lease=gpu, node_lease=Mock(), on_stage=Mock(), check_desktop=Mock())
+        gpu.assert_not_called()
+        check.assert_not_called()
+
+    def test_continuous_one_render_with_scaled_watchdog_for_both_modes(self):
+        self.assertEqual(c._part_timeout(1450), 1800)
+        self.assertGreater(c._part_timeout(3711), 4500)
+        for size_id in ('portrait_hd', 'vertical_single'):
+            args = Namespace(action='prepare', confirm_rights=True, exclusive_gpu=True, image=None,
+                             audio=None, prompt='test', auto_split=False, size_id=size_id, output=None)
+            lease = Mock(return_value=nullcontext())
+            info = dict(samples=3711 * 2000, duration=154.625, target_frames=3711, frame_count=3711)
+            with self.subTest(size_id=size_id), tempfile.TemporaryDirectory() as temp, patch.object(c, 'ROOT', Path(temp)), \
+                    patch.object(c.media, 'prepare_c', return_value=info), patch.object(c, 'readiness', return_value=''), \
+                    patch.object(c, '_engine_build', return_value='ok'), patch.object(c.lab, '_trial_lock', return_value=nullcontext()), \
+                    patch.object(c.shutil, 'disk_usage', return_value=Namespace(free=10*1024**3)), \
+                    patch.object(c, '_render') as render, patch.object(c.media, 'finish', return_value={}) as finish, \
+                    patch.object(c.media, 'finish_parts') as join:
+                self.assertEqual(c.run_checked(args)['part_count'], 1)
+                render.assert_not_called()
+                args.action = 'run'
+                c.run_checked(args, gpu_lease=nullcontext, node_lease=lease, on_stage=Mock(), check_desktop=Mock())
+                lease.assert_called_once_with(render_seconds=c._part_timeout(3711))
+                render.assert_called_once()
+                self.assertEqual(render.call_args.args[3], 3711)
+                self.assertEqual(render.call_args.kwargs['size'].id, size_id)
+                finish.assert_called_once()
+                self.assertEqual(finish.call_args.args[1], info)
+                join.assert_not_called()
+
     def test_parts_balance_up_to_thirty_minutes_without_losing_a_sample(self):
         for samples in (1, 2880000, 2880001, 300 * 48000, 1800 * 48000):
             total, padded = c.media._plan_c(samples)
@@ -213,12 +267,14 @@ class RealitaCTests(unittest.TestCase):
         self.assertEqual(values, sorted(values))
 
     def test_single_reference_marker_and_explicit_prompt_override(self):
-        self.assertEqual(c.compose_prompt(c.PROMPT_PRESETS['close'], ''), c.DEFAULT_PROMPT)
-        self.assertTrue(c.DEFAULT_PROMPT.startswith('<Picture 1> A single continuous close-up.'))
-        for key in ('follow', 'wide', 'close'):
+        self.assertEqual(c.compose_prompt(c.PROMPT_PRESETS['follow'], ''), c.DEFAULT_PROMPT)
+        self.assertIn('reference image framing', c.DEFAULT_PROMPT)
+        for key in ('follow', 'wide', 'half', 'close'):
             text = c.PROMPT_PRESETS[key]
             self.assertNotIn('<Picture', text)
             self.assertIn('lip movements', text)
+            self.assertIn('No zoom', text)
+            self.assertIn('no cuts', text)
             if key != 'close':
                 self.assertNotIn('close-up', text)
         self.assertEqual(c.compose_prompt('<Picture 1> 全身固定机位', ' <picture  1> 微笑 '),
@@ -329,7 +385,7 @@ class RealitaCTests(unittest.TestCase):
 
     def test_single_ledger_checks_window_count_audio_and_absence_of_second_pass(self):
         size = c.media.canvas('vertical_single')
-        for frames, count in [(107, 1), (141, 2), (1450, 17)]:
+        for frames, count in [(107, 1), (141, 2), (1450, 17), (3711, 44)]:
             steps = [] if count == 1 else [f'window_step phase=joint step={i}/4 windows={count}' for i in range(1, 5)]
             log = '\n'.join(['schedule source=explicit --knots steps=4 shift=5/3 s0=first',
                              'audio_refs count=1 mode=forced ref_t=178', *steps,
@@ -373,13 +429,15 @@ class RealitaCTests(unittest.TestCase):
                 self.assertIn(f'{w} × {h}', c._progress(f'latent_upscaler {step}', size=size)[0])
 
     def test_duration_and_ledger(self):
-        for count in (107, 124, 481, 1450):
+        for count in (107, 124, 481, 1450, 3711):
             log = trace(count)
+            cmd = c.command(Path('a'), Path('b'), count)
+            self.assertEqual(cmd[cmd.index('--frames') + 1], str(count))
             c._audit(log, count)
             for text in ('native_chunk 2/', 'mode=fp8', 'history=continuous', 'out=raw.mp4', 'prefetch=100'):
                 with self.assertRaises(ValueError):
                     c._audit(log.replace(text, 'bad'), count)
-        for count in (0, 22, 108, 1440, 1467):
+        for count in (0, 22, 108, 1440, 3728):
             with self.assertRaises(ValueError):
                 c.command(Path('a'), Path('b'), count)
 

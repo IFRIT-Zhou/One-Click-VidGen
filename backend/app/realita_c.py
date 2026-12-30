@@ -21,6 +21,7 @@ TOKENIZER = 'assets/qwen2-tokenizer'
 # The portable engine's streaming grid is finite and its decoder retains
 # RGB frames for an entire invocation. Bound a single pass, not the user's job.
 PART_FRAMES = 60 * 24
+CONTINUOUS_MAX_MS = media.C_MAX_RENDER_FRAMES * 1000 // 24
 PART_TIMEOUT = 1800
 MODEL = 'diffusion_models/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors'
 CHECKPOINT = (20970387212, '98abf2489c2b8ec98592bf93378e885cdb255dfdb3d2b7dea45e70bdcb5bb8f7')
@@ -37,20 +38,21 @@ ENGINE_PAIRS = {diagnostics.ENGINE_BUILD: BUILD, diagnostics.DUAL_ENGINE_BUILD: 
 DEFAULT_SEED = 42
 MAX_SEED = 4294967295
 _PERFORMANCE = (
-    'The same person faces the camera, with precise, '
+    'Fixed camera and constant subject scale throughout. No zoom in or out, no camera movement, '
+    'no cuts, no transitions or reframing. The same person faces the camera, with precise, '
     'natural lip movements matching the original audio, expressive eyes, soft blinks and subtle '
-    'head movements. Preserve the identity, hairstyle, clothing and background. Steady camera, '
-    'clear facial details, unobstructed mouth, no subtitles or text.'
+    'head movements. Preserve the identity, hairstyle, clothing and background. '
+    'Keep the mouth unobstructed. No subtitles or text.'
 )
 PROMPT_PRESETS = {
-    'follow': ('A single continuous shot. Keep the original framing, subject scale and camera distance '
-               'of the reference image throughout. No zoom or camera movement. ' + _PERFORMANCE),
-    'wide': ('A single continuous wide shot with a fixed camera. Keep the entire person visible from '
-             'head to toe throughout, with space above the head and below the feet. No zoom. ' + _PERFORMANCE),
-    'close': 'A single continuous close-up. ' + _PERFORMANCE,
+    'follow': ('A single continuous shot. Match the reference image framing and camera distance exactly. '
+               'Keep the same parts of the person visible from start to finish. ' + _PERFORMANCE),
+    'close': 'A single continuous close-up. Keep the face and shoulders in frame. ' + _PERFORMANCE,
+    'half': 'A single continuous medium shot. Keep the person visible from head to waist. ' + _PERFORMANCE,
+    'wide': ('A single continuous full-body shot. Keep the entire person visible from head to toe '
+             'with space above the head and below the feet. ' + _PERFORMANCE),
 }
-# Old clients did not supply a system prompt; explicit empty text must not re-enable the close-up.
-DEFAULT_PROMPT = '<Picture 1> ' + PROMPT_PRESETS['close']
+DEFAULT_PROMPT = '<Picture 1> ' + PROMPT_PRESETS['follow']
 
 
 def compose_prompt(system_prompt: str, prompt: str) -> str:
@@ -139,7 +141,7 @@ def readiness(*, verify=False, cancelled=None):
 def command(engine: Path, weight: Path, frames: int, *, size: media.Canvas = media.DEFAULT_CANVAS,
             low_vram: bool = False, seed: int = DEFAULT_SEED):
     """Dedicated long-form recipe; do not change the short-shot limits or profiles."""
-    if type(frames) is not int or not 107 <= frames <= media._plan_c(PART_FRAMES * 2000)[1] or (frames - 5) % 17:
+    if type(frames) is not int or not 107 <= frames <= media.C_MAX_RENDER_FRAMES or (frames - 5) % 17:
         raise ValueError('数字人帧数计划不正确。')
     models = ROOT / 'models/tela'
     target = f'{size.native_width}x{size.native_height}'
@@ -240,9 +242,15 @@ def _log(path):
     return path.read_text('utf8', errors='replace')
 
 
-def _part_ranges(info):
+def _part_ranges(info, *, auto_split=True):
     """Balance parts on 24 fps frame boundaries; only the last may be a partial frame."""
+    if type(auto_split) is not bool:
+        raise ValueError('请选择是否自动分段。')
     total = info['target_frames']
+    if not auto_split:
+        if total > media.C_MAX_RENDER_FRAMES or info['frame_count'] > media.C_MAX_RENDER_FRAMES:
+            raise ValueError(f'原声选段超过不分段上限 {CONTINUOUS_MAX_MS / 1000:g} 秒，请缩短选段或开启自动分段。')
+        return [(0, info)]
     count = (total + PART_FRAMES - 1) // PART_FRAMES
     if count == 1:
         return [(0, info)]
@@ -254,6 +262,13 @@ def _part_ranges(info):
         parts.append((start, dict(samples=end - start, target_frames=target, frame_count=padded)))
         start = end
     return parts
+
+
+def _part_timeout(frames):
+    # Keep the original timeout for a padded 60 s part. Give a continuous
+    # run proportionally more time, including in the node's watchdog.
+    padded_minute = media._plan_c(PART_FRAMES * 2000)[1]
+    return max(PART_TIMEOUT, (frames * PART_TIMEOUT + padded_minute - 1) // padded_minute)
 
 
 def _render(engine, weight, work, frames, node, cancelled, on_stage, check_desktop,
@@ -294,7 +309,7 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
         try:
             diagnostics.emit(on_diagnostic, engine_started=True)
             on_stage('正在加载数字人模型与原声', 7)
-            deadline = started + PART_TIMEOUT
+            deadline = started + _part_timeout(frames)
             next_check = next_log = 0
             observe = on_diagnostic is not None
             while proc.poll() is None:
@@ -366,7 +381,7 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
     size = media.canvas(getattr(args, 'size_id', media.DEFAULT_CANVAS.id))
     if run:
         seed = _checked_seed(getattr(args, 'seed', DEFAULT_SEED))
-        prompt = compose_prompt(getattr(args, 'system_prompt', PROMPT_PRESETS['close']), args.prompt)
+        prompt = compose_prompt(getattr(args, 'system_prompt', PROMPT_PRESETS['follow']), args.prompt)
     tools = dict(ffmpeg=BIN / 'ffmpeg.exe', ffprobe=BIN / 'ffprobe.exe')
     base = ROOT / 'runtime/temp'
     base.mkdir(parents=True, exist_ok=True)
@@ -375,7 +390,7 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
         start_ms = getattr(args, 'start_ms', 0)
         info = media.prepare_c(args.image, args.audio, folder, size=size, start_ms=start_ms,
                                duration_ms=getattr(args, 'duration_ms', None), **tools)
-        ranges = _part_ranges(info)
+        ranges = _part_ranges(info, auto_split=getattr(args, 'auto_split', True))
         count = len(ranges)
         info['part_count'] = count
         if not run:
@@ -389,7 +404,7 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
         if reason:
             raise ValueError(reason)
         engine, weight = components()
-        required_gib = 3 + count
+        required_gib = 3 + (info['target_frames'] + PART_FRAMES - 1) // PART_FRAMES
         if shutil.disk_usage(folder).free < required_gib * 1024**3:
             raise ValueError(f'数字人暂存空间不足，请至少保留 {required_gib} GiB 可用空间。')
         lab._check_cancelled(cancelled)
@@ -402,7 +417,7 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
             if not build:
                 raise ValueError('数字人引擎校验失败，请检查本机组件。')
             on_stage('确认显卡独占与节点状态', 6)
-            budget = PART_TIMEOUT * count + 60 * (count - 1)
+            budget = sum(_part_timeout(part['frame_count']) for _, part in ranges) + 60 * (count - 1)
             with node_lease(render_seconds=budget) as node:
                 for index, (offset, part) in enumerate(ranges, 1):
                     lab._check_cancelled(cancelled)

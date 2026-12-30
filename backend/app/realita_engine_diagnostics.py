@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import re
 
-from .realita_media import C_MAX_SECONDS, C_MAX_SOURCE_SECONDS
+from .realita_media import C_MAX_RENDER_FRAMES, C_MAX_SECONDS, C_MAX_SOURCE_SECONDS
 
 # Expected build, not proof of the installed files. engine_verified records the hash check.
 ENGINE_BUILD = 'Tela-C-SM89:35c7edff4339:bc5ac8e8be32'
 DUAL_ENGINE_BUILD = 'Tela-C-SM89+SM120:c95c9dc2d86b:e0eb77b41923'
 MAX_PARTS = 30
+_MAX_CHUNKS = (C_MAX_RENDER_FRAMES - 5) // 17 + 1
 _STAGES = {
     'launch': '启动引擎',
     'model': '解析模型配置',
@@ -147,12 +148,12 @@ _FLAGS = ('components_verified', 'engine_verified', 'engine_started', 'engine_ki
 _NUMBERS = {
     # Selection and delivery cover the whole job; native counters cover just one render.
     'start_ms': C_MAX_SOURCE_SECONDS * 1000 - 1, 'duration_ms': C_MAX_SECONDS * 1000,
-    'target_frames': C_MAX_SECONDS * 24, 'frames': 2895, 'gpu_free_mib': 1048576,
+    'target_frames': C_MAX_SECONDS * 24, 'frames': C_MAX_RENDER_FRAMES, 'gpu_free_mib': 1048576,
     'gpu_utilization_pct': 100,
     'gpu_min_free_mib': 2**21, 'ram_min_available_mib': 2**26, 'commit_min_available_mib': 2**26,
     'resource_samples': 86400, 'native_line': 99999,
     'engine_elapsed_ms': 86400000, 'winerror': 0xFFFFFFFF, 'windows': 100, 'window_step': 4,
-    'chunks': 171, 'chunks_total': 171, 'oom_free_mib': 1048576, 'oom_total_mib': 1048576,
+    'chunks': _MAX_CHUNKS, 'chunks_total': _MAX_CHUNKS, 'oom_free_mib': 1048576, 'oom_total_mib': 1048576,
     'cublas_status': 999, 'alloc_winerror': 0xFFFFFFFF, 'alloc_request_mib': 16777216, 'avail_commit_mib': 16777216,
     'dit_budget_mib': 1048576, 'dit_resident': 256, 'dit_blocks': 256, 'planned_windows': 100,
 }

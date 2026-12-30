@@ -113,7 +113,7 @@ def _validated(data, key):
     return report
 
 
-def restore(home, key):
+def restore(home, key, *, clip_path=None):
     """A persisted record is evidence of a past run, never authority to resume one."""
     if not _ID.fullmatch(key):
         return None
@@ -126,7 +126,7 @@ def restore(home, key):
         if len(raw) > _MAX_BYTES:
             return None
         data = _validated(json.loads(raw), key)
-        has_clip = _regular(home / (key + '.mp4'))
+        has_clip = _regular(clip_path if clip_path is not None else home / (key + '.mp4'))
         if data['status'] == 'running':
             if has_clip:
                 data.update(status='completed', reason='')

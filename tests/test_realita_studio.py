@@ -24,6 +24,7 @@ class RealitaStudioTests(unittest.TestCase):
         use = stack.enter_context
         root = Path(use(tempfile.TemporaryDirectory()))
         use(patch.object(studio.editor, 'EDITOR_DIR', root / 'editor'))
+        use(patch.object(studio.realita_inputs, 'INPUT_DIR', root / 'input'))
         use(patch.object(studio, 'OUTPUT_DIR', root / 'clips'))
         use(patch.object(studio, '_ACTIVE', {}))
         use(patch.object(studio, '_RECENT', {}))
@@ -89,6 +90,48 @@ class RealitaStudioTests(unittest.TestCase):
             job = self.run_lab.call_args.args[0]
             self.assertEqual((job.start_ms, job.duration_ms), (start, length))
 
+    def test_continuous_render_is_opt_in_bounded_and_matches_check(self):
+        status = self.api.get('status').json()
+        self.assertEqual(status['max_continuous_ms'], 154625)
+        for fields in ({'auto_split': 0}, {'auto_split': 'false'},
+                       {'auto_split': False, 'duration_ms': 154626}):
+            for path, body in (('preflight', self.inputs), ('jobs', self.trial)):
+                self.assertEqual(self.api.post(path, json=body | fields).status_code, 422)
+        self.run_lab.assert_not_called()
+        request = dict(auto_split=False, duration_ms=61000)
+        self.run_lab.return_value = dict(width=1056, height=1408, duration=61,
+                                         target_frames=1464, part_count=1)
+        check = self.api.post('preflight', json=self.inputs | request).json()
+        self.assertIs(check['auto_split'], False)
+        self.assertEqual(check['part_count'], 1)
+        self.assertIs(self.run_lab.call_args.args[0].auto_split, False)
+        self.trial.update(request)
+        self.run_lab.side_effect = self.success
+        self.start_job()
+        self.wait_idle()
+        self.assertIs(self.run_lab.call_args.args[0].auto_split, False)
+
+    def test_library_pair_only_remembered_after_successful_preflight(self):
+        self.assertTrue(self.api.get('status').json()['input_library'])
+        pair = {}
+        for kind, name in [('image', '角色.png'), ('audio', '原声.wav')]:
+            asset = self.api.post('inputs', files={'file': (name, b'fixture')}).json()['asset']
+            pair[kind + '_id'] = asset['id']
+        self.run_lab.side_effect = ValueError('bad input')
+        self.assertEqual(self.api.post('preflight', json=self.inputs | pair).status_code, 422)
+        self.assertIsNone(self.api.get('inputs').json()['last'])
+        self.run_lab.side_effect = None
+        self.run_lab.return_value = dict(width=1056, height=1408, duration=4, target_frames=96)
+        self.assertEqual(self.api.post('preflight', json=self.inputs | pair).status_code, 200)
+        self.assertEqual(self.api.get('inputs').json()['last'], pair)
+        self.trial.update(pair)
+        self.run_lab.side_effect = self.success
+        self.start_job()
+        self.wait_idle()
+        args = self.run_lab.call_args.args[0]
+        self.assertEqual((args.image.name, args.audio.name), ('角色.png', '原声.wav'))
+        self.assertIs(args.auto_split, True)
+
     def test_invalid_audio_ranges_rejected_before_gpu(self):
         for key, values in (('start_ms', [-1, None, False, '0', 1.5, 86400000]),
                             ('duration_ms', [0, -1, True, '30000', 1.5, 1800001])):
@@ -100,7 +143,7 @@ class RealitaStudioTests(unittest.TestCase):
 
     def test_prompt_controls_and_seed_replay_survive_restart_without_storing_prompts(self):
         status = self.api.get('status').json()
-        self.assertEqual(set(status['prompt_presets']), {'follow', 'wide', 'close'})
+        self.assertEqual(set(status['prompt_presets']), {'follow', 'wide', 'half', 'close'})
         self.assertEqual((status['default_seed'], status['max_seed']), (42, 4294967295))
         self.run_lab.side_effect = self.success
         self.trial.update(system_prompt='private framing', prompt='private motion', seed_locked=False)
@@ -129,13 +172,13 @@ class RealitaStudioTests(unittest.TestCase):
             self.assertEqual(self.run_lab.call_args.args[0].seed, expected)
             self.assertTrue(self.api.get(replay).json()['seed_locked'])
 
-    def test_legacy_requests_keep_original_framing_without_fabricating_history(self):
+    def test_legacy_requests_follow_input_without_fabricating_history(self):
         self.run_lab.side_effect = self.success
         url = self.start_job()
         self.wait_idle()
         args = self.run_lab.call_args.args[0]
         self.assertEqual(args.seed, 42)
-        self.assertEqual(args.system_prompt, studio.realita_c.PROMPT_PRESETS['close'])
+        self.assertEqual(args.system_prompt, studio.realita_c.PROMPT_PRESETS['follow'])
         self.assertTrue(self.api.get(url).json()['seed_locked'])
         path = studio.OUTPUT_DIR / '7/diagnostics' / (url.split('/')[-1] + '.json')
         data = json.loads(path.read_bytes())

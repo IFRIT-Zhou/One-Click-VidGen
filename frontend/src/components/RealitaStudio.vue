@@ -8,12 +8,28 @@ const sources = [
   { key: 'audio', label: '原声或歌曲', accept: '.wav,.mp3,.m4a,.aac,.flac,.ogg', hint: 'WAV、MP3、M4A、AAC、FLAC 或 OGG', limit: 100 },
 ]
 const files = ref({ image: null, audio: null })
+const library = ref([])
+const libraryDir = ref('')
+const libraryNotice = ref('')
+const byKind = key => library.value.filter(item => item.kind === key)
+const validAsset = item => item && ['image', 'audio'].includes(item.kind) &&
+  typeof item.name === 'string' && typeof item.id === 'string' && /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(item.id) &&
+  item.url === '/api/realita/inputs/' + encodeURIComponent(item.id)
+const fromLibrary = item => ({ file: item, url: item.url, id: item.id, saved: true })
 const prompt = ref('')
 const rights = ref(false)
 const exclusive = ref(false)
 const check = ref(null)
 const device = ref(null)
 const trimEnabled = computed(() => Number.isSafeInteger(device.value?.max_duration_ms) && device.value.max_duration_ms > 0)
+const splitEnabled = computed(() => trimEnabled.value && Number.isSafeInteger(device.value?.max_continuous_ms) &&
+  device.value.max_continuous_ms > 0)
+const autoSplit = ref(true)
+function setSplit(enabled) {
+  if (pending.value || !splitEnabled.value || autoSplit.value === enabled) return
+  autoSplit.value = enabled
+  resetPreview()
+}
 const fileLimit = source => source.key === 'audio' && device.value?.max_audio_mib > 0 ? device.value.max_audio_mib : source.limit
 const trimStart = ref('0')
 const trimDuration = ref('')
@@ -33,10 +49,14 @@ const rangeError = computed(() => {
   if (audioLength.value && endMs.value > audioLength.value) return '选段超出音频范围，请缩短时长或留空到结尾。'
   if (endMs.value - startMs.value > device.value.max_duration_ms)
     return '单次最多生成 ' + device.value.max_duration_ms / 60000 + ' 分钟，请缩短选段。'
+  if (splitEnabled.value && !autoSplit.value && endMs.value - startMs.value > device.value.max_continuous_ms)
+    return '不分段最多 ' + device.value.max_continuous_ms / 1000 + ' 秒，请缩短选段或开启自动分段。'
   return ''
 })
 const matchesRange = result => trimEnabled.value
-  ? result?.start_ms === startMs.value && result?.duration_ms === durationMs.value
+  ? result?.start_ms === startMs.value && result?.duration_ms === durationMs.value &&
+    (splitEnabled.value ? result.auto_split === autoSplit.value && (autoSplit.value ||
+      (result.part_count === 1 && result.duration * 1000 <= device.value.max_continuous_ms)) : !Object.hasOwn(result, 'auto_split'))
   : !Object.hasOwn(result, 'start_ms')
 const canAdvance = computed(() => !pending.value && !rangeError.value && durationMs.value && endMs.value < audioLength.value)
 const timestamp = ms => String(Math.floor(ms / 60000)).padStart(2, '0') + ':' +
@@ -90,6 +110,12 @@ const hasDirection = computed(() => ['follow', 'wide', 'close'].every(key =>
   typeof presets.value?.[key] === 'string' && presets.value[key].length > 0) &&
   Number.isSafeInteger(device.value?.max_seed) && Number.isSafeInteger(device.value?.default_seed))
 const systemPrompt = ref('')
+const framingLabels = computed(() => ({
+  follow: '跟随原图（默认）', close: '固定特写',
+  ...(presets.value?.half && { half: '固定半身' }), wide: '固定全身', custom: '自定义',
+}))
+const framing = computed(() => Object.keys(presets.value || {}).find(key =>
+  systemPrompt.value === presets.value[key]) || 'custom')
 const seedLocked = ref(true)
 const seed = ref('')
 const validSeed = value => Number.isSafeInteger(value) && value > 0 && value <= device.value.max_seed
@@ -291,29 +317,71 @@ function changeAspect(ratio) {
   changeSize((choices.find(size => size.tier === format.value.tier) || choices[0])?.id)
 }
 
-function choose(source, input) {
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file || pending.value) return
+function clearSource(source) {
   if (source.key === 'audio') {
-    setRange('0', '')
+    stopPreview()
+    player?.pause()
+    trimStart.value = '0'
+    trimDuration.value = ''
     player = null
     audioLength.value = 0
   }
   const old = files.value[source.key]
-  if (old) URL.revokeObjectURL(old.url)
+  if (old?.url.startsWith('blob:')) URL.revokeObjectURL(old.url)
   files.value[source.key] = null
   rights.value = false
-  exclusive.value = false
-  check.value = null
+  resetPreview()
   error.value = ''
+  libraryNotice.value = ''
+}
+function chooseSaved(source, id) {
+  if (pending.value || !device.value?.input_library) return
+  const item = byKind(source.key).find(asset => asset.id === id)
+  if (!item) return
+  clearSource(source)
+  files.value[source.key] = fromLibrary(item)
+}
+async function readLibrary(restore) {
+  libraryNotice.value = ''
+  if (!device.value.input_library) {
+    library.value = []
+    libraryDir.value = ''
+    for (const source of sources) if (files.value[source.key]?.saved) clearSource(source)
+    return
+  }
+  try {
+    const result = await requestJSON('/api/realita/inputs', { signal: lifetime.signal, cache: 'no-store' })
+    if (!Array.isArray(result?.assets)) throw new Error()
+    library.value = result.assets.filter(validAsset)
+    libraryDir.value = result.directory || ''
+    const last = sources.map(({ key }) => byKind(key).find(asset => asset.id === result.last?.[key + '_id']))
+    if (restore && last.every(Boolean) && !files.value.audio && !files.value.image) {
+      files.value = { image: fromLibrary(last[0]), audio: fromLibrary(last[1]) }
+      rights.value = false
+      libraryNotice.value = '已选中上次预检的角色图和音频，请核对素材和选段。'
+    }
+    for (const source of sources) {
+      const item = files.value[source.key]
+      if (item?.saved && !byKind(source.key).some(asset => asset.id === item.id)) {
+        clearSource(source)
+        libraryNotice.value = '有素材已移走或替换，请重新选择。'
+      }
+    }
+  } catch {
+    libraryNotice.value = '暂时无法读取数字人素材库，请刷新设备与任务。'
+  }
+}
+function choose(source, input) {
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || pending.value) return
+  clearSource(source)
   if (!source.accept.split(',').some(suffix => file.name.toLowerCase().endsWith(suffix)) ||
       !file.size || file.size > fileLimit(source) * 1024 ** 2) {
     error.value = source.label + '格式或大小不符。请选择' + source.hint + '，不超过 ' + fileLimit(source) + ' MB。'
     return
   }
   files.value[source.key] = { file, url: URL.createObjectURL(file), id: '' }
-  if (source.key === 'image') selectedId.value = ''
 }
 
 function stopPolling() {
@@ -381,7 +449,10 @@ function refresh() {
       : fallback
     const preferred = options.find(size => size.id === hdSizeId.value) || initial
     const hadDirection = hasDirection.value
+    const restoreInputs = !device.value?.input_library
     device.value = result
+    await readLibrary(restoreInputs)
+    if (!splitEnabled.value) autoSplit.value = true
     if (!hadDirection && hasDirection.value) {
       systemPrompt.value = presets.value.follow
       seed.value = String(result.default_seed)
@@ -403,6 +474,7 @@ function submit(path, extra = {}) {
     body: JSON.stringify({
       image_id: files.value.image.id, audio_id: files.value.audio.id, confirm_rights: rights.value,
       ...(trimEnabled.value && { start_ms: startMs.value, duration_ms: durationMs.value }),
+      ...(splitEnabled.value && { auto_split: autoSplit.value }),
       ...(format.value.id && { size_id: format.value.id }), ...extra,
     }),
   })
@@ -417,13 +489,20 @@ function preflight() {
       if (item.id) continue
       const body = new FormData()
       body.append('file', item.file)
-      const { asset } = await requestJSON('/api/editor/uploads', { method: 'POST', body, signal: lifetime.signal })
+      const useLibrary = device.value?.input_library === true
+      const { asset } = await requestJSON(useLibrary ? '/api/realita/inputs' : '/api/editor/uploads',
+        { method: 'POST', body, signal: lifetime.signal })
       if (!asset?.id) throw new Error(source.label + '尚未存入素材库。')
+      if (useLibrary) {
+        if (!validAsset(asset) || asset.kind !== source.key) throw new Error('素材类型不匹配，请重新选择。')
+        library.value = [asset, ...library.value.filter(saved => saved.id !== asset.id)]
+        item.saved = true
+      }
       item.id = asset.id
     }
     const result = await submit('preflight')
     if (!matchesSize(result)) throw new Error('预检返回的尺寸与所选尺寸不符，请刷新设备后重新预检。')
-    if (!matchesRange(result)) throw new Error('预检返回的音频选段不符，请刷新设备后重新预检。')
+    if (!matchesRange(result)) throw new Error('预检返回的音频选段或分段方式不符，请刷新设备后重新预检。')
     check.value = result
   })
 }
@@ -444,6 +523,25 @@ function generate() {
     selectedId.value = job.id
   })
 }
+function removeJob() {
+  const job = selected.value
+  if (!device.value?.can_delete || !job || isActive(job) || pending.value || exporting.value) return
+  if (!window.confirm('永久删除任务 ' + job.id.slice(-8) + ' 的记录、日志和对应成片（如有）？\n不会删除素材库中的角色图、音频或另存的副本。此操作无法撤销。')) return
+  return perform('delete', async () => {
+    selectedId.value = ''
+    try {
+      const result = await requestJSON('/api/realita/jobs/' + encodeURIComponent(job.id), {
+        method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }), signal: lifetime.signal,
+      })
+      if (result?.id !== job.id || result.deleted !== true) throw new Error('删除结果待核对，请刷新任务列表。')
+      jobs.value = jobs.value.filter(item => item.id !== job.id)
+    } catch (e) {
+      selectedId.value = job.id
+      throw e
+    }
+  })
+}
 function cancel() {
   const job = active.value
   if (job?.status !== 'running') return
@@ -461,7 +559,7 @@ onUnmounted(() => {
   lifetime.abort()
   stopPolling()
   resetDiagnostics()
-  for (const item of Object.values(files.value)) if (item) URL.revokeObjectURL(item.url)
+  for (const item of Object.values(files.value)) if (item?.url.startsWith('blob:')) URL.revokeObjectURL(item.url)
 })
 </script>
 
@@ -503,6 +601,8 @@ onUnmounted(() => {
     <div class="realita-layout">
       <section class="pane setup" aria-label="准备生成">
         <h2>准备素材</h2>
+        <small v-if="libraryDir" class="local-path muted">数字人素材库：{{ libraryDir }}<br />角色图放入 images，音频放入 audio，手动添加后请刷新设备与任务。</small>
+        <small v-if="libraryNotice" role="status">{{ libraryNotice }}</small>
         <div v-for="source in sources" :key="source.key" class="source">
           <label class="picker" :class="{ locked: !!pending }">
             <input type="file" :aria-label="'选择' + source.label" :accept="source.accept" :disabled="!!pending"
@@ -521,6 +621,15 @@ onUnmounted(() => {
               <small v-else>{{ source.hint }} · ≤ {{ fileLimit(source) }} MB</small>
             </span>
             <span class="pick-action">{{ files[source.key] ? '更换' : '选择' }}</span>
+          </label>
+          <label v-if="device?.input_library" class="library-picker">
+            <span>从素材库选择</span>
+            <select :id="'realita-input-' + source.key" :aria-label="'从数字人素材库选择' + source.label"
+              :disabled="!!pending || !byKind(source.key).length" :value="files[source.key]?.id || ''"
+              @change="chooseSaved(source, $event.target.value)">
+              <option disabled value="">{{ byKind(source.key).length ? '选择已保存的' + source.label : '暂无已保存的' + source.label }}</option>
+              <option v-for="item in byKind(source.key)" :key="item.id" :value="item.id">{{ item.name }}</option>
+            </select>
           </label>
           <audio v-if="source.key === 'audio' && files.audio" :key="files.audio.url" controls preload="metadata"
             :src="files.audio.url" aria-label="试听所选音频" @loadedmetadata="readDuration($event.target)"
@@ -554,10 +663,19 @@ onUnmounted(() => {
             <button id="realita-next-range" type="button" :disabled="!canAdvance" @click="nextRange">下一段</button>
             <button id="realita-full-audio" type="button" :disabled="!!pending" @click="setRange('0', '')">使用整段</button>
           </div>
-          <small class="muted">选多长就生成多长，不改原文件。单次最多 {{ device.max_duration_ms / 60000 }} 分钟。时长增加可能增加显存消耗，建议先试 4 秒。</small>
-          <small v-if="!rangeError && endMs - startMs > 60000" class="warning">
+          <div v-if="splitEnabled" class="split" role="group" aria-label="长音频生成方式">
+            <button id="realita-auto-split" type="button" :aria-pressed="autoSplit" :disabled="!!pending"
+              @click="setSplit(true)">自动分段（推荐）</button>
+            <button id="realita-continuous" type="button" :aria-pressed="!autoSplit" :disabled="!!pending"
+              @click="setSplit(false)">不分段</button>
+          </div>
+          <small v-if="autoSplit" class="muted">单次最多 {{ device.max_duration_ms / 60000 }} 分钟。超过 60 秒自动分段，合成一个视频。</small>
+          <small v-else class="muted">整段一次生成，最长 {{ device.max_continuous_ms / 1000 }} 秒，可避免分段拼接时的动作跳变。</small>
+          <small class="muted">不改原文件。时长增加可能增加显存消耗，建议先试 4 秒。</small>
+          <small v-if="!rangeError && endMs - startMs > 60000 && autoSplit" class="warning">
             长片耗时更久，也需要更多系统内存和磁盘空间。自动分段后合成一个视频，段与段之间人物姿势可能跳变。
           </small>
+          <small v-else-if="!autoSplit && endMs - startMs > 60000" class="warning">长片不分段会占用更多显存和系统内存，可能中途失败。显存紧张时建议开启自动分段。</small>
         </div>
         <div v-if="singleSizes.length" class="render-mode" role="group" aria-label="生成模式">
           <button type="button" :aria-pressed="!singleMode" :disabled="!!pending" @click="changeMode(false)">高清 4+2</button>
@@ -623,6 +741,7 @@ onUnmounted(() => {
           </span>
           <span>成片 {{ check.width }} × {{ check.height }} · 目标 {{ check.target_frames }} 帧</span>
           <span v-if="trimEnabled && check.part_count > 1" class="warning">自动分 {{ check.part_count }} 段生成，合成一个视频。分段处动作可能不连续。</span>
+          <span v-else-if="check.part_count === 1">整段生成，不拼接</span>
           <span v-if="!trimEnabled && check.duration > 60" class="warning">音频超过 60 秒，请先剪短后重新预检。</span>
           <span v-else-if="!check.can_generate" class="warning">预检未通过，当前素材不可生成。</span>
         </div>
@@ -633,13 +752,13 @@ onUnmounted(() => {
             <small>{{ systemPrompt.length }} / 1200</small>
           </div>
           <div class="actions framing" role="group" aria-label="镜头预设">
-            <button v-for="(label, key) in { follow: '跟随原图（默认）', wide: '固定全景', close: '原版特写' }"
+            <button v-for="(label, key) in framingLabels"
               :id="'realita-preset-' + key" :key="key" type="button" :disabled="!!pending"
-              :aria-pressed="systemPrompt === presets[key]" @click="systemPrompt = presets[key]">{{ label }}</button>
+              :aria-pressed="framing === key" @click="systemPrompt = key === 'custom' ? '' : presets[key]">{{ label }}</button>
           </div>
           <textarea id="realita-system-prompt" v-model="systemPrompt" maxlength="1200" rows="5"
             :disabled="!!pending" placeholder="可用中文描述镜头和人物。留空时只用下方的动作与表情。" />
-          <small>点选预设会替换上框内容。要拍全景，请用全身图，先在取景预览里确认头脚都在画面内。</small>
+          <small>请按参考图选择景别。预设要求固定机位、不缩放、不切镜，实际效果以生成为准。全身照先在取景预览中确认头脚完整。点「自定义」清空上框。</small>
         </div>
         <div class="direction">
           <div class="row">
@@ -715,6 +834,7 @@ onUnmounted(() => {
           </template>
           {{ dimensions(selected) }} · 24 fps
         </p>
+        <small v-if="selected?.output_path" class="local-path muted">成片位置：{{ selected.output_path }}</small>
         <div v-if="hasDirection && validSeed(selected?.seed)" class="row recorded-seed">
           <span>Seed：{{ selected.seed }} · {{ selected.seed_locked ? '锁定' : '随机' }}</span>
           <button id="realita-use-seed" type="button" :disabled="!!pending || selectedSeedLocked" @click="useSeed">
@@ -762,7 +882,10 @@ onUnmounted(() => {
         </div>
         <div class="row history-title">
           <h2>本机记录</h2><span class="muted">{{ jobs.length }} 条</span>
+          <button v-if="device?.can_delete && selected && !isActive(selected)" type="button" id="realita-delete"
+            :disabled="!!pending || exporting" @click="removeJob">删除选中任务及成片</button>
         </div>
+        <small v-if="device?.output_dir" class="local-path muted">新成片自动保存至 {{ device.output_dir }}，可从启动器「打开输出目录」进入。</small>
         <p v-if="!jobs.length" class="muted">离开页面不会取消已提交的任务，回来时可继续查看。</p>
         <div v-else class="history">
           <button v-for="job in jobs" :key="job.id" type="button" class="job" :title="job.id"
@@ -830,22 +953,26 @@ onUnmounted(() => {
 .filename { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pick-action { font-size: 13px; }
 .source audio { display: block; width: 100%; min-width: 0; margin-top: 10px; height: 38px; color-scheme: dark; }
-.audio-range { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
+.local-path { overflow-wrap: anywhere; line-height: 1.6; }
+.library-picker { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px; margin-top: 8px; font-size: 14px; }
+#realita-delete { color: #ffb1a8; }
+.audio-range { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--rule); border-radius: 12px; min-width: 0; }
 .range-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .range-row .muted { margin-left: auto; }
 .range-summary { color: var(--mint); font-variant-numeric: tabular-nums; }
 .audio-range small { line-height: 1.6; }
-.render-mode { display: grid; grid-template-columns: 2fr 3fr; gap: 8px; }
+.render-mode, .split { display: grid; grid-template-columns: 2fr 3fr; gap: 8px; }
+.split { grid-template-columns: 3fr 2fr; }
 .render-mode small { grid-column: 1 / -1; }
-.realita .render-mode button { font-size: 14px; padding-inline: 6px; }
-.render-mode button[aria-pressed=true] { color: var(--mint); font-weight: 700; }
+.realita .render-mode button, .realita .split button { font-size: 14px; padding-inline: 6px; }
+.render-mode button[aria-pressed=true], .split button[aria-pressed=true] { color: var(--mint); font-weight: 700; }
 .size-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px; }
 .size-fields.target-mode { grid-template-columns: minmax(0, 1fr); }
 .size-fields.dimension-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .dimension-fields small { grid-column: 1 / -1; }
 .size-fields label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; }
 .size-fields output { display: flex; align-items: center; min-height: 42px; color: var(--mint); font-size: 16px; }
-.size-fields select, .size-fields input[type=number], #realita-seed {
+.library-picker select, .size-fields select, .size-fields input[type=number], #realita-seed {
   width: 100%; min-width: 0; min-height: 42px; padding: 8px;
   font-size: 14px; font-weight: 400; color: inherit;
   background-color: var(--inset); border: 1px solid var(--rule); border-radius: 9px;
@@ -901,7 +1028,7 @@ onUnmounted(() => {
 .screen-state span { max-width: 42ch; font-size: 13px; }
 .history-title { margin-top: 6px; }
 .history { display: grid; gap: 7px; max-height: 280px; overflow: auto; padding: 4px; margin: -4px; }
-.realita .job { display: grid; grid-template-columns: 1fr auto auto; gap: 20px; align-items: center; text-align: left; font-size: 13px; font-variant-numeric: tabular-nums; }
+.realita .job { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 20px; align-items: center; text-align: left; font-size: 13px; font-variant-numeric: tabular-nums; height: auto; min-height: 68px; line-height: 1.5; white-space: normal; }
 .realita .job small { display: block; }
 @container (max-width: 800px) {
   .realita-layout { grid-template-columns: minmax(0, 1fr); }

@@ -25,6 +25,8 @@ REQUIRED_FILES = (
     "backend/app/realita_media.py",
     "backend/app/realita_node.py",
     "backend/app/realita_studio.py",
+    "backend/app/realita_inputs.py",
+    "backend/app/realita_outputs.py",
     "backend/app/realita_diagnostics.py",
     "backend/app/realita_engine_diagnostics.py",
     "backend/app/realita_system_info.py",

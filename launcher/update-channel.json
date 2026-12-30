@@ -1,16 +1,16 @@
 {
-  "release_id": "2026.12.30.5",
-  "release_order": 2026123005,
-  "display_version": "2026.12.30.5 数字人工作室 · 解除本地 GPU 利用率限制",
+  "release_id": "2026.12.31.1",
+  "release_order": 2026123101,
+  "display_version": "2026.12.31.1 数字人工作室 · 分段选择、固定景别与素材复用",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.30.5/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2026.12.31.1/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "本地数字人工作室不再因 GPU 瞬时利用率超过 12% 拒绝启动。诊断区分显卡复核与引擎加载，实际显存不足时明确提示 CUDA OOM。集群借卡及任务互斥保护不变。请等任务结束后安全更新并重启，无需另打补丁或重下模型。",
+  "notes": "数字人工作室可选自动分段或不分段（最长 154.625 秒），支持跟随原图、固定特写/半身/全身及自定义提示词。素材库分类复用角色图和音频，记住上次预检的素材。新成片自动保存到 output/数字人，可确认删除已结束任务及对应成片，不删素材。请等任务结束后安全更新并重启，无需重下模型或另打补丁。",
   "content_fingerprint": "a239ffb7bb7af61eeab15bacf35d4dc8319c607cb6bb88b1d6a291cb885ac437"
 }
