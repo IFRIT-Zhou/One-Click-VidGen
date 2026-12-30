@@ -26,6 +26,7 @@ _STAGES = {
 }
 _ERRORS = {
     'launch': '未能启动本地引擎进程',
+    'tokenizer': '数字人分词器缺失或无法读取，请检查本地 Tela 的 runtime/tela/assets/qwen2-tokenizer 目录',
     'cuda_arch': 'CUDA 内核与当前显卡架构不匹配',
     'cuda_driver': 'CUDA 驱动或运行库不兼容',
     'cuda_oom': '引擎报告 GPU 显存不足',
@@ -57,6 +58,7 @@ _WINDOWS_CODES = {
     0xC0000374: 'win_crash', 0xC0000409: 'win_crash',
 }
 _SIGNATURES = (
+    ('tokenizer', r'\btokenizer not found\b|\btokenizer: (?:cannot open|failed reading|malformed|empty vocab)\b'),
     ('cuda_arch', r'no kernel image is available|invalid device function|cudaErrorNoKernelImageForDevice|'
                   r'CUDA_ERROR_NO_BINARY_FOR_GPU|cudaErrorInvalidDeviceFunction|CUBLAS_STATUS_ARCH_MISMATCH|'
                   r'requires a build with Blackwell sm_120/sm_121 support|'
@@ -101,6 +103,7 @@ _VIRTUAL_ALLOC = re.compile(
 # Attribute an unclassified terminal error to a subsystem only when the text
 # identifies it. Never retain exception text or user paths.
 _SOURCES = {
+    'tokenizer': ('数字人分词器', r'\btokenizer(?: not found\b|:)'),
     'cuda': ('CUDA', r'\b(?:CUDA_ERROR_[A-Z_]+|cudaError[A-Za-z]+|cuda[A-Za-z]+\(|CUDA error:|Heap: )'),
     'blas': ('cuBLASLt', r'\b(?:cuBLASLt|dense_gemm:|CUBLAS_STATUS_)'),
     'host': ('系统内存', r'\b(?:alloc_host(?:_huge)?:|VirtualAlloc of )'),

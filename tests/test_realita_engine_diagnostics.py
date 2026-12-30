@@ -50,6 +50,20 @@ class EngineDiagnosticsTests(unittest.TestCase):
             self.assertEqual(facts['engine_exit_code'], code)
             self.assertEqual(facts['engine_error'], 'win_access')
 
+    def test_tokenizer_failures_identify_shared_resource_without_leaking_paths(self):
+        prefix = 'schedule source=explicit --knots steps=4 shift=5/3\ntela: '
+        for message in ('tokenizer not found: pass --tokenizer <dir> pointing to qwen2-tokenizer',
+                        'tokenizer not found (missing vocab.json): D:/private-user/数字人',
+                        'tokenizer: cannot open D:/private-user/merges.txt',
+                        'tokenizer: malformed vocab.json in D:/private-user/'):
+            with self.subTest(message=message):
+                facts = diag.summarize(prefix + message, 1)
+                self.assertEqual(facts['engine_stage'], 'schedule')
+                self.assertEqual(facts['engine_error'], 'tokenizer')
+                self.assertIn('分词器', diag.error_label(facts['engine_error']))
+                self.assertNotIn('private-user', repr(facts))
+        self.assertEqual(diag.summarize(prefix + 'unrelated error', 1)['engine_error'], 'unknown_exit')
+
     def test_single_pass_reports_decode_without_a_stream_handoff(self):
         trace = 'window_step phase=joint step=4/4 windows=2\ndecode video_vae: private.safetensors'
         facts = diag.summarize(trace, 1)

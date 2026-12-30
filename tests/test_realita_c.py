@@ -146,6 +146,20 @@ class DesktopTrialTests(unittest.TestCase):
 
 
 class RealitaCTests(unittest.TestCase):
+    def test_portable_engine_uses_shared_tokenizer_for_both_recipes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(c, 'ROOT', Path(tmp).resolve() / '数字人 OCV'):
+            (c.ROOT / 'runtime/realita/bin').mkdir(parents=True)
+            tokenizer = c.ROOT / 'runtime/tela/assets/qwen2-tokenizer'
+            tokenizer.mkdir(parents=True)
+            (tokenizer / 'vocab.json').touch()
+            engine, weight = c.components()
+            self.assertEqual(engine, c.ROOT / 'runtime/realita/bin/tela.exe')
+            for size in (c.media.canvas('portrait_single'), c.media.DEFAULT_CANVAS):
+                with self.subTest(size=size.id):
+                    cmd = c.command(engine, weight, 141, size=size, low_vram=True)
+                    self.assertEqual(cmd.count('--tokenizer'), 1)
+                    self.assertEqual(cmd[cmd.index('--tokenizer') + 1], str(tokenizer))
+
     def test_engine_pairs_reject_mixing_and_same_size_replacements(self):
         def spec(content):
             return len(content), hashlib.sha256(content).hexdigest()

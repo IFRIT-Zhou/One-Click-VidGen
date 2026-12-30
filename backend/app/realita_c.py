@@ -17,6 +17,7 @@ from .realita_system_info import ResourceSamples
 
 ROOT = lab.ROOT
 BIN = ROOT / 'tools/ffmpeg/bin'
+TOKENIZER = 'assets/qwen2-tokenizer'
 MODEL = 'diffusion_models/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors'
 CHECKPOINT = (20970387212, '98abf2489c2b8ec98592bf93378e885cdb255dfdb3d2b7dea45e70bdcb5bb8f7')
 # Each entry pins a complete pair. Never mix builds or reuse the ordinary Tela bin.
@@ -86,6 +87,8 @@ def readiness(*, verify=False, cancelled=None):
     for rel, spec in stock.items():
         if rel.startswith('assets/') or rel in ('bin/cudart64_13.dll', 'bin/cublasLt64_13.dll'):
             if not _match(ROOT / 'runtime/tela' / rel, spec, verify, cancelled):
+                if rel.startswith(TOKENIZER + '/'):
+                    return diagnostics.error_label('tokenizer') + '。'
                 return '本地 Tela 运行库或资源不完整，请先检查本地 Tela 组件。'
     shared = json.loads(Path(__file__).with_name('model_sources.json').read_text(encoding='utf8'))
     for rel, size in tela.WEIGHTS.items():
@@ -112,6 +115,8 @@ def command(engine: Path, weight: Path, frames: int, *, size: media.Canvas = med
     budget = '10gb' if single else ('12gb' if low_vram else '16gb')
     return [
         str(engine), 'render', '--checkpoint', str(weight), '--text-encoder', str(models / tela.ENCODER),
+        # The portable Realita executable cannot discover its sibling Tela assets.
+        '--tokenizer', str(ROOT / 'runtime/tela' / TOKENIZER),
         '--quant', 'dit=int8', '--quant', 'text=int8', '--quant', 'vae-video-enc=fp16',
         '--lora', f'{models / tela.LORA}:0.65:fold', '--sampler', 'euler',
         '--knots', knots, '--shift', '5/3' if single else '12/3',
