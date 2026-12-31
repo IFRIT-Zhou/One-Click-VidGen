@@ -122,6 +122,19 @@ class AiGuideTests(unittest.TestCase):
                      'H3_CONFIRMATION_REQUIRED', 'resume_kind', 'result.uri', 'http_download'):
             self.assertIn(term, assets)
 
+    def test_realita_is_separate_from_single_shot_lip_sync(self):
+        for entry in (BOOTSTRAP, read_guide()['content'], read_guide('capabilities')['content'],
+                      read_guide('creation')['content']):
+            self.assertIn('entry_points.realita', entry)
+            self.assertIn('Realita', entry)
+        assets = read_guide('assets')['content']
+        for suffix in ('options', 'inputs', 'upload', 'preflight', 'create',
+                       'status', 'cancel', 'logs', 'diagnostics', 'file'):
+            self.assertIn('ocv_realita_' + suffix, assets)
+        for term in ('回切表', '24 小时', 'confirm_rights=true', 'exclusive_gpu=true', 'auto_split',
+                     'max_continuous_ms', 'task_id', 'path.key', 'output_path', '256 MiB', '1–14 秒'):
+            self.assertIn(term, assets)
+
     def test_voice_design_is_discoverable_and_not_a_tts_shortcut(self):
         for entry in (BOOTSTRAP, read_guide()['content'], read_guide('capabilities')['content']):
             self.assertIn('文字设计音色', entry)

@@ -19,6 +19,9 @@ if not exist "%NPM%" (
 
 for %%D in ("%APPDATA%" "%LOCALAPPDATA%" "%TEMP%" "%XDG_CACHE_HOME%" "%npm_config_cache%") do if not exist "%%~D" mkdir "%%~D"
 
+"%ROOT_DIR%runtime\python\python.exe" -I -B -X utf8 "%ROOT_DIR%launcher\frontend_vite.py"
+if errorlevel 1 exit /b 1
+
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "try { $response = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri 'http://127.0.0.1:5173'; if ($response.StatusCode -eq 200) { exit 0 } } catch {}; exit 1" >nul 2>nul
 if not errorlevel 1 (

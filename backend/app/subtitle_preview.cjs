@@ -10,7 +10,12 @@ async function main() {
     const page = await browser.newPage();
     await page.setViewport({ width: Number(width), height: Number(height), deviceScaleFactor: 1 });
     await page.goto(pathToFileURL(htmlPath).href, { waitUntil: 'load', timeout: 10000 });
-    await page.evaluate(() => document.fonts.ready);
+    await page.evaluate(async () => {
+      for (const face of document.fonts) {
+        if (face.family.includes('OCVFont-')) await face.load();
+      }
+      await document.fonts.ready;
+    });
     await page.screenshot({ path: output });
   } finally { if (browser) await browser.close(); }
 }

@@ -604,6 +604,8 @@ from .image_profiles import router as image_profiles_router
 app.include_router(image_profiles_router)
 from .subtitle_preview import router as subtitle_preview_router
 app.include_router(subtitle_preview_router)
+from . import subtitle_fonts
+app.include_router(subtitle_fonts.router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -3247,8 +3249,8 @@ def open_step_mode_visual_preview_folder(job_id: str, request: Request) -> dict[
 
 @app.get("/api/subtitle-fonts")
 def list_subtitle_fonts(request: Request) -> dict[str, Any]:
-    require_user(request)
-    return {"fonts": system_subtitle_fonts()}
+    owner = int(require_user(request)["id"])
+    return {"fonts": system_subtitle_fonts(), "owner_id": owner, "imported": subtitle_fonts.list_fonts(owner)}
 
 
 @app.get("/api/jobs/{job_id}/subtitle-rendered-video")

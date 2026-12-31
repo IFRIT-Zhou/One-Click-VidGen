@@ -24,6 +24,8 @@ const device = ref(null)
 const trimEnabled = computed(() => Number.isSafeInteger(device.value?.max_duration_ms) && device.value.max_duration_ms > 0)
 const splitEnabled = computed(() => trimEnabled.value && Number.isSafeInteger(device.value?.max_continuous_ms) &&
   device.value.max_continuous_ms > 0)
+const continuousMs = computed(() => singleMode.value && device.value?.max_single_continuous_ms > 0
+  ? device.value.max_single_continuous_ms : device.value?.max_continuous_ms)
 const autoSplit = ref(true)
 function setSplit(enabled) {
   if (pending.value || !splitEnabled.value || autoSplit.value === enabled) return
@@ -33,6 +35,9 @@ function setSplit(enabled) {
 const fileLimit = source => source.key === 'audio' && device.value?.max_audio_mib > 0 ? device.value.max_audio_mib : source.limit
 const trimStart = ref('0')
 const trimDuration = ref('')
+// Browsers can round the duration of compressed audio. Display the length,
+// but let the decoder read to EOF for the whole file or the last range.
+const fillToEnd = ref(false)
 const audioLength = ref(0)
 const listening = ref(false)
 let player, previewTimer
@@ -40,6 +45,10 @@ const toMs = text => /^\d+(\.\d{1,3})?$/.test(text) ? Math.round(Number(text) * 
 const startMs = computed(() => toMs(trimStart.value))
 const durationMs = computed(() => trimDuration.value === '' ? null : toMs(trimDuration.value))
 const endMs = computed(() => durationMs.value === null ? audioLength.value : startMs.value + durationMs.value)
+const durationInput = computed(() => fillToEnd.value && startMs.value < audioLength.value
+  ? String((audioLength.value - startMs.value) / 1000) : trimDuration.value)
+const fullNeedsSplit = computed(() => splitEnabled.value && !autoSplit.value &&
+  audioLength.value > continuousMs.value && audioLength.value <= device.value.max_duration_ms)
 const rangeError = computed(() => {
   if (!trimEnabled.value) return ''
   if (!Number.isSafeInteger(startMs.value) || startMs.value >= 86400000) return '起点需为 0 到 24 小时以内的秒数，最多三位小数。'
@@ -49,16 +58,20 @@ const rangeError = computed(() => {
   if (audioLength.value && endMs.value > audioLength.value) return '选段超出音频范围，请缩短时长或留空到结尾。'
   if (endMs.value - startMs.value > device.value.max_duration_ms)
     return '单次最多生成 ' + device.value.max_duration_ms / 60000 + ' 分钟，请缩短选段。'
-  if (splitEnabled.value && !autoSplit.value && endMs.value - startMs.value > device.value.max_continuous_ms)
-    return '不分段最多 ' + device.value.max_continuous_ms / 1000 + ' 秒，请缩短选段或开启自动分段。'
+  if (splitEnabled.value && !autoSplit.value && endMs.value - startMs.value > continuousMs.value) {
+    const alternative = !singleMode.value && endMs.value - startMs.value <= device.value.max_single_continuous_ms
+      ? '要整段一次生成，可切换「省显存单采」或安装高清长时组件。' : ''
+    return '当前引擎不分段最多 ' + continuousMs.value / 1000 + ' 秒。' + alternative + '选「自动分段」仍会合成一个视频。'
+  }
   return ''
 })
 const matchesRange = result => trimEnabled.value
   ? result?.start_ms === startMs.value && result?.duration_ms === durationMs.value &&
     (splitEnabled.value ? result.auto_split === autoSplit.value && (autoSplit.value ||
-      (result.part_count === 1 && result.duration * 1000 <= device.value.max_continuous_ms)) : !Object.hasOwn(result, 'auto_split'))
+      (result.part_count === 1 && result.duration * 1000 <= continuousMs.value)) : !Object.hasOwn(result, 'auto_split'))
   : !Object.hasOwn(result, 'start_ms')
 const canAdvance = computed(() => !pending.value && !rangeError.value && durationMs.value && endMs.value < audioLength.value)
+const nextEndMs = computed(() => Math.min(endMs.value + durationMs.value, audioLength.value))
 const timestamp = ms => String(Math.floor(ms / 60000)).padStart(2, '0') + ':' +
   String(Math.floor(ms / 1000) % 60).padStart(2, '0') + (ms % 1000 ? '.' + String(ms % 1000).padStart(3, '0') : '')
 function readDuration(audio) {
@@ -93,16 +106,23 @@ async function listenRange() {
     error.value = '浏览器无法试听这段音频，仍可用本机预检。'
   }
 }
-function setRange(start, duration) {
+function setRange(start, duration, toEnd = false) {
   if (pending.value) return
   stopPreview()
   trimStart.value = start
   trimDuration.value = duration
+  fillToEnd.value = toEnd
   resetPreview()
+}
+function useWholeAudio() {
+  if (pending.value || audioLength.value > device.value.max_duration_ms) return
+  if (fullNeedsSplit.value) setSplit(true)
+  setRange('0', '', true)
 }
 function nextRange() {
   if (!canAdvance.value) return
-  setRange(String(endMs.value / 1000), endMs.value + durationMs.value > audioLength.value ? '' : trimDuration.value)
+  const last = nextEndMs.value === audioLength.value
+  setRange(String(endMs.value / 1000), last ? '' : trimDuration.value, last)
 }
 // Older servers forbid unknown request fields. Only offer controls they can honor.
 const presets = computed(() => device.value?.prompt_presets)
@@ -323,6 +343,7 @@ function clearSource(source) {
     player?.pause()
     trimStart.value = '0'
     trimDuration.value = ''
+    fillToEnd.value = false
     player = null
     audioLength.value = 0
   }
@@ -644,11 +665,11 @@ onUnmounted(() => {
           <div class="size-fields dimension-fields">
             <label>起始位置（秒）
               <input id="realita-start" type="number" min="0" step="0.001" :value="trimStart" :disabled="!!pending"
-                @input="setRange($event.target.value, trimDuration)" />
+                @input="setRange($event.target.value, trimDuration, fillToEnd)" />
             </label>
             <label>生成时长（秒）
               <input id="realita-duration" type="number" min="0.001" step="0.001" placeholder="留空到结尾"
-                :max="device.max_duration_ms / 1000" :value="trimDuration" :disabled="!!pending"
+                :max="device.max_duration_ms / 1000" :value="durationInput" :disabled="!!pending"
                 @input="setRange(trimStart, $event.target.validity.badInput ? 'invalid' : $event.target.value)" />
             </label>
           </div>
@@ -660,9 +681,14 @@ onUnmounted(() => {
           <div class="range-row">
             <button id="realita-listen" type="button" :disabled="!!pending || !!rangeError || !audioLength"
               @click="listenRange">{{ listening ? '停止试听' : '试听选段' }}</button>
-            <button id="realita-next-range" type="button" :disabled="!canAdvance" @click="nextRange">下一段</button>
-            <button id="realita-full-audio" type="button" :disabled="!!pending" @click="setRange('0', '')">使用整段</button>
+            <button id="realita-next-range" type="button" :disabled="!canAdvance" aria-describedby="realita-next-hint" @click="nextRange">下一段</button>
+            <button id="realita-full-audio" type="button" :disabled="!!pending || audioLength > device.max_duration_ms"
+              @click="useWholeAudio">{{ fullNeedsSplit ? '使用整段并自动分段' : '使用整段' }}</button>
           </div>
+          <small id="realita-next-hint" class="muted">
+            <template v-if="canAdvance">下一段：{{ timestamp(endMs) }} → {{ timestamp(nextEndMs) }}，只移动选区，不会开始生成。</template>
+            <template v-else>先填较短的时长，再点「下一段」向后选取相同时长，末段取到结尾。</template>
+          </small>
           <div v-if="splitEnabled" class="split" role="group" aria-label="长音频生成方式">
             <button id="realita-auto-split" type="button" :aria-pressed="autoSplit" :disabled="!!pending"
               @click="setSplit(true)">自动分段（推荐）</button>
@@ -670,12 +696,15 @@ onUnmounted(() => {
               @click="setSplit(false)">不分段</button>
           </div>
           <small v-if="autoSplit" class="muted">单次最多 {{ device.max_duration_ms / 60000 }} 分钟。超过 60 秒自动分段，合成一个视频。</small>
-          <small v-else class="muted">整段一次生成，最长 {{ device.max_continuous_ms / 1000 }} 秒，可避免分段拼接时的动作跳变。</small>
+          <small v-else class="muted">整段一次生成，最长 {{ continuousMs / 1000 }} 秒。引擎内部仍会分窗，不做分段拼接。</small>
           <small class="muted">不改原文件。时长增加可能增加显存消耗，建议先试 4 秒。</small>
           <small v-if="!rangeError && endMs - startMs > 60000 && autoSplit" class="warning">
-            长片耗时更久，也需要更多系统内存和磁盘空间。自动分段后合成一个视频，段与段之间人物姿势可能跳变。
+            长片需要更多内存和磁盘空间。预计自动分段为 {{ Math.ceil((endMs - startMs) / 60000) }} 段，合成一个视频，衔接处人物姿势可能跳变。
           </small>
-          <small v-else-if="!autoSplit && endMs - startMs > 60000" class="warning">长片不分段会占用更多显存和系统内存，可能中途失败。显存紧张时建议开启自动分段。</small>
+          <small v-else-if="!rangeError && !autoSplit && endMs - startMs > 60000" class="warning">
+            <strong v-if="endMs - startMs > device.experimental_after_ms">长时实验：</strong>
+            不分段会占用更多显存和系统内存，可能中途失败。不会自动改成分段或重试。
+          </small>
         </div>
         <div v-if="singleSizes.length" class="render-mode" role="group" aria-label="生成模式">
           <button type="button" :aria-pressed="!singleMode" :disabled="!!pending" @click="changeMode(false)">高清 4+2</button>

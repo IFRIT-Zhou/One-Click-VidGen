@@ -28,6 +28,48 @@ class DynamicExportLayoutTests(unittest.TestCase):
         p = export.presentation({'settings': {'ratio': '9:16'}, 'creation_parameters': {'video_orientation': 'landscape', 'subtitle_layouts': layouts}})
         self.assertEqual((p['size'], p['frame_scale']), (62, .8))
 
+    def _edit_layouts(self, record, layouts):
+        studio = export.studio
+        data = studio.ProjectSettingsEdit(revision=record['revision'], name='test', parameters={'subtitle_layouts': layouts})
+        with patch.object(studio, 'require_user', return_value={'id': 1}), patch.object(studio, 'directory'), \
+                patch.object(studio, 'read', return_value=record), patch.object(studio, 'save'):
+            return studio.edit_project_settings('layout', data, None)
+
+    def test_creation_settings_change_only_invalidates_export(self):
+        layouts = {'portrait': {'font': 'OCVFont-' + 'a' * 64, 'size': 62, 'frame_scale': .8},
+                   'landscape': {'font': 'Microsoft YaHei', 'background': False, 'color': '#aabbcc'}}
+        record = {'id': 'layout', 'status': 'completed', 'revision': 3, 'logs': [], 'references': [],
+                  'settings': {'ratio': '9:16'}, 'creation_parameters': {'dynamic_text_mode': 'visual_first'},
+                  'shots': [{'id': 's', 'image': 'keep.jpg', 'video': 'keep.mp4'}], 'export': {'raw': 'old.mp4'}}
+        shots = copy.deepcopy(record['shots'])
+        result = self._edit_layouts(record, layouts)
+        self.assertEqual(result['creation_parameters']['subtitle_layouts'], layouts)
+        self.assertEqual(export.presentation(result, user_id=1)['font'], layouts['portrait']['font'])
+        self.assertEqual(result['shots'], shots)
+        self.assertEqual(result['status'], 'video_review')
+        self.assertNotIn('export', result)
+        self.assertIsNone(result['edit_history'][-1]['shots'])
+
+    def test_empty_layout_in_legacy_settings_keeps_existing_export(self):
+        record = {'id': 'layout', 'status': 'completed', 'revision': 3, 'logs': [], 'references': [],
+                  'settings': {'ratio': '16:9'}, 'creation_parameters': {'dynamic_text_mode': 'visual_first'},
+                  'shots': [], 'export': {'raw': 'keep.mp4'}}
+        result = self._edit_layouts(record, {})
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result['export']['raw'], 'keep.mp4')
+
+    def test_creation_settings_reject_non_layout_fields_and_paths(self):
+        record = {'id': 'layout', 'status': 'draft', 'revision': 3, 'settings': {}, 'creation_parameters': {}}
+        before = copy.deepcopy(record)
+        for layouts in ([], {'other': {}}, {'portrait': []}, {'portrait': {'font_owner': 2}},
+                        {'portrait': {'font': 'OCVFont-fake'}}, {'portrait': {'font': r'C:\private\font.ttf'}},
+                        {'landscape': {'font': '/private/font.otf'}}, {'landscape': {'size': {'path': 'file'}}}):
+            with self.subTest(layouts=layouts):
+                with self.assertRaises(HTTPException) as caught:
+                    self._edit_layouts(record, layouts)
+                self.assertEqual(caught.exception.status_code, 422)
+                self.assertEqual(record, before)
+
     def test_subtitle_position_has_explicit_canvas(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); srt = root / 's.srt'

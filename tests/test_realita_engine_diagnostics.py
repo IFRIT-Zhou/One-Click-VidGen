@@ -14,6 +14,8 @@ class EngineDiagnosticsTests(unittest.TestCase):
         self.assertEqual(diag.ENGINE_BUILD, 'Tela-C-SM89:' + ':'.join(digest[:12] for _, digest in c.BUILD.values()))
         self.assertEqual(diag.DUAL_ENGINE_BUILD,
                          'Tela-C-SM89+SM120:' + ':'.join(digest[:12] for _, digest in c.DUAL_BUILD.values()))
+        self.assertEqual(diag.LONG_ENGINE_BUILD,
+                         'Tela-C-Long-SM89+SM120:' + ':'.join(digest[:12] for _, digest in c.LONG_BUILD.values()))
         for label in c.ENGINE_PAIRS:
             self.assertEqual(diag.safe_fields({'engine_build': label}), {'engine_build': label})
         self.assertEqual(diag.safe_fields({'engine_build': 'not-this-build', 'trial16': 1, 'engine_exit_code': True,
@@ -26,7 +28,7 @@ class EngineDiagnosticsTests(unittest.TestCase):
 
     def test_selection_and_render_counters_have_separate_bounds(self):
         maximum = dict(start_ms=86399999, duration_ms=1800000, target_frames=43200,
-                       part_index=30, part_count=30, frames=3711, chunks=219, chunks_total=219)
+                       part_index=30, part_count=30, frames=7213, chunks=425, chunks_total=425)
         self.assertEqual(diag.safe_fields(maximum), maximum)
         self.assertEqual(diag.safe_fields({k: v + 1 for k, v in maximum.items()}), {})
         self.assertEqual(diag.safe_fields(dict(start_ms=True, part_index=0, part_count=0,
@@ -38,7 +40,9 @@ class EngineDiagnosticsTests(unittest.TestCase):
         self.assertEqual((facts['planned_windows'], facts['windows']), (100, 100))
         self.assertEqual((facts['chunks'], facts['chunks_total']), (218, 219))
         self.assertNotIn('private', repr(facts))
-        self.assertNotIn('chunks', diag.summarize('native_chunk 219/220', 1))
+        self.assertEqual(diag.summarize('native_chunk 293/293', 1)['chunks_total'], 293)
+        self.assertEqual(diag.summarize('native_chunk 425/425', 1)['chunks_total'], 425)
+        self.assertNotIn('chunks', diag.summarize('native_chunk 425/426', 1))
 
     def test_segment_journal_reports_selection_and_current_render_only(self):
         with tempfile.TemporaryDirectory() as temp:

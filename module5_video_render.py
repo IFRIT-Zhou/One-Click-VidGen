@@ -325,9 +325,10 @@ def build_subtitle_burn_command(
         f"force_style='{force_style}'"
     )
     if os.getenv('OCV_PRESENTATION_JSON'):
-        from backend.app.subtitle_layout import from_env, write_ass
-        ass_path = write_ass(srt_path, output.with_suffix('.layout.ass'), from_env())
-        subtitle_filter = f"ass=filename='{_subtitle_filter_path(ass_path)}'"
+        from backend.app.subtitle_layout import ass_filter, from_env, write_ass
+        layout = from_env()
+        ass_path = write_ass(srt_path, output.with_suffix('.layout.ass'), layout)
+        subtitle_filter = ass_filter(ass_path, layout, _subtitle_filter_path)
     command = [
         str(ffmpeg or require_ffmpeg_binary()), "-y", "-i", str(source), "-vf", subtitle_filter,
         "-c:a", "copy", "-movflags", "+faststart",
@@ -848,17 +849,24 @@ def main() -> None:
     ensure_media_bridge()
     FINAL_DIR.mkdir(parents=True, exist_ok=True)
     source_html = html_path.read_text(encoding="utf-8")
-    from backend.app.subtitle_layout import apply_html, from_env, styled_srt
+    from backend.app.subtitle_layout import apply_html, font_file, from_env, styled_srt
+    render_mode = str(os.getenv("VIDEO_RENDER_VARIANT", "both")).strip().lower()
+    render_mode = render_mode if render_mode in {"subtitles", "raw", "both"} else "both"
+    if render_mode != 'raw':
+        font_file(from_env())  # Fail before rendering or removing any previous output.
     if os.getenv('OCV_PRESENTATION_JSON'):
         source_html = apply_html(source_html, from_env())
     subtitle_html = VISUAL_DIR / "index.with_subtitles.html"
     raw_html = VISUAL_DIR / "index.raw.html"
     browser_srt = styled_srt(srt_path, subtitle_html.with_suffix('.layout.srt'), from_env()) if os.getenv('OCV_PRESENTATION_JSON') else srt_path
-    subtitle_html.write_text(with_subtitles(source_html, browser_srt), encoding="utf-8")
+    def render_browser_subtitles():
+        # Never embed a user's font in the project's saved HTML or a raw-only render.
+        page = apply_html(source_html, from_env(), embed_font=True) if os.getenv('OCV_PRESENTATION_JSON') else source_html
+        subtitle_html.write_text(with_subtitles(page, browser_srt), encoding="utf-8")
+        render(subtitle_html, FINAL_DIR / "final_with_subtitles.mp4", "字幕版")
+
     raw_html.write_text(without_subtitles(source_html), encoding="utf-8")
 
-    render_mode = str(os.getenv("VIDEO_RENDER_VARIANT", "both")).strip().lower()
-    render_mode = render_mode if render_mode in {"subtitles", "raw", "both"} else "both"
     if render_mode not in {"subtitles", "both"}:
         (FINAL_DIR / "final_with_subtitles.mp4").unlink(missing_ok=True)
     if render_mode not in {"raw", "both"}:
@@ -890,12 +898,12 @@ def main() -> None:
                     if 'OCV_IMAGE_TRANSITION' in os.environ:
                         raise RuntimeError('字幕合成失败，转场纯净版已保留；未使用不同画面重新渲染：'+str(exc)) from exc
                     print(f"[WARN] FFmpeg 字幕压制不可用，自动回退 Hyperframes 字幕版：{exc}", flush=True)
-                    render(subtitle_html, FINAL_DIR / "final_with_subtitles.mp4", "字幕版")
+                    render_browser_subtitles()
             temporary_raw.unlink(missing_ok=True)
         else:
             print("渲染引擎：兼容模式 Hyperframes", flush=True)
             if render_mode == "subtitles":
-                render(subtitle_html, FINAL_DIR / "final_with_subtitles.mp4", "字幕版")
+                render_browser_subtitles()
             if render_mode in {"raw", "both"}:
                 render(raw_html, FINAL_DIR / "final_raw_presentation.mp4", "纯净版")
             if render_mode == "both":
@@ -907,7 +915,7 @@ def main() -> None:
                     )
                 except Exception as exc:
                     print(f"[WARN] FFmpeg 字幕压制不可用，自动回退 Hyperframes 字幕版：{exc}", flush=True)
-                    render(subtitle_html, FINAL_DIR / "final_with_subtitles.mp4", "字幕版")
+                    render_browser_subtitles()
     finally:
         subtitle_html.unlink(missing_ok=True)
         raw_html.unlink(missing_ok=True)

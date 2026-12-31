@@ -318,7 +318,9 @@ export function useStudio(w) {
     w.form.reference_image_notes={};w.form.reference_image_labels={};w.form.reference_image_kinds={};w.form.presenter_mode=false;w.form.presenter_reference_id=''
     w.referenceImageNames.value=[];w.protagonistReferenceImageError.value=''
     if(draft){
-      const autoAnalyze=w.form.auto_analyze_reference_images;Object.assign(w.form,draft.form)
+      const autoAnalyze=w.form.auto_analyze_reference_images
+      w.form.subtitle_layouts={}
+      Object.assign(w.form,draft.form)
       w.form._rerun_source_project=draft.rerun?String(draft.source_project_id||''):''
       w.form._rerun_source_revision=Number(draft.source_project_revision||0)
       w.form._rerun_base=draft.rerun_base||null
@@ -441,7 +443,7 @@ export function useStudio(w) {
         const changed=key=>JSON.stringify(w.form[key]??null)!==JSON.stringify(base[key]??null)
         const ttsChanged=JSON.stringify(rerunTtsSnapshot())!==JSON.stringify(w.form._rerun_tts_baseline||rerunTtsSnapshot())
         if(!ttsChanged){
-          const visualKeys=['intro_video_id','outro_video_id','dynamic_max_shot_duration','dynamic_cluster_duration_recommended','method','size','visual_pacing_preset','visual_min_duration','visual_target_duration','visual_max_duration','visual_max_slides','image_profile_id','image_resolution','visual_backend','video_orientation','video_render_variant','subtitle_font','subtitle_size','subtitle_color','subtitle_outline_color','subtitle_outline_width','subtitle_position','subtitle_margin_bottom']
+          const visualKeys=['intro_video_id','outro_video_id','dynamic_max_shot_duration','dynamic_cluster_duration_recommended','method','size','visual_pacing_preset','visual_min_duration','visual_target_duration','visual_max_duration','visual_max_slides','image_profile_id','image_resolution','visual_backend','video_orientation','video_render_variant','subtitle_layouts','subtitle_font','subtitle_size','subtitle_color','subtitle_outline_color','subtitle_outline_width','subtitle_position','subtitle_margin_bottom']
           const parameters={};for(const key of visualKeys)if(Object.hasOwn(w.form,key)&&changed(key))parameters[key]=w.form[key]
           const imagePoolChoice=taskImagePoolPreference(w.form)
           if(imagePoolChoice!==Boolean(base.use_cloud_image_pool))parameters.use_cloud_image_pool=imagePoolChoice

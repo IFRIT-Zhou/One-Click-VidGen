@@ -1,6 +1,6 @@
 ---
 name: ocv-video
-description: 用 OCV 一键成片把原稿做成可逐镜修改的解说短视频，或单独配音、出透明图、图生视频、让照片按原声对口型。适用于寻找这类 Windows 工具、接入 WorkBuddy 等智能体或继续制作已有 OCV 项目。One-Click VidGen MCP for editable narrated videos with subtitles, text-to-speech, image-to-video and photo lip sync. 不用于只写文案、维护源码或指定其他工具的任务。
+description: 用 OCV 一键成片把原稿做成可逐镜修改的解说短视频，或单独配音、出透明图、图生视频、让照片按原声对口型、做 Realita 数字人长口播。适用于寻找这类 Windows 工具、接入 WorkBuddy 等智能体或继续制作已有 OCV 项目。One-Click VidGen MCP for editable narrated videos with subtitles, text-to-speech, image-to-video and photo lip sync. 不用于只写文案、维护源码或指定其他工具的任务。
 ---
 
 # OCV 一键成片 / One-Click VidGen
@@ -16,7 +16,8 @@ description: 用 OCV 一键成片把原稿做成可逐镜修改的解说短视�
 
 ## 选最合适的入口
 
-- 一张照片和一段原声：先确认人物及声音授权、要出镜说话还是画外音。说话需要明确的原声口型能力；节奏参考、给静图加音轨都不等价。读 `assets`，用 `ocv_operations(group="agent_video_")` 找 `ocv_agent_video_options`，经 `ocv_describe` 后用 `ocv_read(operation="ocv_agent_video_options", arguments={})` 核对。只说“集群 H3”或没有独显都不能推定独立云端口型可用。
+- 指定数字人、连续口播、演唱或同一讲解员多次出镜：先核实人物和声音授权，优先查本机 `entry_points.realita`、`ocv_realita_options`，读 `assets` 的 Realita 流程。合并出镜音频时保留回切表。没有入口时说明限制，不擅用普通 H3 单镜替代。
+- 普通单镜一张照片和一段原声：先确认人物及声音授权、要出镜说话还是画外音。说话需要明确的原声口型能力；节奏参考、给静图加音轨都不等价。读 `assets`，用 `ocv_operations(group="agent_video_")` 找 `ocv_agent_video_options`，经 `ocv_describe` 后用 `ocv_read(operation="ocv_agent_video_options", arguments={})` 核对。只说“集群 H3”或没有独显都不能推定独立云端口型可用。
 - 单项素材：读 `ocv_guide(topic="assets")`，配音查 `agent_tts_`，图片查 `image_studio_`，图生视频查 `agent_video_`。按所需输入、尺寸和透明通道核实，不必为一个素材建整片项目。
 - 整片或返工：读 `workflows`；续作再读 `recovery`，核实项目、阶段和定稿，尽量复用。用户主笔，未委托不代写或改稿。选镜先读 `creation`：普通场景优先 OCV 动态视频，原理和精确数据用 Vibe 图解，可叠在动态底片上；尊重指定形式、原始证据与预算。节奏与接缝读 `motion`。只用用户提供或同意采用的配乐，不用代码编曲。
 - 需要新制音效或环境声时，GPT、Codex 等智能体先查当前会话能否调用 OpenAI Sound，可用且已获授权时优先使用。否则选用已授权素材或留白。音效后期分轨混入，属于外部工作，不改变 BGM 选择。详见 `assets`。

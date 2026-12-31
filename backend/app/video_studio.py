@@ -1310,6 +1310,33 @@ def sources(request: Request):
     return {'items': list_sources(require_user(request)['id'])}
 
 
+def _valid_subtitle_layouts(layouts):
+    """Persist sparse editor overrides only; font paths and ownership are server-side."""
+    from .subtitle_fonts import is_imported
+    if not isinstance(layouts, dict) or layouts.keys() - {'portrait', 'landscape'}:
+        return False
+    numbers = {'size', 'position', 'x_position', 'width_percent', 'max_chars', 'outline',
+               'opacity', 'frame_scale', 'frame_x', 'frame_y'}
+    for layout in layouts.values():
+        if not isinstance(layout, dict):
+            return False
+        for key, value in layout.items():
+            if key == 'font':
+                if not isinstance(value, str) or not re.fullmatch(r'[\w .()（）·&+-]{1,100}', value):
+                    return False
+                if value.startswith('OCVFont-') and not is_imported(value):
+                    return False
+            elif key in ('color', 'outline_color'):
+                if not isinstance(value, str) or not re.fullmatch(r'#[0-9a-fA-F]{6}', value):
+                    return False
+            elif key == 'background':
+                if not isinstance(value, bool):
+                    return False
+            elif key not in numbers or type(value) not in (int, float) or not 0 <= value <= 100:
+                return False
+    return True
+
+
 @router.post('/{identity}/settings')
 def edit_project_settings(identity: str, data: ProjectSettingsEdit, request: Request):
     user_id = int(require_user(request)['id'])
@@ -1345,11 +1372,17 @@ def edit_project_settings(identity: str, data: ProjectSettingsEdit, request: Req
             'visual_pacing_preset', 'visual_min_duration', 'visual_target_duration',
             'visual_max_duration', 'visual_max_slides', 'image_profile_id', 'dynamic_max_shot_duration', 'dynamic_cluster_duration_recommended',
             'image_resolution', 'visual_backend', 'video_orientation',
-            'video_render_variant', 'subtitle_font', 'subtitle_size', 'subtitle_color',
+            'video_render_variant', 'subtitle_layouts', 'subtitle_font', 'subtitle_size', 'subtitle_color',
             'subtitle_outline_color', 'subtitle_outline_width', 'subtitle_position',
             'subtitle_margin_bottom',
         }
         safe_parameters = {key: value for key, value in data.parameters.items() if key in safe_parameter_keys}
+        if 'subtitle_layouts' in safe_parameters:
+            if not _valid_subtitle_layouts(safe_parameters['subtitle_layouts']):
+                raise HTTPException(422, '字幕布局或字体参数无效，请检查横竖屏样式。')
+            if not safe_parameters['subtitle_layouts'] and 'subtitle_layouts' not in parameters:
+                # The classic editor supplies {} even for untouched pre-layout projects.
+                safe_parameters.pop('subtitle_layouts')
         from pydantic import TypeAdapter, ValidationError
         from .cloud_image_channel import ImageMethod, ImageSize
         try:
@@ -1396,7 +1429,7 @@ def edit_project_settings(identity: str, data: ProjectSettingsEdit, request: Req
         planning_parameter_keys = safe_parameter_keys - {
             'intro_video_id', 'outro_video_id',
             'dynamic_max_shot_duration', 'dynamic_cluster_duration_recommended',
-            'video_render_variant', 'subtitle_font', 'subtitle_size', 'subtitle_color',
+            'video_render_variant', 'subtitle_layouts', 'subtitle_font', 'subtitle_size', 'subtitle_color',
             'subtitle_outline_color', 'subtitle_outline_width', 'subtitle_position',
             'subtitle_margin_bottom',
         } - image_generation_keys

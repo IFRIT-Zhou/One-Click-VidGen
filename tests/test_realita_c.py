@@ -15,7 +15,7 @@ from backend.app import realita_c as c
 def trace(frames):
     chunks = (frames - 5) // 17 + 1
     t = (chunks - 1) * 5 + 2
-    windows = {107: 1, 124: 2, 481: 6, 1450: 17, 3711: 44}[frames]
+    windows = {107: 1, 124: 2, 481: 6, 1450: 17, 3711: 44, 4969: 59, 7213: 85}[frames]
     ticks = round(frames * 40 / 24)
     return '\n'.join([
         'schedule source=explicit --knots steps=6 shift=12/3 s0=first',
@@ -162,6 +162,83 @@ class DesktopTrialTests(unittest.TestCase):
 
 
 class RealitaCTests(unittest.TestCase):
+    def test_207s_song_and_300s_boundary_count_audio_not_alignment_padding(self):
+        for seconds, count, chunks in ((207, 4969, 293), (300, 7213, 425)):
+            samples = seconds * 48000
+            target, padded = c.media._plan_c(samples)
+            self.assertEqual((target, padded, (padded - 5) // 17 + 1), (seconds * 24, count, chunks))
+            info = dict(samples=samples, target_frames=target, frame_count=padded)
+            self.assertEqual(c._part_ranges(info, auto_split=False, continuous_ms=c.LONG_MAX_MS), [(0, info)])
+            if seconds == 207:
+                parts = c._part_ranges(info)
+                self.assertEqual([p['samples'] / 48000 for _, p in parts], [51.75] * 4)
+            c._audit(trace(count), count)
+            for engine, size in [(c.long_engine(), c.media.DEFAULT_CANVAS),
+                                 (Path('legacy'), c.media.canvas('vertical_single'))]:
+                cmd = c.command(engine, Path('unused'), count, size=size)
+                self.assertEqual(cmd[cmd.index('--frames') + 1], str(count))
+                self.assertEqual('--latent-upscaler' in cmd, not size.single_pass)
+            with self.assertRaises(ValueError):
+                c.command(Path('legacy'), Path('unused'), count)
+        target, padded = c.media._plan_c(samples + 1)
+        self.assertEqual(padded, 7213)
+        with self.assertRaisesRegex(ValueError, '300 秒'):
+            c._part_ranges(dict(samples=samples + 1, target_frames=target, frame_count=padded),
+                           auto_split=False, continuous_ms=c.LONG_MAX_MS)
+
+    def test_long_hd_requires_the_exact_side_by_side_pair(self):
+        def spec(data):
+            return len(data), hashlib.sha256(data).hexdigest()
+        builds = {c.diagnostics.LONG_ENGINE_BUILD: {'tela.exe': spec(b'exe'), 'tela.dll': spec(b'dll')}}
+        with tempfile.TemporaryDirectory() as root, patch.object(c, 'ROOT', Path(root).resolve()), \
+                patch.object(c, 'ENGINE_PAIRS', builds):
+            engine = c.long_engine()
+            self.assertEqual(c.continuous_limit_ms(), 154625)
+            self.assertEqual(c.continuous_limit_ms(single_pass=True), 300000)
+            engine.parent.mkdir(parents=True)
+            engine.write_bytes(b'exe')
+            engine.with_suffix('.dll').write_bytes(b'bad')
+            self.assertEqual(c.continuous_limit_ms(), 154625)
+            engine.with_suffix('.dll').unlink()
+            engine.with_suffix('.dll').write_bytes(b'dll')
+            self.assertEqual(c.continuous_limit_ms(), 300000)
+            (engine.parent / 'extra.dll').write_bytes(b'other')
+            self.assertEqual(c.continuous_limit_ms(), 154625)
+
+    def test_unbroken_song_selects_addon_only_for_long_hd_and_rechecks_before_lease(self):
+        args = Namespace(action='run', confirm_rights=True, exclusive_gpu=True, image=None,
+                         audio=None, prompt='test', output=None, auto_split=False)
+        info = dict(samples=207*48000, target_frames=4968, duration=207, frame_count=4969)
+        lease = Mock(return_value=nullcontext())
+        with tempfile.TemporaryDirectory() as temp, patch.object(c, 'ROOT', Path(temp).resolve()), \
+                patch.object(c.media, 'prepare_c', return_value=info), patch.object(c, 'readiness', return_value=''), \
+                patch.object(c, 'continuous_limit_ms', return_value=300000), \
+                patch.object(c, '_engine_build', return_value=c.diagnostics.DUAL_ENGINE_BUILD) as build, \
+                patch.object(c.lab, '_trial_lock', return_value=nullcontext()), \
+                patch.object(c.shutil, 'disk_usage', return_value=Namespace(free=9*1024**3)), \
+                patch.object(c, '_render') as render, patch.object(c.media, 'finish', return_value={}), \
+                patch.object(c.media, 'finish_parts') as join:
+            def run():
+                c.run_checked(args, gpu_lease=nullcontext, node_lease=lease, on_stage=Mock(), check_desktop=Mock())
+            args.size_id = 'custom_720x1280'
+            with self.assertRaisesRegex(ValueError, '引擎校验失败'):
+                run()
+            lease.assert_not_called()
+            render.assert_not_called()
+            for mode, label, engine in [
+                ('custom_720x1280', c.diagnostics.LONG_ENGINE_BUILD, c.long_engine()),
+                ('vertical_single', c.diagnostics.DUAL_ENGINE_BUILD, c.components()[0]),
+            ]:
+                args.size_id, build.return_value = mode, label
+                run()
+                render.assert_called_once()
+                self.assertEqual(render.call_args.args[0], engine)
+                self.assertEqual(render.call_args.args[3], 4969)
+                lease.assert_called_once_with(render_seconds=c._part_timeout(4969))
+                lease.reset_mock()
+                render.reset_mock()
+            join.assert_not_called()
+
     def test_continuous_never_splits_or_silently_discards_the_end(self):
         self.assertEqual(c.CONTINUOUS_MAX_MS, 154625)
         for samples in (1, 60 * 48000 + 1, 150 * 48000, 154625 * 48):

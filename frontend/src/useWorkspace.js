@@ -1385,6 +1385,9 @@ async function logout() {
     try { await api.cloudLogout() } catch { /* local logout must still proceed */ }
   }
   await api.logout()
+  form.subtitle_layouts = {}
+  visualPresentation.subtitle_layouts = {}
+  visualPresentation.projectId = ''
   session.value = { user: null, auth_mode: 'account', mysql: {} }
   parameterPresets.value = []
   selectedParameterPreset.value = ''

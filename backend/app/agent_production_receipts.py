@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from functools import lru_cache
+import os
 import re
 from typing import Annotated, Literal
 
@@ -21,9 +22,10 @@ _ASSETS = {
     'ocv_agent_video_create': 'video', 'ocv_agent_video_resume': 'video',
     'ocv_agent_video_cloud_confirm': 'video',
     'ocv_image_studio_create': 'image', 'ocv_image_studio_resume': 'image',
+    'ocv_realita_create': 'realita',
 }
 _BATCH = {'ocv_agent_video_batch_confirm', 'ocv_agent_video_batch_resume'}
-_MEDIA = {'tts': '配音', 'image': '图片', 'video': '视频', 'voice_design': '音色设计'}
+_MEDIA = {'tts': '配音', 'image': '图片', 'video': '视频', 'voice_design': '音色设计', 'realita': '数字人'}
 _EXPORTS = {'ocv_video_export': '动态成片导出', 'ocv_editor_create': '素材合成',
             'ocv_job_create': '项目成片', 'ocv_visual_render': '图文成片导出',
             'ocv_job_advance': '项目分步制作', 'ocv_job_resume': '项目续作'}
@@ -149,6 +151,43 @@ def _asset_item(asset):
     return dict(stage=stage, ref=asset['task_id'], status=status, detail=detail, channel=channel, cost=cost, **extra)
 
 
+def _realita_item(request, user, ref):
+    """Look up one owned job, not an image with the same unprefixed hex ID."""
+    from fastapi import HTTPException
+    from .auth import local_auth_enabled
+
+    if not local_auth_enabled() or os.getenv('OCV_REALITA_STUDIO', '1') != '1':
+        return None
+    try:
+        from . import realita_studio as studio
+        if studio._user(request) != user:
+            return None
+        with studio._LOCK:
+            library = studio.Library(studio.OUTPUT_DIR, user)
+            entry = studio._RECENT.get(user, {}).get(ref)
+            # The manual history also accepts orphaned legacy MP4s. A receipt
+            # needs a job record as well as the corresponding published clip.
+            record = entry[0] if entry else library.restore(ref)
+            if not record or record.get('id') != ref:
+                return None
+            state = record.get('status')
+            clip = library.clip(ref) if state == 'completed' else None
+            checked = clip is not None and clip.stat().st_size > 0
+    except (HTTPException, ImportError, OSError, ValueError):
+        return None
+    status, detail = 'unverified', '未找到可核对的数字人成片'
+    if checked:
+        status, detail = 'completed', '已核对数字人任务和成片文件'
+    elif state in ('running', 'canceling'):
+        status, detail = 'pending', '任务尚未结束'
+    elif state == 'canceled':
+        status, detail = 'failed', '任务已取消'
+    elif state == 'failed' and record.get('reason') != 'missing':
+        status, detail = 'failed', '生成失败'
+    return dict(stage=_MEDIA['realita'], ref=ref, status=status, detail=detail,
+                channel='本机 Realita · Tela', cost='本机处理，不扣 OCV 积分')
+
+
 def _cost_summary(items):
     # Only local evidence about the selected, distinct H3 jobs. A receipt is
     # not a wallet statement and does not identify which takes made the cut.
@@ -211,20 +250,35 @@ def render(request, user, entries, saved, *, include_recent=True):
     def linked_task(row):
         if row and row.get('status') == 'submitted' and row['operation'] in _ASSETS:
             ref = row.get('result_ref')
-            if _media(ref) == _ASSETS[row['operation']]:
-                return ref
+            media = _ASSETS[row['operation']]
+            if media == 'realita':
+                if isinstance(ref, str) and re.fullmatch(r'[0-9a-f]{32}', ref):
+                    return media, ref
+            elif _media(ref) == media:
+                return media, ref
         return None
+
+    # Bare 32-hex task IDs historically denoted images. Only a Realita
+    # submission by this account gives a reused ID digital-human provenance.
+    realita_refs = {row['result_ref'] for row in actions
+                    if row['operation'] == 'ocv_realita_create' and linked_task(row)}
+
+    def reused_key(ref):
+        return ('realita' if ref in realita_refs else _media(ref)), ref
 
     wanted = set()
     for _, _, rows, reused, _ in selections:
-        wanted.update(reused)
+        wanted.update(map(reused_key, reused))
         wanted.update(ref for row in rows if (ref := linked_task(row)))
-    ids = sorted(wanted)
+    ids = sorted(ref for media, ref in wanted if media != 'realita')
     found = {}
+    for media, ref in wanted:
+        if media == 'realita' and (item := _realita_item(request, user, ref)):
+            found[media, ref] = item
     # An empty ids query would enumerate unrelated manual tasks. Never issue it.
     for start in range(0, len(ids), 50):
         batch = assets(request, ids=','.join(ids[start:start + 50]), limit=50)
-        found.update((a['task_id'], _asset_item(a)) for a in batch['items'])
+        found.update(((a['kind'], a['task_id']), _asset_item(a)) for a in batch['items'])
 
     @lru_cache(maxsize=None)
     def verified_export(op, ref, revision, submitted_at):
@@ -238,10 +292,13 @@ def render(request, user, entries, saved, *, include_recent=True):
             item.update(status='failed', detail='请求未成功')
         elif state == 'submitted':
             if op in _ASSETS:
-                ref = linked_task(row)
-                if ref in found:
-                    return found[ref]
-                item.update(ref=ref or '', detail='已提交，未找到可核对的素材记录')
+                key = linked_task(row)
+                if key in found:
+                    return found[key]
+                if _ASSETS[op] == 'realita':
+                    item.update(detail='已提交，未找到可核对的本机数字人任务')
+                else:
+                    item.update(ref=key[1] if key else '', detail='已提交，未找到可核对的素材记录')
             else:
                 ref = row.get('result_ref') or row.get('project', '')
                 if isinstance(ref, str) and (re.fullmatch(_JOB_ID, ref) or re.fullmatch(_PLAN_ID, ref)):
@@ -265,7 +322,7 @@ def render(request, user, entries, saved, *, include_recent=True):
                     continue
                 seen.add(ref)
             items.append({**resolve(row), 'time': row['time']})
-        for ref in reused:
+        for ref in map(reused_key, reused):
             if ref in seen:
                 continue
             if ref in found:

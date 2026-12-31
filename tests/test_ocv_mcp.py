@@ -1199,6 +1199,22 @@ class McpAdapterTests(unittest.TestCase):
                 offset = page['next_offset']
             self.assertEqual(rows, raw[field])
 
+    def test_realita_large_history_keeps_setup_and_last_selection(self):
+        self.adapter.status()
+        owner = self.adapter.authenticate(self.backend)
+        rows = [{'id': str(i), 'name': 'x' * 1000} for i in range(40)]
+        for field, settings in (
+            ('jobs', dict(max_continuous_ms=154625, ready=True, prompt_presets={'wide': '全身'},
+                          sizes=[{'id': 'portrait_hd'}], gpu={'available': True})),
+            ('assets', dict(last={'image_id': '1', 'audio_id': '2'}, directory='workspace/input/realita/1')),
+        ):
+            result = self.adapter.compact(owner, {field: rows, **settings})
+            summary = result['summary']
+            self.assertNotIn(field, summary)
+            self.assertEqual({k: summary[k] for k in settings}, settings)
+            page = self.adapter.result(result['result_id'], summary[field + '_pointer'], 10, 1)
+            self.assertEqual(page['items'][0]['id'], '10')
+
     def test_large_results_paged_and_user_scoped(self):
         self.adapter.status()
         owner = self.adapter.authenticate(self.backend)

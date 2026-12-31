@@ -2222,7 +2222,7 @@ class VisualEditor:
                     from .subtitle_layout import presentation_env
                     job.request.update(presentation or {})
                     job.request['video_render_variant'] = mode
-                    render_env.update(presentation_env(job.request))
+                    render_env.update(presentation_env(job.request, user_id=job.user_id))
                     render_env["PYTHONUTF8"] = "1"
                     render_env["OCV_RENDER_WORKSPACE_DIR"] = str(render_root)
                     bgm_manifest_path = project_dir / "other" / "BGM设置.json"

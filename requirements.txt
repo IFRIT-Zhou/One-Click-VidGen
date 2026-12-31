@@ -45,6 +45,7 @@ numpy==1.26.2
 librosa==0.10.2.post1
 soundfile==0.13.1
 ffmpeg-python==0.2.0
+Pillow>=10.1
 opencv-python==4.9.0.80
 omegaconf==2.3.0
 safetensors==0.5.2

@@ -1,4 +1,5 @@
 """Shared canvas and subtitle geometry for browser, libass and previews."""
+import base64
 import html
 import json
 import os
@@ -8,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 
 
-def normalize(request=None):
+def normalize(request=None, *, user_id=None):
     request = request if isinstance(request, dict) else {}
     portrait = request.get('video_orientation') == 'portrait'
     saved = request.get('subtitle_layouts') or {}
@@ -26,6 +27,7 @@ def normalize(request=None):
         return value if re.fullmatch(r'#[0-9a-fA-F]{6}', value) else default
     font = ' '.join(re.sub(r'[^\w\s\-\u3400-\u9fff]', '', str(values.get('font') or 'Microsoft YaHei')).split())[:100]
     return dict(width=1080 if portrait else 1920, height=1920 if portrait else 1080,
+                font_owner=user_id,
                 portrait=portrait, font=font, size=number('size',56 if portrait else 36,20,100),
                 position=number('position',75 if portrait else 95,10,96),
                 x_position=number('x_position',50,5,95),
@@ -40,14 +42,17 @@ def normalize(request=None):
 
 def from_env():
     try:
-        return normalize(json.loads(os.getenv('OCV_PRESENTATION_JSON','{}')))
+        data = json.loads(os.getenv('OCV_PRESENTATION_JSON','{}'))
+        return normalize(data, user_id=data.get('font_owner') if isinstance(data, dict) else None)
     except (ValueError,TypeError):
         return normalize()
 
 
-def presentation_env(request):
+def presentation_env(request, *, user_id=None):
     from .illustrated_transitions import normalize
     data = {key: request.get(key) for key in ('video_orientation','subtitle_layouts')}
+    # Owner comes from the job, never from a submitted/reopened project.
+    data['font_owner'] = user_id
     result = {'OCV_PRESENTATION_JSON':json.dumps(data,ensure_ascii=False)}
     result['OCV_IMAGE_TRANSITION']=normalize(request.get('image_transition'))
     if data['video_orientation'] == 'portrait':
@@ -62,21 +67,39 @@ def wrap(text, layout):
     return '\n'.join(text[i:i+limit] for i in range(0,len(text),limit))
 
 
-def css(layout):
+def font_file(layout):
+    """Resolve a private ID at render time, never accept client-supplied paths."""
+    key = layout['font']
+    if not key.startswith('OCVFont-'):
+        return None
+    from . import subtitle_fonts
+    owner = layout.get('font_owner')
+    if type(owner) is not int or not subtitle_fonts.is_imported(key):
+        raise ValueError('无法识别项目使用的字幕字体，请重新导入或选择其他字体。')
+    return subtitle_fonts.resolve(owner, key)
+
+
+def css(layout, *, embed_font=False):
     p=layout
+    face = ''
+    if embed_font and (path := font_file(p)):
+        # Only used in temporary browser documents, not project HTML or raw video.
+        data = base64.b64encode(path.read_bytes()).decode('ascii')
+        face = (f'@font-face{{font-family:"{p["font"]}";font-weight:600;'
+                f'src:url("data:font/{path.suffix[1:]};base64,{data}")}}')
     background=f"rgba(7,24,52,{p['opacity']})" if p['background'] else 'transparent'
-    return f'''html,body{{width:{p['width']}px!important;height:{p['height']}px!important}}
+    return face + f'''html,body{{width:{p['width']}px!important;height:{p['height']}px!important}}
     #subtitle-overlay{{top:{p['position']}%!important;left:{p['x_position']}%!important;width:{p['width_percent']}%!important;height:auto!important;transform:translate(-50%,-50%);padding:0!important;overflow:visible!important}}
     .subtitle-inner{{font-family:"{p['font']}","Microsoft YaHei",sans-serif!important;font-size:{p['size']}px!important;line-height:1.2!important;color:{p['color']}!important;white-space:pre-wrap;overflow-wrap:anywhere;max-height:none!important;max-width:100%!important;background:{background}!important;-webkit-text-stroke:{p['outline']*2}px {p['outline_color']};paint-order:stroke fill;padding:5px 12px!important}}
     ''' + ('.poster-item{left:0!important;top:0!important;width:100%!important;height:100%!important}' if p['portrait'] else '.poster-item{left:2.1875%!important;top:5%!important;width:95.625%!important;height:85%!important}')
 
 
-def apply_html(page, layout):
+def apply_html(page, layout, *, embed_font=False):
     page=re.sub(r'<style id="ocv-presentation">.*?</style>', '', page, flags=re.DOTALL)
     page=re.sub(r'data-width="\d+"',f'data-width="{layout["width"]}"',page)
     page=re.sub(r'data-height="\d+"',f'data-height="{layout["height"]}"',page)
     page=page.replace("lines.slice(2).join(' ')", "lines.slice(2).join('\\n')")
-    return page.replace('</head>','<style id="ocv-presentation">'+css(layout)+'</style></head>',1)
+    return page.replace('</head>','<style id="ocv-presentation">'+css(layout, embed_font=embed_font)+'</style></head>',1)
 
 
 @lru_cache(maxsize=128)
@@ -125,8 +148,25 @@ def styled_srt(source, target, layout):
     return target
 
 
+def ass_filter(ass, layout, escape):
+    result = f"ass=filename='{escape(ass)}'"
+    if path := font_file(layout):
+        # Only expose this selected face, never the entire user's library.
+        result += f":fontsdir='{escape(path.parent)}'"
+    return result
+
+
 def write_ass(source, target, layout):
     p=layout
+    family = p['font']
+    if path := font_file(p):
+        from PIL import ImageFont
+        from . import subtitle_fonts
+        face = ImageFont.truetype(str(path), 1000)
+        family = subtitle_fonts.describe(p['font_owner'], p['font'])['family']
+        scale = max(0.75, min(2.0, sum(face.getmetrics()) / 1000))
+    else:
+        scale = ass_font_scale(family)
     def col(value,alpha=0):
         return f'&H{alpha:02X}'+value[5:7]+value[3:5]+value[1:3]
     def stamp(value):
@@ -139,7 +179,7 @@ WrapStyle: 2
 ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{p['font']},{p['size']*ass_font_scale(p['font']):.3f},{col(p['color'])},&H000000FF,{col(p['outline_color'])},&HFF000000,-1,0,0,0,100,100,0,0,1,{p['outline']},0,5,0,0,0,1
+Style: Default,{family},{p['size']*scale:.3f},{col(p['color'])},&H000000FF,{col(p['outline_color'])},&HFF000000,-1,0,0,0,100,100,0,0,1,{p['outline']},0,5,0,0,0,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 '''

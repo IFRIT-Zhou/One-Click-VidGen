@@ -314,3 +314,16 @@ get|GET|/{job_id}|read|读取素材合成进度与日志。
 assets|GET|/{job_id}/assets|read|读取素材合成任务成果清单。
 artifact|GET|/{job_id}/artifacts/{filename}|read|下载素材合成结果。|download
 ''')
+
+group('realita_', '/api/realita', '''
+options|GET|/status|read|本地 Realita 数字人工作室：长口播、主持人出镜、唱歌优先。查看组件 ready、gpu.available、busy、显存、可选尺寸 sizes / single_sizes、提示词 prompt_presets、分段限制和最近任务 jobs。不建项目，不调用普通 H3 单镜或集群。
+inputs|GET|/inputs|read|列出本账号数字人专用素材库，按 kind=image/audio 取完整 id；last 是上次预检选择，不代表本次授权。已有素材无需重复上传。
+upload|POST|/inputs|edit|将一份已授权角色图或原声存入本机数字人素材库，相同内容复用。顶层 local_path，回执 result.data.asset.id。图片最多 30 MiB，音频最多 100 MiB；大音频可先放入工作室素材库。|upload
+preflight|POST|/preflight|edit|预检并记住本次数字人素材，不启动模型。body.image_id、audio_id 来自数字人素材库，确认有权使用才传 confirm_rights=true。按毫秒传 start_ms、duration_ms；可选 auto_split 和 size_id。核对时长、段数、帧数与输出尺寸。
+create|POST|/jobs|generate|本机 Realita 数字人，非普通单镜对口型。复用 24 小时内成功预检的素材、选段、尺寸和分段方式。经用户确认素材权利和显卡独占后提交，按回执 task_id 查 ocv_realita_status，不重复生成。
+status|GET|/jobs/{key}|read|用数字人任务完整 id 读取进度、错误、Seed 和结果。仅 completed 表示完成；output_path 为本机成片相对位置，可用 ocv_realita_file 取回。
+logs|GET|/jobs/{key}/logs|read|查看本机数字人任务脱敏日志和阶段，不重新生成。
+file|GET|/jobs/{key}/clip|read|取回已完成的数字人 MP4 到 MCP 缓存，超过 256 MiB 在 OCV 本机按 output_path 取原件。|download
+diagnostics|GET|/jobs/{key}/diagnostics|read|按需获取已结束任务的脱敏诊断 ZIP 到本机缓存，含设备与环境信息。分享前需用户确认，不自动上传。|download
+cancel|POST|/jobs/{key}/cancel|edit|只取消指定的本机数字人任务，按完整 id 核对后再操作。随后查 ocv_realita_status，canceling 并非已取消。
+''')

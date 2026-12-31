@@ -61,6 +61,49 @@ def object_schema(properties=None, required=None):
             'required': required or [], 'additionalProperties': False}
 
 
+REALITA_MEDIA = ('image_id', 'audio_id', 'confirm_rights', 'size_id', 'start_ms', 'duration_ms', 'auto_split')
+
+
+def _realita_contract(op, properties, required):
+    """Do not give an older studio an approval intended for a selected time range."""
+    if '{key}' in op.path:
+        key = properties.get('path', {}).get('properties', {}).get('key')
+        if not key or key.get('type') != 'string' or 'path' not in required:
+            return False
+        key.update(pattern='^[a-f0-9]{32}$', description='任务的完整 id，不能只用页面显示的末 8 位。')
+    if op.name == 'ocv_realita_upload':
+        return 'local_path' in required
+    if op.name not in ('ocv_realita_create', 'ocv_realita_preflight'):
+        return True
+    body = properties.get('body', {})
+    fields = body.get('properties', {})
+    create = op.name == 'ocv_realita_create'
+    names = set(REALITA_MEDIA)
+    if create:
+        names.update(('exclusive_gpu', 'prompt', 'system_prompt', 'seed_locked', 'seed'))
+    if 'body' not in required or not names <= fields.keys():
+        return False
+    if not {'image_id', 'audio_id'} <= set(body.get('required', [])):
+        return False
+    if (not isinstance(fields['size_id'].get('default'), str)
+            or fields['start_ms'].get('default') != 0
+            or fields['auto_split'].get('default') is not True):
+        return False
+    for field in ('confirm_rights', 'exclusive_gpu') if create else ('confirm_rights',):
+        if fields[field].get('type') != 'boolean':
+            return False
+        fields[field]['const'] = True
+        if field not in body.setdefault('required', []):
+            body['required'].append(field)
+    fields['size_id']['description'] = '从 options.sizes（高清 4+2）或 single_sizes（四步单采）取 id，也可用 custom_720x1280 等自定义成片尺寸。'
+    fields['auto_split']['description'] = ('默认 true：超过 60 秒自动分段；false：高清按 options.max_continuous_ms，'
+                                           '单采按 max_single_continuous_ms（缺省沿用高清），单位毫秒。')
+    fields['duration_ms']['description'] = '毫秒；不填表示从 start_ms 到原声末尾。试镜 4 秒填 4000。'
+    if create:
+        fields['system_prompt']['description'] = '默认跟随原图。固定景别传 options.prompt_presets 中对应的完整文本，不是键名。自定义可留空，至少填写 prompt 或 system_prompt。'
+    return True
+
+
 def bind(document):
     bound, unavailable = {}, []
     for op in OPERATIONS:
@@ -213,8 +256,15 @@ def bind(document):
                         '无需 GPT 会员；均只生成预览，不自动采用。')
                 needed = properties['body'].setdefault('required', [])
                 needed.extend(k for k in ('confirm_cloud', 'max_image_requests') if k not in needed)
+        if op.name.startswith('ocv_realita_') and not _realita_contract(op, properties, required):
+            unavailable.append(op.name)
+            continue
         for placeholder in re.findall(r'{(\w+)}', op.path):
             if placeholder not in properties.get('path', {}).get('properties', {}):
                 raise ValueError(f'Missing path contract: {op.name}/{placeholder}')
         bound[op.name] = (op, object_schema(properties, required))
+    if 'ocv_realita_create' in bound and not all('ocv_realita_' + action in bound
+            for action in ('options', 'inputs', 'preflight', 'status', 'file', 'cancel')):
+        del bound['ocv_realita_create']
+        unavailable.append('ocv_realita_create')
     return bound, unavailable

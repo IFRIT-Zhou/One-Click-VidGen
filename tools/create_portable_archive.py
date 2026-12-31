@@ -43,6 +43,12 @@ def is_excluded(relative: Path, *, without_local_tts: bool = False, without_loca
     # edition. Its optional weights and locally provisioned interpreter are
     # never application files; in particular they are not an ordinary upgrade.
     lower = tuple(p.lower() for p in parts)
+    # Runtime root files are local state (including the user database and
+    # diagnostics). Only the explicitly staged component subdirectories ship.
+    if len(lower) == 2 and lower[0] == 'runtime':
+        return True
+    if lower[:2] in {('models', 'vibe_ocr'), ('runtime', 'drama3-eval')}:
+        return True
     if lower and (lower[0].startswith(('puppeteer_dev_chrome_profile-', '.tmp_diagnostic_', 'tmp'))
                   or lower[0] == 'runtime' and len(lower) > 1 and lower[1] in {
                       'release_packages', 'dev', 'ui-handoff', 'patches', 'ocv_mcp', 'agent-mailbox'}):
@@ -101,7 +107,6 @@ def is_excluded(relative: Path, *, without_local_tts: bool = False, without_loca
         ("runtime", "npm-cache"),
         ("runtime", "temp"),
         ("runtime", "agent-mailbox"),
-        ("runtime", "drama3-eval"),
         ("runtime", "ocv_mcp"),
     }:
         return True

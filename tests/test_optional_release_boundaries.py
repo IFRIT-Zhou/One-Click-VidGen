@@ -32,7 +32,9 @@ class OptionalReleaseBoundaries(unittest.TestCase):
             self.assertTrue(is_excluded(Path(path)), path)
 
     def test_private_optional_runtimes_never_packaged(self):
-        for path in ('runtime/drama3-eval/engine/audiocpp_cli.exe',
+        for path in ('runtime/app.sqlite3', 'Runtime/APP.SQLITE3-wal', 'runtime/security_scan_results.json',
+                     'models/vibe_ocr/.cache/test', 'Runtime/Drama3-eval/ocv-test.txt',
+                     'runtime/drama3-eval/engine/audiocpp_cli.exe',
                      'runtime/drama3-eval/models/model.gguf',
                      'runtime/ocv_mcp/http-token.txt',
                      'runtime/agent-mailbox/messages/private.txt'):

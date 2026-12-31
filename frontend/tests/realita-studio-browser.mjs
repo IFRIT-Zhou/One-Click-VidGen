@@ -68,7 +68,7 @@ try {
   const origin = server.resolvedUrls.local[0]
   const errors = [], submits = [], checks = []
   let occupied = true, coordinated, uploads = 0, supportsSingle = true, supportsControls = true
-  let supportsLibrary = false, last = null, inputUploads = 0
+  let supportsLibrary = false, last = null, inputUploads = 0, sourceMs = 300000
   const bodies = {}, deletes = []
   const inputs = ['image', 'audio'].map(kind => ({
     kind, id: kind + '_saved', name: kind.repeat(35) + (kind === 'image' ? '.png' : '.wav'),
@@ -136,8 +136,7 @@ try {
         checks.push(check)
         const { start_ms, duration_ms, auto_split } = check
         if (supportsLibrary) last = { image_id: check.image_id, audio_id: check.audio_id }
-        const sourceMs = supportsLibrary ? 1000 : 300000
-        const duration = supportsControls ? (duration_ms ?? (sourceMs - start_ms)) / 1000 : 60
+        const duration = supportsControls ? (duration_ms ?? ((supportsLibrary ? 1000 : sourceMs) - start_ms)) / 1000 : 60
         return reply({ can_generate: true, duration, target_frames: Math.round(duration * 24), ...sizeInfo(req),
           ...(supportsControls && { start_ms, duration_ms, auto_split, part_count: auto_split ? Math.ceil(duration / 60) : 1 }) })
       }
@@ -242,7 +241,7 @@ try {
   await input(start, 250)
   await page.click('#realita-next-range')
   assert.equal(Number(await value(start)), 280)
-  assert.equal(await value(duration), '', 'partial last segment runs to the end')
+  assert.equal(await value(duration), '20', 'partial last segment displays remaining seconds')
   assert.equal(await page.$eval('#realita-next-range', el => el.disabled), true)
   for (const [offset, length] of [[300, ''], [299, 2], [20, 0], [-1, 30]]) {
     await input(start, offset)
@@ -252,7 +251,7 @@ try {
   }
   await page.click('#realita-full-audio')
   assert.equal(Number(await value(start)), 0)
-  assert.equal(await value(duration), '')
+  assert.equal(await value(duration), '300')
   await page.click('.wide:not(.primary)')
   await page.waitForSelector('.report')
   assert.deepEqual(range(checks.at(-1)), [0, null])
@@ -542,6 +541,87 @@ try {
   assert.equal(await page.$eval('.history .job', el => el.title), 'active1')
   assert.equal(await value(savedImage), inputs[0].id)
   assert.equal(await value(savedAudio), inputs[1].id)
+
+  // A three-minute-plus song: changing the selection must never start a render.
+  supportsLibrary = false
+  sourceMs = 207000
+  await page.reload()
+  await page.waitForSelector(system)
+  await page.evaluate(chooseFixture, sourceMs / 1000, true)
+  await page.waitForFunction(() => document.querySelector('audio')?.duration === 207)
+  const next = '#realita-next-range', full = '#realita-full-audio'
+  const selected = async () => [await value(start), await value(duration)]
+  const preflight = async () => {
+    await page.click('.wide:not(.primary)')
+    await page.waitForSelector('.report')
+    return checks.at(-1)
+  }
+  const submissionsBefore = submits.length, checksBefore = checks.length
+  assert.deepEqual(await selected(), ['0', ''])
+  await page.click(rights)
+  await input(start, 12)
+  await input(duration, 30)
+  await page.click(continuous)
+  await page.click(full)
+  assert.ok(await pressed(autoSplit))
+  assert.deepEqual(await selected(), ['0', '207'])
+  assert.equal(await page.$eval(next, el => el.disabled), true)
+  assert.equal(checks.length, checksBefore)
+  const all = await preflight()
+  assert.deepEqual(range(all), [0, null], 'whole-file selection uses the actual decoded end')
+  assert.equal(all.auto_split, true)
+  assert.match(await page.$eval('.report', el => el.innerText), /自动分 4 段/)
+  await page.click(continuous)
+  assert.match(await page.$eval('.audio-range [role=alert]', el => el.innerText), /154\.625.*自动分段/)
+  assert.match(await page.$eval(full, el => el.innerText), /使用整段并自动分段/)
+  assert.equal(await page.$eval('.wide:not(.primary)', el => el.disabled), true)
+  await page.click(full)
+  assert.ok(await pressed(autoSplit))
+  assert.equal(await page.$('.audio-range [role=alert]'), null)
+  assert.deepEqual(await selected(), ['0', '207'])
+  await input(duration, 60)
+  for (const pair of [['60', '60'], ['120', '60'], ['180', '27']]) {
+    await page.click(next)
+    assert.deepEqual(await selected(), pair)
+  }
+  assert.equal(await page.$eval(next, el => el.disabled), true)
+  assert.equal(checks.length, checksBefore + 1, 'selection buttons must not trigger preflight')
+  assert.deepEqual(range(await preflight()), [180000, null], 'last partial range runs to EOF')
+  await input(duration, 26)
+  await input(duration, 27)
+  assert.deepEqual(range(await preflight()), [180000, 27000], 'typed duration is explicit even at EOF')
+  // Old HD engine, current single-pass backend, then the side-by-side HD build.
+  controls.max_single_continuous_ms = 300000
+  controls.experimental_after_ms = 154625
+  for (const upgraded of [false, true]) {
+    if (upgraded) controls.max_continuous_ms = 300000
+    await page.reload()
+    await page.waitForSelector(system)
+    await page.evaluate(chooseFixture, 207, true)
+    await page.waitForFunction(() => document.querySelector('audio')?.duration === 207)
+    await page.click(rights)
+    await page.click(continuous)
+    if (!upgraded) {
+      assert.match(await page.$eval('.audio-range [role=alert]', el => el.innerText), /省显存单采.*高清长时组件/)
+      await page.click('.render-mode button:last-of-type')
+    }
+    await page.click(full)
+    assert.deepEqual(await selected(), ['0', '207'])
+    assert.ok(await pressed(continuous))
+    assert.match(await page.$eval('.audio-range .warning', el => el.innerText), /长时实验.*显存.*内存/s)
+    const whole = await preflight()
+    assert.deepEqual(range(whole), [0, null])
+    assert.equal(whole.auto_split, false)
+    assert.equal(whole.size_id.endsWith('_single'), !upgraded)
+    assert.match(await page.$eval('.report', el => el.innerText), /整段生成，不拼接/)
+    if (!upgraded) {
+      await page.click('.render-mode button:first-of-type')
+      assert.equal(await page.$eval('.wide:not(.primary)', el => el.disabled), true)
+      assert.equal(await page.$('.report'), null)
+    }
+  }
+  assert.equal(submits.length, submissionsBefore)
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   assert.deepEqual(errors, [])
   console.log('Realita: crop, audio ranges, split modes and playback, GPU guards, preflight, framing, seeds, cancel, clip navigation, input library, deletion and legacy API passed')
 } finally {

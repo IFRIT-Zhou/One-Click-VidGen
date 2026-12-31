@@ -71,8 +71,10 @@ def _ready() -> str:
 def _args(user: int, data: Inputs, output: Path | None = None) -> Namespace:
     if not data.confirm_rights:
         raise HTTPException(422, '请先确认有权使用这张图片和原声。')
-    if not data.auto_split and (data.duration_ms or 0) > realita_c.CONTINUOUS_MAX_MS:
-        raise HTTPException(422, f'不分段最多 {realita_c.CONTINUOUS_MAX_MS / 1000:g} 秒，请缩短选段或开启自动分段。')
+    if not data.auto_split:
+        limit = realita_c.continuous_limit_ms(single_pass=realita_media.canvas(data.size_id).single_pass)
+        if (data.duration_ms or 0) > limit:
+            raise HTTPException(422, f'不分段最多 {limit / 1000:g} 秒，请缩短选段或开启自动分段。')
     image = realita_inputs.resolve(user, data.image_id, 'image')
     audio = realita_inputs.resolve(user, data.audio_id, 'audio')
     args = Namespace(action='run' if output else 'prepare', image=image, audio=audio,
@@ -136,6 +138,7 @@ def _find(user: int, key: str) -> dict:
 def status(user: int = Depends(_user)):
     reason = _ready()
     gpu = realita_node.preflight(user)
+    hd_limit = realita_c.continuous_limit_ms()
     with _LOCK:
         records = _RECENT.get(user, {})
         library = Library(OUTPUT_DIR, user)
@@ -143,7 +146,8 @@ def status(user: int = Depends(_user)):
         return dict(profile='c', ready=not reason, reason=reason, gpu=gpu, jobs=jobs, busy=busy(),
                     can_delete=True, output_dir=library.relative(library.output),
                     max_duration_ms=realita_media.C_MAX_SECONDS * 1000,
-                    max_continuous_ms=realita_c.CONTINUOUS_MAX_MS, input_library=True,
+                    max_continuous_ms=hd_limit, max_single_continuous_ms=realita_c.LONG_MAX_MS,
+                    experimental_after_ms=realita_c.CONTINUOUS_MAX_MS, input_library=True,
                     max_audio_mib=min(realita_media.C_AUDIO_MIB, editor.editor_upload_limit('audio') // 1024**2),
                     prompt_presets=realita_c.PROMPT_PRESETS, default_seed=realita_c.DEFAULT_SEED,
                     max_seed=realita_c.MAX_SEED,

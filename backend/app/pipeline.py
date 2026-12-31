@@ -1108,20 +1108,18 @@ def system_subtitle_fonts() -> list[str]:
     if os.name == "nt":
         try:
             import winreg  # type: ignore
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts") as key:
-                index = 0
-                while True:
-                    try:
-                        name, _value, _kind = winreg.EnumValue(key, index)
-                    except OSError:
-                        break
-                    index += 1
-                    family = str(name).split("(", 1)[0].strip()
-                    if family:
-                        fonts.add(family.split(" & ", 1)[0].strip())
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts") as key:
+                        for index in range(winreg.QueryInfoKey(key)[1]):
+                            name, _value, _kind = winreg.EnumValue(key, index)
+                            family = str(name).split("(", 1)[0].strip()
+                            fonts.update(part.strip() for part in family.split(" & ") if part.strip())
+                except OSError:
+                    continue
         except OSError:
             pass
-    return sorted(font for font in fonts if font)[:300]
+    return sorted(fonts, key=str.casefold)
 
 
 def _subtitle_filter_path(path: Path) -> str:
@@ -1693,7 +1691,7 @@ def run_command(
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     from .subtitle_layout import presentation_env
-    env.update(presentation_env(job.request))
+    env.update(presentation_env(job.request, user_id=job.user_id))
     if extra_env:
         env.update(extra_env)
     process = subprocess.Popen(

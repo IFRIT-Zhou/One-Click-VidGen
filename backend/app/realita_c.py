@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from . import local_tela as tela, realita_lab as lab, realita_media as media
@@ -22,6 +23,7 @@ TOKENIZER = 'assets/qwen2-tokenizer'
 # RGB frames for an entire invocation. Bound a single pass, not the user's job.
 PART_FRAMES = 60 * 24
 CONTINUOUS_MAX_MS = media.C_MAX_RENDER_FRAMES * 1000 // 24
+LONG_MAX_MS = media.C_LONG_SECONDS * 1000
 PART_TIMEOUT = 1800
 MODEL = 'diffusion_models/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors'
 CHECKPOINT = (20970387212, '98abf2489c2b8ec98592bf93378e885cdb255dfdb3d2b7dea45e70bdcb5bb8f7')
@@ -34,7 +36,12 @@ DUAL_BUILD = {
     'tela.exe': (90281984, 'c95c9dc2d86bfccb52c66f99f3fc9a9fee51a89891d2d28abf9214d2211750db'),
     'tela.dll': (89208320, 'e0eb77b41923fe5a0de75b07beece32dc07061b2a05460dac90f7fbb68b42117'),
 }
-ENGINE_PAIRS = {diagnostics.ENGINE_BUILD: BUILD, diagnostics.DUAL_ENGINE_BUILD: DUAL_BUILD}
+LONG_BUILD = {
+    'tela.exe': (90282496, '3310fd2f140ac421d603f59289fcd965006b75bc0cfdcc5dc802807646c48042'),
+    'tela.dll': (89208832, '6c224c0a35ad327909f2a8991832db457d6d335adb506a76fea6c14be23c74da'),
+}
+ENGINE_PAIRS = {diagnostics.ENGINE_BUILD: BUILD, diagnostics.DUAL_ENGINE_BUILD: DUAL_BUILD,
+                diagnostics.LONG_ENGINE_BUILD: LONG_BUILD}
 DEFAULT_SEED = 42
 MAX_SEED = 4294967295
 _PERFORMANCE = (
@@ -106,9 +113,37 @@ def _engine_build(engine, verify, cancelled=None):
             or {p.name.lower() for p in engine.parent.glob('*.dll')} != {'tela.dll'}):
         return ''
     for label, pair in ENGINE_PAIRS.items():
+        if (label == diagnostics.LONG_ENGINE_BUILD) != (engine == long_engine()):
+            continue
         if all(_match(engine.with_name(name), spec, verify, cancelled) for name, spec in pair.items()):
             return label
     return ''
+
+
+def long_engine() -> Path:
+    # Side by side: no change to short jobs, auto-split, single pass or regular Tela.
+    return ROOT / 'runtime/realita/long-1231/bin/tela.exe'
+
+
+@lru_cache(maxsize=2)
+def _verified_addon(engine, fingerprint):
+    # Cache for status polling only. Rendering always rehashes the selected pair.
+    return _engine_build(engine, True) == diagnostics.LONG_ENGINE_BUILD
+
+
+def continuous_limit_ms(*, single_pass=False):
+    # Four-step single pass doesn't enter the high-resolution StreamPlan.
+    if single_pass:
+        return LONG_MAX_MS
+    engine = long_engine()
+    try:
+        stats = [p.stat() for p in (engine.parent, engine, engine.with_suffix('.dll'))]
+        fingerprint = tuple((s.st_ino, s.st_size, s.st_mtime_ns) for s in stats)
+        if _verified_addon(engine, fingerprint):
+            return LONG_MAX_MS
+    except OSError:
+        pass
+    return CONTINUOUS_MAX_MS
 
 
 def readiness(*, verify=False, cancelled=None):
@@ -141,7 +176,8 @@ def readiness(*, verify=False, cancelled=None):
 def command(engine: Path, weight: Path, frames: int, *, size: media.Canvas = media.DEFAULT_CANVAS,
             low_vram: bool = False, seed: int = DEFAULT_SEED):
     """Dedicated long-form recipe; do not change the short-shot limits or profiles."""
-    if type(frames) is not int or not 107 <= frames <= media.C_MAX_RENDER_FRAMES or (frames - 5) % 17:
+    limit = media.C_LONG_RENDER_FRAMES if size.single_pass or engine == long_engine() else media.C_MAX_RENDER_FRAMES
+    if type(frames) is not int or not 107 <= frames <= limit or (frames - 5) % 17:
         raise ValueError('数字人帧数计划不正确。')
     models = ROOT / 'models/tela'
     target = f'{size.native_width}x{size.native_height}'
@@ -242,14 +278,15 @@ def _log(path):
     return path.read_text('utf8', errors='replace')
 
 
-def _part_ranges(info, *, auto_split=True):
+def _part_ranges(info, *, auto_split=True, continuous_ms=CONTINUOUS_MAX_MS):
     """Balance parts on 24 fps frame boundaries; only the last may be a partial frame."""
     if type(auto_split) is not bool:
         raise ValueError('请选择是否自动分段。')
     total = info['target_frames']
     if not auto_split:
-        if total > media.C_MAX_RENDER_FRAMES or info['frame_count'] > media.C_MAX_RENDER_FRAMES:
-            raise ValueError(f'原声选段超过不分段上限 {CONTINUOUS_MAX_MS / 1000:g} 秒，请缩短选段或开启自动分段。')
+        max_target, max_padded = media._plan_c(continuous_ms * 48)  # 48 kHz
+        if total > max_target or info['frame_count'] > max_padded:
+            raise ValueError(f'原声选段超过不分段上限 {continuous_ms / 1000:g} 秒，请缩短选段或开启自动分段。')
         return [(0, info)]
     count = (total + PART_FRAMES - 1) // PART_FRAMES
     if count == 1:
@@ -390,7 +427,10 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
         start_ms = getattr(args, 'start_ms', 0)
         info = media.prepare_c(args.image, args.audio, folder, size=size, start_ms=start_ms,
                                duration_ms=getattr(args, 'duration_ms', None), **tools)
-        ranges = _part_ranges(info, auto_split=getattr(args, 'auto_split', True))
+        auto_split = getattr(args, 'auto_split', True)
+        extended = not auto_split and info['frame_count'] > media.C_MAX_RENDER_FRAMES
+        limit = continuous_limit_ms(single_pass=size.single_pass) if extended else CONTINUOUS_MAX_MS
+        ranges = _part_ranges(info, auto_split=auto_split, continuous_ms=limit)
         count = len(ranges)
         info['part_count'] = count
         if not run:
@@ -404,6 +444,9 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
         if reason:
             raise ValueError(reason)
         engine, weight = components()
+        use_addon = extended and not size.single_pass
+        if use_addon:
+            engine = long_engine()
         required_gib = 3 + (info['target_frames'] + PART_FRAMES - 1) // PART_FRAMES
         if shutil.disk_usage(folder).free < required_gib * 1024**3:
             raise ValueError(f'数字人暂存空间不足，请至少保留 {required_gib} GiB 可用空间。')
@@ -414,7 +457,7 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
             check_desktop()
             build = _engine_build(engine, True, cancelled)
             diagnostics.emit(on_diagnostic, engine_verified=bool(build), engine_build=build)
-            if not build:
+            if not build or (use_addon and build != diagnostics.LONG_ENGINE_BUILD):
                 raise ValueError('数字人引擎校验失败，请检查本机组件。')
             on_stage('确认显卡独占与节点状态', 6)
             budget = sum(_part_timeout(part['frame_count']) for _, part in ranges) + 60 * (count - 1)

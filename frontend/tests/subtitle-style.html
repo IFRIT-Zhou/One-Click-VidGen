@@ -6,10 +6,13 @@ import SubtitleStyleEditor from '../src/components/SubtitleStyleEditor.vue';
 import '../src/style.css';
 import '../src/prototype/prototype.css';
 import '../src/studio.css';
+const params = new URLSearchParams(location.search)
 createApp({setup(){
- const settings=reactive({video_orientation:'portrait',subtitle_layouts:{}}),variant=ref('both');
+ const settings=reactive({video_orientation:'portrait',subtitle_layouts:{}}),variant=ref(params.get('variant') || 'both');
+ if (params.has('font')) settings.subtitle_layouts.portrait = {font:params.get('font')}
+ if (params.has('draft')) settings._rerun_source_project = ''
  window.testSettings=settings;window.testVariant=variant;
  return ()=>h('div',{class:'live-studio',style:'display:block;max-width:560px;padding:24px;margin:auto;background:#202526;color:#e7e9eb'},[
- h(SubtitleStyleEditor,{settings,variant:variant.value,'onUpdate:variant':v=>variant.value=v,orientationControl:true,dynamic:true})]);
+ h(SubtitleStyleEditor,{settings,variant:variant.value,'onUpdate:variant':v=>variant.value=v,orientationControl:!params.has('new'),dynamic:!params.has('static'),readonly:params.has('readonly')})]);
 }}).mount('#app');
 </script></body></html>

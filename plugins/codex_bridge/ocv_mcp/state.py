@@ -72,6 +72,15 @@ class State:
             raise ValueError('找不到当前用户的执行计划')
         return dict(row)
 
+    def recent_submission(self, owner, operation, fingerprint, *, max_age):
+        """Only successful HTTP submissions in this connection's owner scope can be reused."""
+        with self.connect() as db:
+            row = db.execute("""SELECT result FROM plans
+                WHERE owner=? AND operation=? AND fingerprint=? AND status='submitted' AND created>=?
+                ORDER BY created DESC LIMIT 1""",
+                (owner, operation, fingerprint, time.time() - max_age)).fetchone()
+        return json.loads(row['result']) if row and row['result'] else None
+
     def claim(self, owner, ident):
         with self.connect() as db:
             return db.execute("UPDATE plans SET status='submitting' WHERE owner=? AND id=? AND status='prepared'",

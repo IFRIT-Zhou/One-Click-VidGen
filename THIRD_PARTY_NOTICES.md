@@ -13,7 +13,7 @@ One-Click VidGen 自研代码使用 `AGPL-3.0-only`。项目依赖的第三方�
 | --- | --- | --- |
 | HyperFrames | https://github.com/heygen-com/hyperframes | Apache License 2.0 |
 | Vue | https://github.com/vuejs/core | MIT License |
-| Vite | https://github.com/vitejs/vite | MIT License |
+| Vite | https://github.com/vitejs/vite | MIT License；整合包离线修复使用 [npm 原包 6.4.6](https://registry.npmjs.org/vite/-/vite-6.4.6.tgz)，详见 `launcher/patches/vite-6.4.6.tgz` 内的 `package/LICENSE.md` |
 | FastAPI | https://github.com/fastapi/fastapi | 依上游许可证 |
 | PyTorch / Torchaudio | https://github.com/pytorch/pytorch | 依上游许可证 |
 | Faster-Whisper | https://github.com/SYSTRAN/faster-whisper | 依上游许可证 |

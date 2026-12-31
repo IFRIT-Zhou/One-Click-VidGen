@@ -165,6 +165,19 @@ class OriginalAudioTests(unittest.TestCase):
                     tail = frames * 2000 - n
                     self.assertEqual(voice.readframes(tail), bytes(4 * tail))
 
+    def test_207_seconds_to_eof_can_be_planned_as_one_render_or_four(self):
+        from backend.app import realita_c as runner
+        info = self.prepare_c(207 * 48000)
+        with wave.open(info['audio']) as original, wave.open(info['voice']) as padded:
+            self.assertEqual(original.getnframes(), 207 * 48000)
+            self.assertEqual(padded.getnframes(), 4969 * 2000)
+        self.assertEqual((info['duration'], info['target_frames']), (207, 4968))
+        parts = runner._part_ranges(info)
+        self.assertEqual(len(parts), 4)
+        self.assertEqual(sum(p['samples'] for _, p in parts), info['samples'])
+        single = runner._part_ranges(info, auto_split=False, continuous_ms=runner.LONG_MAX_MS)
+        self.assertEqual(single, [(0, info)])
+
     def test_c_five_minutes_and_exact_selected_stereo_content(self):
         # Each stereo pair identifies its second in the original file.
         with wave.open(str(self.wav), 'wb') as f:

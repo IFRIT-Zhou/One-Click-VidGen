@@ -21,6 +21,8 @@
 2. **已经装好**：打开 `OCV_Launcher.exe` 进入工作台。只想手动制作，到这里就可以开始，不需要安装技能或 MCP。
 3. **没有独显**：可用已有配音，或选择可用的云端服务。集群、个人 API 可能收费及外发素材；本地 H3 需要相应显卡、模型和许可。项目和 OCV-T 都可查询[集群 Tela 4+2](docs/h3-cluster-status.md)，图生视频、音频节奏参考和原声对口型以实际返回的可用模式为准。
 
+**自定义字幕字体**：勾选字幕版，在图文项目的「成片版本与字幕」或动态项目的「画面布局与字幕」点「导入字体」。可多选有权使用的 TTF / OTF 文件（单个最多 32 MiB），无需装进 Windows。导入后可在「我的字体」中搜索、切换并生成真实预览帧。字体仅保存在当前账号的本机字体库，项目不打包字体；换电脑或误删后，重新导入同一份文件即可恢复。SRT 文件本身不携带字体样式。
+
 <a id="connect-ai"></a>
 ## 让 AI 帮你做视频 / For AI agents
 
@@ -85,8 +87,15 @@ OCV's local MCP server supports text-to-speech, image-to-video, photo lip sync a
 cp .env.example .env
 pip install -r requirements.txt
 npm install
-cd frontend && npm install && cd ..
+npm --prefix frontend ci
 ```
+
+**已有安装：** 只更新源码不会替换正在运行的前端。请等制作任务结束，停止旧服务，再更新。
+
+- **源码版**：同步修复版源码及 `frontend/package-lock.json`，在仓库根目录重新执行 `npm --prefix frontend ci`，再用 `npm --prefix frontend ls vite --depth=0` 核对实际安装版本。不必重新复制 `.env`。
+- **Windows 整合包**：先停止旧服务，再用启动器更新并启动。含本修复的版本会在启动时核对实装的 Vite 6，必要时从随包提供的官方 npm 包离线升级，不下载模型、不重装其他依赖。可打开 `frontend\node_modules\vite\package.json` 查看 `version`。若提示旧前端仍在运行，请先将其关闭；校验失败请重新获取完整更新包。
+
+本项目使用 Vite 6.x，修复 [CVE-2026-140097](https://github.com/vitejs/vite/security/advisories/GHSA-p4f5-76q4-ffq7) 需要 **6.4.6 或更高的 6.x 版本**。核对版本后再启动。
 
 本地版本默认使用 SQLite，无需安装 MySQL。新安装默认选择 Gemini 官方 API；也可在
 界面中选择其他官方 API，或自行填写兼容 OpenAI `/chat/completions` 的接口地址、模型
@@ -150,8 +159,9 @@ python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8010
 npm --prefix frontend run dev
 ```
 
-默认前端地址为 `http://127.0.0.1:5173`，后端地址为
-`http://127.0.0.1:8010`。
+默认前端 `http://127.0.0.1:5173` 和后端 `http://127.0.0.1:8010` 均只监听本机。
+不要将开发服务器绑定到 `0.0.0.0`，也不要通过端口转发或隧道将其开放到局域网或公网。
+发现安全问题请按 [安全报告说明](./SECURITY.md) 私下联系维护者。
 
 ## 扩展与插件（框架预览）
 

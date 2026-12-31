@@ -19,10 +19,13 @@ from PIL import Image, ImageOps
 _RATE = 48000
 _FPS = 24
 C_MAX_SECONDS = 30 * 60
-# Both modes share the portable 4+2 StreamPlan envelope for one invocation.
+# The original portable 4+2 StreamPlan envelope for one invocation.
 # At 5+17*218 frames: 1092 video latents and 6185 audio ticks. The next
 # aligned length needs 6213 ticks, beyond its 6200-tick / 1100-latent limits.
 C_MAX_RENDER_FRAMES = 5 + 17 * 218
+# Experimental single pass or extended 4+2. Distinguish selected seconds
+# from padding: 300s = 7200 output frames but 7213 conditioning frames.
+C_LONG_SECONDS = 300
 C_MAX_SOURCE_SECONDS = 24 * 60 * 60
 C_AUDIO_MIB = 512
 _LOCAL = ['-protocol_whitelist', 'file']
@@ -147,6 +150,7 @@ def _plan_c(samples: int) -> tuple[int, int]:
 
 
 C_MAX_FRAMES = _plan_c(C_MAX_SECONDS * _RATE)[1]
+C_LONG_RENDER_FRAMES = _plan_c(C_LONG_SECONDS * _RATE)[1]
 
 
 def _publish(staged: Path, target: Path) -> None:

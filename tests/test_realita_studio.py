@@ -26,6 +26,7 @@ class RealitaStudioTests(unittest.TestCase):
         use(patch.object(studio.editor, 'EDITOR_DIR', root / 'editor'))
         use(patch.object(studio.realita_inputs, 'INPUT_DIR', root / 'input'))
         use(patch.object(studio, 'OUTPUT_DIR', root / 'clips'))
+        use(patch.object(studio.realita_c, 'ROOT', root))
         use(patch.object(studio, '_ACTIVE', {}))
         use(patch.object(studio, '_RECENT', {}))
         self.snapshot = use(patch.object(studio.diagnostics.system, 'snapshot', return_value={
@@ -89,6 +90,25 @@ class RealitaStudioTests(unittest.TestCase):
             self.wait_idle()
             job = self.run_lab.call_args.args[0]
             self.assertEqual((job.start_ms, job.duration_ms), (start, length))
+
+    def test_long_selection_follows_mode_and_installed_component(self):
+        status = self.api.get('status').json()
+        self.assertEqual((status['max_single_continuous_ms'], status['experimental_after_ms']), (300000, 154625))
+        self.run_lab.return_value = dict(width=576, height=1024, duration=207,
+                                         target_frames=4968, part_count=1)
+        request = self.inputs | dict(auto_split=False, duration_ms=207000)
+        self.assertEqual(self.api.post('preflight', json=request).status_code, 422)
+        request['size_id'] = 'vertical_single'
+        self.assertEqual(self.api.post('preflight', json=request).json()['part_count'], 1)
+        with patch.object(studio.realita_c, 'continuous_limit_ms', return_value=300000):
+            self.assertEqual(self.api.get('status').json()['max_continuous_ms'], 300000)
+            for mode in ('vertical_single', 'custom_720x1280'):
+                request['size_id'] = mode
+                self.assertIs(self.api.post('preflight', json=request).json()['auto_split'], False)
+                for path, body in [('preflight', request), ('jobs', self.trial | request)]:
+                    response = self.api.post(path, json=body | {'duration_ms': 300001})
+                    self.assertEqual(response.status_code, 422)
+                    self.assertIn('300 秒', response.json()['detail'])
 
     def test_continuous_render_is_opt_in_bounded_and_matches_check(self):
         status = self.api.get('status').json()

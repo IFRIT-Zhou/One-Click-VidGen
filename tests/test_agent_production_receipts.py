@@ -1,5 +1,6 @@
 """Offline receipt checks using temporary per-user activity logs and synthetic outputs."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -53,6 +54,19 @@ class ProductionReceiptTests(unittest.TestCase):
         path = folder / 'audio.wav'
         path.write_bytes(b'fixture')
         return path
+
+    def realita(self):
+        from backend.app import realita_studio as studio
+        for override in (patch('backend.app.auth.local_auth_enabled', return_value=True),
+                         patch.dict(os.environ, {'OCV_REALITA_STUDIO': '1'}),
+                         patch.object(studio, 'require_user', return_value=self.user),
+                         patch.object(studio, 'OUTPUT_DIR', self.root / 'workspace' / '.realita'),
+                         patch.object(studio, '_RECENT', {})):
+            override.start()
+            self.addCleanup(override.stop)
+        library = studio.Library(studio.OUTPUT_DIR, self.user['id'])
+        library.prepare()
+        return studio, library
 
     def read(self):
         r = self.client.get(self.url)
@@ -146,3 +160,62 @@ class ProductionReceiptTests(unittest.TestCase):
         self.assertEqual(data['reports'][0], report)
         self.assertFalse(report['items'])
         self.assertEqual(report['external'], ['配音', '图片', '成片导出'])
+
+    def test_realita_rechecks_native_job_and_file_after_restart_without_querying_images(self):
+        studio, library = self.realita()
+        plan = self.activity('realita_create', self.image)
+        record = {'id': self.image, 'status': 'running', 'output_path': 'private', 'error': 'private'}
+        studio._RECENT[5] = {self.image: (record, None)}
+        clip = library.output / (self.image + '.mp4')
+        clip.write_bytes(b'fixture')
+        with patch.object(video, 'assets', side_effect=AssertionError('Realita is not an image')):
+            for state, expected in [('running', 'pending'), ('canceling', 'pending'), ('failed', 'failed'),
+                                    ('canceled', 'failed'), ('completed', 'completed')]:
+                record['status'] = state
+                item, = self.read()['recent']['items']
+                self.assertEqual((item['stage'], item['status'], item['ref']), ('数字人', expected, self.image))
+                self.assertIn('Realita', item['channel'])
+                self.assertNotIn('.mp4', str(item))
+            report = self.client.post(self.url, json={'plan_ids': [plan], 'task_ids': [self.image]}).json()
+            self.assertEqual(report['items'], [item])
+            other, = self.client.post(self.url, json={'task_ids': [self.image]}).json()['items']
+            self.assertTrue(other['reused'])
+            self.assertEqual(other['stage'], '数字人')
+            studio._RECENT.clear()
+            self.assertEqual(self.read()['recent']['items'][0]['status'], 'unverified')
+            journal = studio.diagnostics.Journal(library.home, self.image, 'portrait_hd')
+            journal.update(result=('completed', ''))
+            self.assertEqual(self.read()['reports'][1]['items'][0]['status'], 'completed')
+            clip.write_bytes(b'')
+            self.assertEqual(self.read()['recent']['items'][0]['status'], 'unverified')
+            clip.unlink()
+            self.assertEqual(self.read()['reports'][1]['items'][0]['status'], 'unverified')
+
+    def test_realita_never_inherits_image_evidence_or_another_account_result(self):
+        studio, library = self.realita()
+        picture = image_studio.folder(5, self.image)
+        picture.mkdir(parents=True, exist_ok=True)
+        (picture / 'record.json').write_text(json.dumps(dict(id=self.image, status='completed', provider='pool')))
+        (picture / 'result.png').write_bytes(b'fixture')
+        self.activity('image_studio_create', self.image)
+        self.activity('realita_create', self.image)
+        avatar, image = self.read()['recent']['items']
+        self.assertEqual((avatar['status'], image['status']), ('unverified', 'completed'))
+        studio._RECENT[5] = {self.image: ({'id': self.image, 'status': 'completed'}, None)}
+        (library.output / (self.image + '.mp4')).write_bytes(b'fixture')
+        self.assertEqual(self.read()['recent']['items'][0]['status'], 'completed')
+        for disabled in (patch.dict(os.environ, {'OCV_REALITA_STUDIO': '0'}),
+                         patch('backend.app.auth.local_auth_enabled', return_value=False),
+                         patch.object(studio, 'require_user', return_value={'id': 9})):
+            with disabled:
+                self.assertEqual(self.read()['recent']['items'][0]['status'], 'unverified')
+        self.user['id'] = 9
+        self.activity('realita_create', self.image)
+        self.activity('realita_create', self.voice)
+        self.activity('realita_create')
+        self.activity('realita_create', status='failed')
+        data = self.read()
+        self.assertNotIn(self.image, str(data))
+        self.assertNotIn(self.voice, str(data))
+        self.assertEqual([i['status'] for i in data['recent']['items']],
+                         ['failed', 'unverified', 'unverified', 'unverified'])

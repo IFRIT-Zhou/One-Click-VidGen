@@ -16,7 +16,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 from jsonschema import Draft202012Validator
 
-from .contracts import bind, is_credential_field, check_operation_name, OperationError, SETTINGS_SERVICES
+from .contracts import bind, is_credential_field, check_operation_name, OperationError, SETTINGS_SERVICES, REALITA_MEDIA
 from .state import State
 from .guidance import discovery
 
@@ -155,6 +155,14 @@ def _task_summary(payload):
               'mode', 'billing', 'quote', 'quote_only', 'max_points', 'client_job_id',
               'batch_id', 'task_ids', 'counts', 'points', 'unit', 'expires_at')
     summary = {k: payload[k] for k in fields if k in payload}
+    if 'max_continuous_ms' in payload and 'prompt_presets' in payload and isinstance(payload.get('jobs'), list):
+        # The studio returns its history alongside the settings; a long history
+        # should not hide the available profiles or the GPU readiness check.
+        summary.update({k: v for k, v in payload.items() if k != 'jobs'})
+        summary.update(job_count=len(payload['jobs']), jobs_pointer='/jobs')
+    if 'last' in payload and 'directory' in payload and isinstance(payload.get('assets'), list):
+        summary.update(last=payload['last'], directory=payload['directory'],
+                       asset_count=len(payload['assets']), assets_pointer='/assets')
     if isinstance(payload.get('nodes'), list) and 'node_id' in payload:
         summary.update(node_id=payload['node_id'], nodes_pointer='/nodes')
     if 'supervision_review' in payload and isinstance(payload.get('warnings'), list):
@@ -298,6 +306,8 @@ def estimate_units(op, arguments, status):
     path = arguments.get('path') or {}
     rows = (status or {}).get('shots', [])
     name = op.name
+    if name == 'ocv_realita_create':
+        return {}, '本机 Realita 独占显卡，不计付费视频镜头', []
     if name in {'ocv_video_images_generate', 'ocv_video_review'}:
         todo = [r['id'] for r in rows if r.get('image_status') != 'completed']
         return {'image_requests': len(todo)}, '按尚未完成核心图的镜头数估算', todo
@@ -467,6 +477,10 @@ def tts_resume_action(arguments, task):
 
 def operation_cost(op, arguments, schema=None, task=None):
     body = arguments.get('body') or {}  # an explicit null body is valid
+    if op.name == 'ocv_realita_create':
+        return '本机 Realita，不外发、不收费。独占本机显卡，长片会增加耗时与内存占用；原生任务互斥和借卡保护仍生效。'
+    if op.name == 'ocv_realita_preflight':
+        return '仅在本机解码预检并记住素材，不生成、不占用生成显卡、不收费。'
     if op.name in {'ocv_image_studio_layer_matte', 'ocv_image_studio_layer_plate_refine'}:
         subject = '指定图层裁图' if op.name.endswith('_matte') else '整张清理后的底板'
         return _image_cost({'image': 'pool', 'image_method': 'apizn'}) + f'；将向智纽上传{subject}，出图 1 张，需单独同意。'
@@ -703,7 +717,7 @@ class HttpSession:
                     return None, clean(json.loads(payload))
                 extension = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp',
                               'audio/wav': '.wav', 'audio/x-wav': '.wav', 'audio/mpeg': '.mp3',
-                              'video/mp4': '.mp4', 'text/plain': '.txt',
+                              'video/mp4': '.mp4', 'text/plain': '.txt', 'application/zip': '.zip',
                               'application/x-subrip': '.srt' }.get(mime, '.bin')
                 size = 0
                 with temporary.open('xb') as handle:
@@ -870,6 +884,7 @@ class Adapter:
             ('voice_design', 'ocv_agent_voice_design_options', 'ocv_agent_voice_design_create'),
             ('image', 'ocv_image_studio_options', 'ocv_image_studio_create'),
             ('video', 'ocv_agent_video_options', 'ocv_agent_video_create'),
+            ('realita', 'ocv_realita_options', 'ocv_realita_create'),
             ('project', 'ocv_creation_options', 'ocv_job_create'),
             ('reuse', 'ocv_agent_assets', None),
             ('setup', 'ocv_agent_setup', None),
@@ -894,6 +909,11 @@ class Adapter:
                                 entry['cloud_confirm'] = CLOUD_CONFIRM
                             if BATCH_CONFIRM in bound and self.allowed(bound[BATCH_CONFIRM][0]):
                                 entry['batch_confirm'] = BATCH_CONFIRM
+        if 'realita' in entries:
+            for action in ('inputs', 'upload', 'preflight', 'status', 'logs', 'cancel', 'file', 'diagnostics'):
+                name = 'ocv_realita_' + action
+                if name in bound and self.allowed(bound[name][0]):
+                    entries['realita'][action] = name
         if 'ocv_uploads' in bound and 'ocv_agent_music_analyze' in bound:
             entries['music'] = {'check': 'ocv_uploads', 'analyze': 'ocv_agent_music_analyze'}
         if 'voice' in entries and 'ocv_agent_tts_audition' in bound:
@@ -1061,6 +1081,11 @@ class Adapter:
                 raise ValueError('路径参数包含非法字符')
         if not self.allowed(op):
             raise ValueError('此操作未获 MCP 启动配置授权；请由用户开启写入/生成/删除权限')
+        if operation == 'ocv_realita_create':
+            body = arguments['body']
+            if 'system_prompt' in body and not re.sub(
+                    r'<\s*Picture\s+1\s*>', '', body['system_prompt'] + ' ' + body.get('prompt', ''), flags=re.I).strip():
+                raise ValueError('请填写系统提示词或动作与表情；跟随原图时可省略 system_prompt。')
         if op.name=='ocv_video_vibe_design' and arguments.get('body',{}).get('engine')=='model' and arguments['body'].get('confirm_model') is not True:
             raise ValueError('模型设计将向项目语言渠道发送本镜资料，可能计费。必须先取得用户同意并传 confirm_model=true，或使用 local。')
         if operation == 'ocv_agent_video_create':
@@ -1162,12 +1187,18 @@ class Adapter:
         parts, hashes = {}, []
         for field, file in sources.items():
             limit = (30 if op.name == 'ocv_agent_video_create' else 100) * 1024 * 1024
+            if op.name == 'ocv_realita_upload':
+                if file.suffix.lower() in {'.png', '.jpg', '.jpeg', '.webp'}:
+                    limit = 30 * 1024 * 1024
+                elif file.suffix.lower() not in {'.wav', '.mp3', '.m4a', '.aac', '.flac', '.ogg'}:
+                    raise ValueError('数字人只接受角色图片或原声音频。')
             with file.open('rb') as handle:
                 data = handle.read(limit + 1)
             if len(data) > limit:
                 raise ValueError(f'上传文件超过 {limit // 1024 // 1024} MB')
             hashes.append(hashlib.sha256(data).hexdigest())
-            parts[field] = ('upload' + file.suffix.lower(), data,
+            filename = file.name if op.name == 'ocv_realita_upload' else 'upload' + file.suffix.lower()
+            parts[field] = (filename, data,
                             mimetypes.guess_type(file.name)[0] or 'application/octet-stream')
         # Recheck after reading both inputs: revocation while opening a second
         # (potentially large) file must also invalidate the first one.
@@ -1192,6 +1223,9 @@ class Adapter:
             raise OperationError(op.name, access.get('code') or 'H3_TERMS_UNAVAILABLE',
                 access.get('message') or '无法核实 MiniMax H3 使用条件，请更新并重启 OCV。',
                 '未提交。请检查 ocv_agent_video_options 的 h3_access；不要自动改用其他渠道。')
+        if op.name == 'ocv_realita_create':
+            # Realita uses its own C engine, not a regular short-video recipe or queue.
+            return
         presets = options.get('comfyui', {}).get('presets', [])
         preset = next((p for p in presets if p.get('profile_id') == profile), {})
         if preset.get('runtime') != 'tela' or preset.get('available') is not True:
@@ -1205,8 +1239,48 @@ class Adapter:
                                  '先用 ocv_agent_video_status 或 ocv_agent_assets 查询已有任务，等有空位再核对。'
                                  '不要重复提交已有任务，也不要擅自切换付费渠道。')
 
+    def _realita_guard(self, client, owner, op, body):
+        # Only the user's dedicated library is in scope. A legacy editor upload
+        # id or a guessed path may work in the UI but is not an MCP file grant.
+        assets = client.call('GET', '/api/realita/inputs').get('assets', [])
+        selected = {}
+        for kind in ('image', 'audio'):
+            asset = next((item for item in assets if item.get('kind') == kind and
+                          item.get('id') == body[kind + '_id']), None)
+            if not asset:
+                raise ValueError('数字人素材不存在、类型不符或已被替换。请从 ocv_realita_inputs 重新选择。')
+            selected[kind] = {k: asset[k] for k in ('id', 'name', 'size')}
+        if op.name == 'ocv_realita_preflight':
+            return {'inputs': selected}
+
+        # Native preflight remembers the last pair. Never invoke it from a read
+        # or silently run it again to approve a different selection.
+        selection = {k: body[k] for k in REALITA_MEDIA}
+        fingerprint = digest(['ocv_realita_preflight', {'body': selection}])
+        receipt = self.state.recent_submission(owner, 'ocv_realita_preflight', fingerprint, max_age=86400)
+        check = (receipt or {}).get('data') or {}
+        if (check.get('can_generate') is not True
+                or any(check.get(k) != selection[k] for k in ('size_id', 'start_ms', 'duration_ms', 'auto_split'))
+                or not all(isinstance(check.get(k), (int, float)) and check[k] > 0
+                           for k in ('part_count', 'target_frames', 'duration'))
+                or not body['auto_split'] and check['part_count'] != 1):
+            raise ValueError('请先用相同素材、尺寸、选段和分段方式完成 ocv_realita_preflight（24 小时内），核对实际时长后再生成。')
+        status = client.call('GET', '/api/realita/status')
+        if status.get('ready') is not True:
+            raise ValueError(status.get('reason') or '本机数字人组件未就绪。')
+        if status.get('busy') is not False:
+            raise ValueError('已有本机数字人任务，请先核对 ocv_realita_options.jobs，不要重复提交。')
+        gpu = status.get('gpu') or {}
+        if gpu.get('available') is not True:
+            raise ValueError(gpu.get('reason') or '本机显卡暂不可用，请核对 ocv_realita_options。')
+        if 'ocv_agent_video_options' in self.bound:
+            self._check_tela(client, op, None)
+        return {'inputs': selected, 'realita': check}
+
     def guard(self, client, op, arguments, owner):
         path = arguments.get('path', {})
+        if op.name in {'ocv_realita_create', 'ocv_realita_preflight'}:
+            return self._realita_guard(client, owner, op, arguments['body'])
         if op.name in SERVICE_NODE_EDITS:
             identity = path.get('identity') or arguments.get('body', {}).get('id')
             if not identity:
@@ -1327,6 +1401,9 @@ class Adapter:
             file, mime_or_payload = client.download(op.method, path, folder, **kwargs)
             return {'asset': self.state.add_asset(owner, file, mime_or_payload)} if file else self.compact(owner, mime_or_payload)
         payload = client.call(op.method, path, **kwargs)
+        if op.name == 'ocv_realita_options':
+            # The native UI can delete history and files; the agent cannot.
+            payload = {**payload, 'can_delete': False}
         asset_list = op.name in {'ocv_agent_assets', 'ocv_agent_voice_design_list'}
         if asset_list or op.name in {'ocv_agent_video_status', 'ocv_agent_tts_status', 'ocv_agent_video_create',
                                      'ocv_agent_video_resume', CLOUD_CONFIRM,
@@ -1406,6 +1483,13 @@ class Adapter:
             op = self.validate(operation, arguments)
             if op.access == 'read':
                 raise ValueError('读取操作直接使用 ocv_read')
+            if operation in {'ocv_realita_preflight', 'ocv_realita_create'}:
+                # Normalize the same selection in both plans. In particular the native
+                # preflight only reports part_count when start/duration is explicit.
+                fields = self.bound[operation][1]['properties']['body']['properties']
+                optional = ('size_id', 'start_ms', 'auto_split', 'system_prompt', 'prompt', 'seed', 'seed_locked')
+                defaults = {k: fields[k]['default'] for k in optional if 'default' in fields.get(k, {})}
+                arguments = {**arguments, 'body': {'duration_ms': None, **defaults, **arguments['body']}}
             guard = self.guard(client, op, arguments, owner)
             plan = self.state.prepare(owner, request_id, digest([operation, arguments]), operation, arguments, guard)
             saved = json.loads(plan['guard'])
@@ -1533,7 +1617,7 @@ class Adapter:
                     if op.name in {'ocv_agent_voice_design_create', 'ocv_agent_tts_create', 'ocv_agent_tts_resume',
                                    'ocv_agent_video_create', 'ocv_agent_video_resume', CLOUD_CONFIRM}:
                         ref = payload.get('task_id')
-                    elif op.name in {'ocv_image_studio_create', 'ocv_image_studio_resume',
+                    elif op.name in {'ocv_image_studio_create', 'ocv_image_studio_resume', 'ocv_realita_create',
                                      'ocv_job_create', 'ocv_editor_create', 'ocv_video_export'}:
                         ref = payload.get('id') or payload.get('job_id')
                     else:
@@ -1581,6 +1665,12 @@ class Adapter:
             result['task_id'] = 'vd_' + plan['id'][:16]
             result['note'] = ('按 task_id 查 ocv_agent_voice_design_status，query.refresh=true 只查原音色。'
                               '提交不代表审核通过；若查不到记录请核对百炼，不自动重建。')
+        elif plan['operation'] == 'ocv_realita_create' and plan['status'] in {'submitting', 'submitted', 'unknown'}:
+            key = result.get('result', {}).get('data', {}).get('id')
+            if isinstance(key, str) and re.fullmatch('[0-9a-f]{32}', key):
+                result.update(task_id=key, note='按 path.key=task_id 查 ocv_realita_status；completed 后取 ocv_realita_file。')
+            else:
+                result['note'] = '等待原回执；仍不确定请核对 ocv_realita_options.jobs，禁止自动重复提交。'
         elif plan['status'] == 'submitted' and plan['operation'] == 'ocv_agent_setup_save':
             result['note'] = '已记录首次设置选择，不代表登录、切换接口、授权目录或修改监督开关。'
         elif plan['status'] == 'submitted' and plan['operation'] in SERVICE_NODE_EDITS:

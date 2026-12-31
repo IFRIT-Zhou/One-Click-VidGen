@@ -119,6 +119,11 @@ if not exist "frontend\node_modules" (
     exit /b 1
 )
 
+rem Older portable updates preserve node_modules. Do not start the backend
+rem or stop any services if the offline frontend patch cannot be applied.
+"!BACKEND_PYTHON!" -I -B -X utf8 "!ROOT_DIR!launcher\frontend_vite.py"
+if errorlevel 1 exit /b 1
+
 if not exist "%ROOT_DIR%runtime_logs" mkdir "%ROOT_DIR%runtime_logs"
 
 if not exist "%ROOT_DIR%tools\launcher_service_probe.py" (

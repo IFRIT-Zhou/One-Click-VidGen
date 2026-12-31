@@ -15,7 +15,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from .subtitle_layout import normalize as normalize_layout, write_ass
+from .subtitle_layout import normalize as normalize_layout, write_ass, ass_filter, font_file
 
 from . import video_studio as studio
 from .pipeline import (ffmpeg_binary, ffprobe_binary, probe_media_duration, _subtitle_filter_path,
@@ -40,11 +40,11 @@ class LayoutPreviewRequest(BaseModel):
     video_render_variant: str = 'both'
 
 
-def presentation(record, layouts=None):
+def presentation(record, layouts=None, *, user_id=None):
     params = record.get('creation_parameters') or {}
     layout = normalize_layout(dict(
         video_orientation='portrait' if record.get('settings', {}).get('ratio') == '9:16' else 'landscape',
-        subtitle_layouts=layouts if layouts is not None else params.get('subtitle_layouts', {})))
+        subtitle_layouts=layouts if layouts is not None else params.get('subtitle_layouts', {})), user_id=user_id)
     width, height = _size(record)
     scale = height / layout['height']
     layout.update(width=width, height=height,
@@ -92,7 +92,8 @@ def _video_duration(source):
 
 @router.post('/{identity}/layout-preview')
 def layout_preview(identity: str, data: LayoutPreviewRequest, request: Request):
-    path = studio.directory(studio.require_user(request)['id'], identity)
+    user_id = int(studio.require_user(request)['id'])
+    path = studio.directory(user_id, identity)
     record = studio.read(path)
     shot = next((s for s in record.get('shots', []) if s['id'] == data.shot_id), None)
     if not shot:
@@ -101,15 +102,18 @@ def layout_preview(identity: str, data: LayoutPreviewRequest, request: Request):
         source = _asset(path, shot.get('image') or shot.get('video'))
     except ValueError as exc:
         raise HTTPException(409, '此镜头尚无可用于预览的素材，请先生成或替换图片。') from exc
-    layout = presentation(record, data.subtitle_layouts)
+    layout = presentation(record, data.subtitle_layouts, user_id=user_id)
     with tempfile.TemporaryDirectory(prefix='ocv-layout-preview-') as folder:
         root = Path(folder)
         srt = root / 'preview.srt'
         srt.write_text('1\n00:00:00,000 --> 00:00:05,000\n'+data.text[:160]+'\n', encoding='utf-8')
-        ass = write_ass(srt, root / 'preview.ass', layout)
         vf = frame_filter(layout)
         if data.video_render_variant != 'raw':
-            vf += f",ass=filename='{_subtitle_filter_path(ass)}'"
+            try:
+                ass = write_ass(srt, root / 'preview.ass', layout)
+                vf += ',' + ass_filter(ass, layout, _subtitle_filter_path)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
         output = root / 'frame.png'
         image_input = ['-loop', '1'] if shot.get('image') else []
         try:
@@ -223,7 +227,7 @@ def _vibe_export_issue(record):
     return None
 
 
-def _render(path, record):
+def _render(path, record, *, user_id=None):
     trace = path / 'last_export_trace.log'
     try:
         trace.write_text('', encoding='utf-8')
@@ -231,12 +235,12 @@ def _render(path, record):
         trace = None
     token = _export_trace.set(trace)
     try:
-        return _render_project(path, record)
+        return _render_project(path, record, user_id=user_id)
     finally:
         _export_trace.reset(token)
 
 
-def _render_project(path, record):
+def _render_project(path, record, *, user_id=None):
     if issue := _vibe_export_issue(record):
         raise ValueError(issue)
     path = path.resolve()
@@ -249,7 +253,7 @@ def _render_project(path, record):
     clips = []
     use_video_audio = bool((record.get('export_settings') or {}).get('use_video_audio', True))
     has_kept_audio = False
-    layout = presentation(record)
+    layout = presentation(record, user_id=user_id)
     base_vf = frame_filter(layout)
     from .final_narration import visual_playback_range
     narration_duration = probe_media_duration(_asset(path, record['audio']))
@@ -326,7 +330,7 @@ def _render_project(path, record):
     shutil.copy2(srt, output_root / '最终字幕.srt')
     subtitled = output_root / '最终视频_字幕版.mp4'
     ass = write_ass(srt, work / 'subtitles.ass', layout)
-    subtitle_filter = f"ass=filename='{_subtitle_filter_path(ass)}'"
+    subtitle_filter = ass_filter(ass, layout, _subtitle_filter_path)
     _run([ffmpeg_binary(), '-y', '-i', str(raw), '-vf', subtitle_filter, '-c:v', 'libx264', '-preset', 'fast',
           '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart', str(subtitled)], '字幕版合成')
     shutil.copy2(audio, output_root / '配音.wav')
@@ -416,7 +420,7 @@ def _worker(path, user_id):
     try:
         with studio.LOCK:
             record = studio.read(path)
-        output_root, raw, subtitled = _render(path, record)
+        output_root, raw, subtitled = _render(path, record, user_id=user_id)
         with studio.LOCK:
             current = studio.read(path)
             current.update(status='completed', error='', revision=current['revision']+1,
@@ -450,6 +454,10 @@ def start_export(identity: str, data: ExportRequest, request: Request):
         path = studio.directory(user_id, identity)
         record = studio.read(path)
         studio.editable(record, data.revision)
+        try:
+            font_file(presentation(record, data.subtitle_layouts, user_id=user_id))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
         if record.get('video_waiting_queue') or any(shot.get('video_queued') or shot.get('video_waiting')
                                                    for shot in record.get('shots', [])):
             raise HTTPException(409, '请先完成或取消生成队列，再合成成片')

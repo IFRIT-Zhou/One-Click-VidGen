@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .auth import require_user
-from .subtitle_layout import normalize, css, wrap, write_ass
+from .subtitle_layout import normalize, css, wrap, write_ass, ass_filter
 
 router = APIRouter()
 
@@ -25,23 +25,30 @@ class PreviewRequest(BaseModel):
 
 @router.post('/api/subtitle-style-preview')
 def preview(payload: PreviewRequest, request: Request):
-    require_user(request)
+    owner = int(require_user(request)['id'])
     from module5_video_render import find_portable_hyperframes_browser, require_ffmpeg_binary, _subtitle_filter_path
-    layout = normalize(payload.model_dump())
+    layout = normalize(payload.model_dump(), user_id=owner)
     flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
     with tempfile.TemporaryDirectory(prefix='ocv-subtitle-preview-') as directory:
         root = Path(directory)
         output = root / 'preview.png'
-        srt = root / 'preview.srt'
-        srt.write_text('1\n00:00:00,000 --> 00:00:05,000\n'+payload.text+'\n', encoding='utf-8')
-        ass = write_ass(srt, root / 'preview.ass', layout)
+        show_text = payload.video_render_variant != 'raw'
+        vf = 'null'
+        if show_text:
+            srt = root / 'preview.srt'
+            srt.write_text('1\n00:00:00,000 --> 00:00:05,000\n'+payload.text+'\n', encoding='utf-8')
+            try:
+                ass = write_ass(srt, root / 'preview.ass', layout)
+                vf = ass_filter(ass, layout, _subtitle_filter_path)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
         engine = 'FFmpeg / libass'
         try:
             if os.getenv('VIDEO_RENDER_ENGINE', 'ffmpeg').lower() == 'hyperframes' and payload.video_render_variant == 'subtitles':
                 raise RuntimeError('browser renderer selected')
             subprocess.run([str(require_ffmpeg_binary()), '-y', '-f', 'lavfi', '-i',
                 f"color=c=0x050a12:s={layout['width']}x{layout['height']}:d=1",
-                '-vf', f"ass=filename='{_subtitle_filter_path(ass)}'", '-frames:v', '1', str(output)],
+                '-vf', vf, '-frames:v', '1', str(output)],
                 check=True, capture_output=True, timeout=25, creationflags=flags)
         except (RuntimeError, OSError, subprocess.SubprocessError):
             browser = find_portable_hyperframes_browser()
@@ -51,8 +58,8 @@ def preview(payload: PreviewRequest, request: Request):
             page = root / 'preview.html'
             page.write_text('<!doctype html><html><head><meta charset="utf-8"><style>'
                 '*{box-sizing:border-box;margin:0}body{background:#050a12}#subtitle-overlay{position:absolute;display:flex;justify-content:center;text-align:center}.subtitle-inner{font-weight:600;border-radius:8px}'
-                +css(layout)+'</style></head><body><div id="subtitle-overlay"><div class="subtitle-inner">'
-                +html.escape(wrap(payload.text, layout))+'</div></div></body></html>', encoding='utf-8')
+                +css(layout, embed_font=show_text)+'</style></head><body><div id="subtitle-overlay"><div class="subtitle-inner">'
+                +html.escape(wrap(payload.text if show_text else '', layout))+'</div></div></body></html>', encoding='utf-8')
             try:
                 project = Path(__file__).resolve().parents[2]
                 portable_node = project / 'runtime' / 'node' / ('node.exe' if os.name == 'nt' else 'bin/node')

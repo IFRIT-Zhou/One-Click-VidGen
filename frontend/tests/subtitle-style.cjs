@@ -8,7 +8,7 @@ async function main(){
   await page.setRequestInterception(true);
   page.on('request',r=>r.url().endsWith('/api/subtitle-fonts')?r.respond({status:200,contentType:'application/json',body:JSON.stringify({fonts:['Microsoft YaHei','Arial']})}):r.continue());
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
-  await page.goto('http://127.0.0.1:5197/tests/subtitle-style.html');
+  await page.goto(new URL('/tests/subtitle-style.html', process.env.SUBTITLE_TEST_ORIGIN || 'http://127.0.0.1:5197').href);
   await page.waitForSelector('.edition-options input');
   assert.deepEqual(await page.$$eval('.edition-options input',els=>els.map(e=>e.checked)),[true,true]);
   await page.click('.edition-options label:first-child input');
@@ -40,7 +40,7 @@ async function main(){
   await page.click('.edition-options label:first-child input');
   const overflow=await page.$eval('.subtitle-design',e=>e.scrollWidth>e.clientWidth+1);
   assert.equal(overflow,false);assert.deepEqual(errors,[]);
-  await page.screenshot({path:path.resolve(__dirname,'../../runtime_logs/subtitle_preview/panel.png'),fullPage:true});
+  if(process.argv[3]) await page.screenshot({path:path.resolve(process.argv[3]),fullPage:true});
   console.log('UI: versions, locking, separate layouts, frame dragging/scaling, caption dragging, raw layout editing, width and runtime errors passed');
  }finally{await browser.close()}
 }

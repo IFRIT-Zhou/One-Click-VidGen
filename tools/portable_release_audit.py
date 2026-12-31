@@ -18,6 +18,10 @@ else:
 
 REQUIRED_FILES = (
     "backend/app/h3_terms.py",
+    "backend/app/drama3_local.py",
+    "backend/app/drama3_component.py",
+    "frontend/src/components/Drama3Install.vue",
+    "docs/DRAMA3_LOCAL.md",
     "docs/h3/TERMS.txt",
     "docs/MiniMax-H3-LICENSE.txt",
     "backend/app/realita_c.py",
@@ -32,10 +36,6 @@ REQUIRED_FILES = (
     "backend/app/realita_system_info.py",
     "backend/app/realita_weights.json",
     "frontend/src/components/RealitaStudio.vue",
-    "backend/app/drama3_local.py",
-    "backend/app/drama3_component.py",
-    "frontend/src/components/Drama3Install.vue",
-    "docs/DRAMA3_LOCAL.md",
     "backend/app/local_tela.py",
     "backend/app/tela_migration.py",
     "backend/app/tela_delta.py",
@@ -83,9 +83,10 @@ LOCAL_TTS_MODEL_FILES = (
 )
 
 FORBIDDEN_PATHS = (
+    "runtime/drama3-eval",
+    "models/vibe_ocr",
     "runtime/realita",
     "models/realita",
-    "runtime/drama3-eval",
     "runtime/agent-mailbox",
     "runtime/ocv_mcp",
     "runtime/temp",
@@ -164,6 +165,9 @@ def main() -> int:
     for relative in FORBIDDEN_PATHS:
         if (root / Path(relative)).exists():
             errors.append(f"发布目录仍含用户或开发数据：{relative}")
+    for path in (root / 'runtime').glob('*'):
+        if path.is_file():
+            errors.append(f"发布目录含未审核的本机运行数据：runtime/{path.name}")
 
     nested_git = [path for path in root.rglob(".git") if path.exists()]
     for path in nested_git:
