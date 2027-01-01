@@ -304,7 +304,8 @@ class PreflightProbeTest(unittest.TestCase):
         }
         with patch.object(main, "_api_key_status", return_value=status):
             error = main._required_job_config_error({"visual_backend": "poster"})
-        self.assertIn("第三方图像 API Key", error)
+        self.assertIn("个人图像 API", error)
+        self.assertIn("尚未配置可用接口", error)
         self.assertNotIn("RunningHub", error)
 
     def test_module1_job_does_not_require_visual_keys(self) -> None:

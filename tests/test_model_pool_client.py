@@ -140,7 +140,13 @@ class ModelPoolClientTests(unittest.TestCase):
         with patch.dict(os.environ, {'LANGUAGE_PROVIDER': 'runninghub', 'GEMINI_API_KEY': 'session-test',
                 'GEMINI_API_BASE': 'https://cloud.invalid/model-pool/v1', 'GEMINI_MODEL': 'auto',
                 'GEMINI_FALLBACK_MODELS': 'personal', 'REQUIRE_AI_AGENT_SUCCESS': '1'}):
+            length = {'code': 'MODEL_REQUEST_REJECTED', 'details': {'finish_reason': 'length'}}
             for outcome in (requests.Timeout('private'), response(502, {'message': 'private'}),
+                            response(422, {}), response(422, {**length, 'code': 'MODEL_OUTCOME_UNKNOWN'}),
+                            response(422, {**length, 'details': {'finish_reason': 'content_filter'}}),
+                            response(422, {**length, 'details': {'finish_reason': 'length', 'outcome_unknown': True}}),
+                            response(422, {**length, 'details': {'finish_reason': 'length', 'outcome_unknown': None}}),
+                            response(429, length), response(402, length), response(503, length),
                             response(409, {'code': 'MODEL_OUTCOME_UNKNOWN'}), invalid, redirect,
                             response(200, {'choices': []}), response(200, {'choices': [{'message': {}}]})):
                 self.post.reset_mock()
@@ -149,6 +155,45 @@ class ModelPoolClientTests(unittest.TestCase):
                     visual._plan_mapping_groups_resilient(groups, 's', '批次', {})
                 self.assertNotIn('private', str(caught.exception))
                 self.post.assert_called_once()
+
+    def test_agent2_length_refusal_replans_only_smaller_fixed_groups(self):
+        import module4_video_render as visual
+        scenes = [dict(slide_id=f"s{i}", start=i * 4, end=i * 4 + 4, text_content="纸船")
+                  for i in range(24)]
+        groups = [scenes[i:i + 2] for i in range(0, len(scenes), 2)]
+        ids = [[s['slide_id'] for s in g] for g in groups]
+        calls = []
+
+        def answer(url, **kwargs):
+            messages = kwargs['json']['messages']
+            self.assertIn('保留上下文', messages[0]['content'])
+            requested = json.loads(messages[-1]['content'])['required_groups']
+            calls.append(requested)
+            cap = 3 if requested[0] in ids[:6] else 2
+            if len(requested) > cap:
+                return response(422, {'code': 'MODEL_REQUEST_REJECTED', 'details': {'finish_reason': 'length'}})
+            rows = [{'includes_slides': item, 'image_prompt': '水面漂浮的纸船'} for item in requested]
+            return response(200, {'choices': [{'message': {'content': json.dumps(rows)}}]})
+
+        self.post.side_effect = answer
+        with routing.project_language_scope(1, {'language_route': 'cloud'}), \
+             patch.dict(os.environ, {'VISUAL_PROMPT_BATCH_SCENES': '12', 'REQUIRE_AI_AGENT_SUCCESS': '1'}), \
+             patch.object(visual, '_visual_groups', return_value=groups), \
+             patch.object(visual, 'story_context_for_prompt', return_value={'theme': '保留上下文'}), \
+             patch.object(visual, '_repeated_visual_anchor_runs', return_value=[]):
+            result = visual.build_macro_mapping(scenes)
+        self.assertEqual(calls, [ids[:6], ids[:3], ids[3:6], ids[6:9], ids[6:7], ids[7:9], ids[9:11], ids[11:]])
+        self.assertEqual([x['includes_slides'] for x in result], ids)
+
+    def test_agent2_refused_single_group_stops_even_when_local_fallback_allowed(self):
+        import module4_video_render as visual
+        self.post.return_value = response(422, {
+            'code': 'MODEL_REQUEST_REJECTED', 'details': {'finish_reason': 'length'}})
+        scenes = [dict(slide_id='s1', start=0, end=4, text_content='纸船')]
+        with routing.project_language_scope(1, {'language_route': 'cloud'}), \
+             self.assertRaisesRegex(llm.ModelPoolOutputLimit, '单个镜头组'):
+            visual._plan_mapping_groups_resilient([scenes], 's', '批次', {})
+        self.post.assert_called_once()
 
     def test_h3_unknown_is_not_retried_as_malformed_conversion(self):
         from backend.app.h3_prompt_agent import convert_for_h3

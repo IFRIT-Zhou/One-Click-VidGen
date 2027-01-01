@@ -362,6 +362,10 @@ class ModelPoolRequestError(GeminiError):
         super().__init__(message)
 
 
+class ModelPoolOutputLimit(ModelPoolRequestError):
+    """A confirmed R4 length refusal, never a transport or billing ambiguity."""
+
+
 def _pool_request_error(response):
     # Never forward a proxy body, request payload or account details to project logs.
     try:
@@ -393,8 +397,12 @@ def _pool_request_error(response):
         reason = '服务暂忙，' + (f'请至少等待 {wait} 秒后再试' if wait else '请稍后再试')
     else:
         reason = '请求未完成，请检查任务设置或联系 OCV 管理员'
-    return ModelPoolRequestError(f'云端语言模型{reason}（HTTP {status}）；未自动重试。',
-                                 retry_after_seconds=wait, outcome_unknown=unknown)
+    error_type = ModelPoolRequestError
+    if (status == 422 and code == 'MODEL_REQUEST_REJECTED' and details.get('finish_reason') == 'length'
+            and details.get('outcome_unknown', False) is False):
+        error_type = ModelPoolOutputLimit
+    return error_type(f'云端语言模型{reason}（HTTP {status}）；未自动重试。',
+                      retry_after_seconds=wait, outcome_unknown=unknown)
 
 
 def _post_model_pool(url, api_key, payload):

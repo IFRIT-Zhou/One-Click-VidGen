@@ -449,6 +449,18 @@ class RealitaStudioTests(unittest.TestCase):
         for response in (check, job, self.api.get('status')):
             self.assertNotIn('private-engine-diagnostics', response.text)
 
+    def test_render_watchdog_reasons_survive_restart_and_are_not_reported_as_oom(self):
+        for reason, text in [('render_stalled', '未报告新进度'), ('render_limit', '最长运行时限')]:
+            self.run_lab.side_effect = studio.realita_c.RenderTimeout(reason)
+            url = self.start_job()
+            self.wait_idle()
+            self.assertIn(text, self.api.get(url).json()['error'])
+            studio._RECENT.clear()
+            self.assertIn(text, self.api.get(url).json()['error'])
+            with zipfile.ZipFile(io.BytesIO(self.api.get(url + '/diagnostics').content)) as z:
+                self.assertEqual(json.loads(z.read('任务诊断.json'))['reason'], reason)
+                self.assertIn(text, z.read('任务日志.txt').decode())
+
     def test_failed_report_is_private_after_restart_and_captures_original_version(self):
         def failure(args, on_stage, on_diagnostic, **kw):
             on_stage('正在加载数字人模型与原声', 7)

@@ -95,7 +95,7 @@ class ClusterRevoiceStepCompatibilityTests(unittest.TestCase):
             main.GenerateRequest(tts_voice_id=[])
 
     def test_retry_validation_preserves_uploaded_cluster_voice(self):
-        job = SimpleNamespace(id='test', user_id=1, request=dict(tts_engine='cluster',
+        job = SimpleNamespace(id='test', user_id=1, status='waiting_confirmation', request=dict(tts_engine='cluster',
             tts_voice_id=None, cluster_voice_type='uploaded', cluster_voice_id='custom-voice'))
         with patch.object(main, 'require_user', return_value={'id': 1}), \
              patch.object(main.store, 'get', return_value=job), \

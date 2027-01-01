@@ -1,16 +1,16 @@
 {
-  "release_id": "2027.01.01.1",
-  "release_order": 2027010101,
-  "display_version": "2027.01.01.1 本机安全更新 · OCV-T 数字人、音频整段与字幕字体库",
+  "release_id": "2027.01.01.2",
+  "release_order": 2027010102,
+  "display_version": "2027.01.01.2 分镜超长自动缩批 · 配音换引擎续跑 · 数字人超时修复",
   "branch": "main",
   "portable_overlay_safe": true,
   "portable_overlay_min_order": 2026081801,
   "archive_url": "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip",
   "archive_urls": [
-    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2027.01.01.1/One-Click-VidGen-main.zip",
+    "https://modelscope.cn/models/IFRIT95/One-Click-VidGen-Update-Mirror/resolve/master/releases/2027.01.01.2/One-Click-VidGen-main.zip",
     "https://github.com/IFRIT-Zhou/One-Click-VidGen/archive/refs/heads/main.zip"
   ],
   "archive_sha256": "",
-  "notes": "前端默认仅本机访问，整合包启动时离线核对并修复 Vite。图文和动态视频可导入 TTF、OTF 字幕字体。OCV-T 可调用本机 Realita 数字人；「使用整段」自动填写音频时长。单采可实验连续生成至 300 秒，高清 4+2 超过 154.625 秒需另装长时实验组件，本次不含该组件。请等任务结束，停止旧服务后安全更新并重启，AI 工具请重新连接或新开对话。",
-  "content_fingerprint": "cbb3ce3cfd10885f2c14e5d607f0c17e87cbfcb8c4b8110d1c191ba0ac2f36ae"
+  "notes": "图文分镜遇到云端明确返回的输出超长（HTTP 422），按完整镜头组缩小批次，原项目可断点续跑。未检测到可用 NVIDIA 显卡时会建议集群配音，不自动切换。打开配音失败的原项目 → 切换引擎续跑 → 选择执行方式及音色 → 确认切换并续跑。使用原文从头配音，云端可能收费。数字人按采样进度续时，修复低显存机器正常细化到 30 分钟被中断的问题。请等任务结束，停止旧服务后安全更新并重启。",
+  "content_fingerprint": "60e726a92957d1c2b68aaff42425fd32f166ec2a153f100259d0b29446d7ea48"
 }

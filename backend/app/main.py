@@ -279,6 +279,13 @@ class RetryTtsRequest(BaseModel):
     parameters: dict[str, Any] = Field(default_factory=dict)
 
 
+class SwitchTtsRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    parameters: dict[str, Any]
+    expected_tts_engine: Literal["indextts2", "indextts25", "cluster", "qwen", "drama3"]
+    confirm_remote_tts: bool = Field(default=False, strict=True)
+
+
 class AgentPromptPresetRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     visual_prompt_system: str = Field(min_length=1, max_length=4000)
@@ -747,6 +754,7 @@ def _launcher_tasks() -> list[dict[str, Any]]:
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
+    from .indextts25_local import tts25_gpu_status
     from .release_version import release_info
     indextts25 = load_indextts25_config()
     local_tts_component = local_tts_component_status()
@@ -765,6 +773,7 @@ def health() -> dict[str, Any]:
         "tts_device": indextts25.device,
         "tts_missing": indextts25.missing_resources(),
         "tts25_online": indextts25.ready,
+        "tts25_gpu_status": tts25_gpu_status(),
         "drama3_online": drama3_ready(),
         "tts25_provider": "official IndexTTS-2.5 (local GPU)",
         "tts25_voice_id": indextts25.default_voice,
@@ -2580,7 +2589,18 @@ def create_job(payload: GenerateRequest, request: Request) -> dict[str, Any]:
     elif len(script) < (1 if data.get("module1_only") else 5):
         minimum = 1 if data.get("module1_only") else 5
         raise HTTPException(status_code=400, detail=f"请输入至少 {minimum} 个字的口播文案")
-    elif data.get("tts_engine") == "qwen" and not os.getenv("DASHSCOPE_API_KEY", "").strip():
+    if not data.get("skip_tts"):
+        _validate_tts_engine(data, int(user["id"]))
+    job = store.create(data, user_id=int(user["id"]))
+    if data.get("step_mode"):
+        initialize_step_workflow(job)
+    store.run_async(job)
+    return job.snapshot()
+
+
+def _validate_tts_engine(data: dict[str, Any], user_id: int) -> None:
+    """Run the same voice, login, queue and quote checks on creation and engine changes."""
+    if data.get("tts_engine") == "qwen" and not os.getenv("DASHSCOPE_API_KEY", "").strip():
         raise HTTPException(status_code=400, detail="Qwen-TTS 尚未配置 API Key，请先在语音参数中保存 DASHSCOPE_API_KEY")
     elif data.get("tts_engine") == "qwen" and str(data.get("qwen_tts_instructions") or "").strip() and not voice_supports_instructions(str(data.get("qwen_tts_voice") or "")):
         raise HTTPException(status_code=400, detail=UNSUPPORTED_DIRECTION)
@@ -2590,7 +2610,7 @@ def create_job(payload: GenerateRequest, request: Request) -> dict[str, Any]:
         if not drama3_ready():
             raise HTTPException(status_code=503, detail='Drama 3 本地组件未安装完整')
         try:
-            voice = resolve_voice_reference(load_indextts25_config(), data.get('tts_voice_id'), user_id=int(user['id']))
+            voice = resolve_voice_reference(load_indextts25_config(), data.get('tts_voice_id'), user_id=user_id)
             validate_drama3_reference_audio(voice)
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2604,13 +2624,15 @@ def create_job(payload: GenerateRequest, request: Request) -> dict[str, Any]:
                 detail = "本地 IndexTTS-2.5 权重尚未安装，请在声音设置中下载安装，或改用集群/API 配音。"
             raise HTTPException(status_code=503, detail=detail)
         try:
-            resolve_voice_reference(config, data.get("tts_voice_id"), user_id=int(user["id"]))
+            resolve_voice_reference(config, data.get("tts_voice_id"), user_id=user_id)
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     elif data.get("tts_engine") == "cluster":
+        if not str(data.get("cluster_voice_id") or "").strip():
+            raise HTTPException(status_code=400, detail="使用集群配音前请选择一个云端音色")
         if data.get("skip_text_correction"):
             raise HTTPException(status_code=400, detail="只有使用已有配音时才能跳过字幕校对")
-        client = cloud_client_for(int(user["id"]))
+        client = cloud_client_for(user_id)
         cloud_state = client.session_snapshot()
         if not cloud_state.get("configured"):
             raise HTTPException(status_code=503, detail="集群云端地址尚未配置，请设置 CLOUD_API_BASE_URL")
@@ -2627,11 +2649,6 @@ def create_job(payload: GenerateRequest, request: Request) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     elif data.get("skip_text_correction"):
         raise HTTPException(status_code=400, detail="只有使用已有配音时才能跳过字幕校对")
-    job = store.create(data, user_id=int(user["id"]))
-    if data.get("step_mode"):
-        initialize_step_workflow(job)
-    store.run_async(job)
-    return job.snapshot()
 
 
 @app.get("/api/jobs")
@@ -3053,6 +3070,54 @@ def preview_step_subtitles(job_id: str, payload: SubtitleProofreadRequest, reque
         raise HTTPException(409, str(exc)) from exc
 
 
+_TTS_SETTINGS = {
+    "tts_voice_id", "tts_speed", "tts_volume", "tts_pitch", "tts_parallelism",
+    "drama3_reference_text", "tts_english_normalization",
+    "tts_emotion", "tts_emotion_weight", "tts_pronunciation",
+    "qwen_tts_voice", "qwen_tts_instructions", "qwen_tts_optimize_instructions",
+    "cluster_voice_type", "cluster_voice_id",
+}
+
+
+@app.post("/api/jobs/{job_id}/resume-with-tts")
+def resume_with_tts(job_id: str, payload: SwitchTtsRequest, request: Request) -> dict[str, Any]:
+    user_id = int(require_user(request)["id"])
+    job = store.get(job_id)
+    if not job or job.user_id != user_id:
+        raise HTTPException(404, "job not found")
+    expected = payload.expected_tts_engine
+    version = job.updated_at
+    try:
+        store.check_tts_switch(job, expected)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    params = payload.parameters
+    if params.keys() - _TTS_SETTINGS - {"tts_engine"}:
+        raise HTTPException(400, "切换引擎只能修改配音参数")
+    target = params.get("tts_engine")
+    if target not in ("indextts25", "cluster", "qwen", "drama3"):
+        raise HTTPException(400, "请选择配音引擎")
+    if target == ("indextts25" if expected == "indextts2" else expected):
+        raise HTTPException(400, "未切换引擎，请使用原任务断点续跑")
+    if target in ("cluster", "qwen") and not payload.confirm_remote_tts:
+        raise HTTPException(400, "请先确认将原文提交到云端配音，可能产生费用")
+    if target == "cluster" and not str(params.get("cluster_voice_id") or "").strip():
+        raise HTTPException(400, "请明确选择本次使用的集群音色")
+    try:
+        # Never reparse or overwrite unrelated settings from historical jobs.
+        validated = GenerateRequest(**params).model_dump()
+    except ValueError as exc:
+        raise HTTPException(422, "配音参数无效，请检查音色及语音设置") from exc
+    updates = {key: validated[key] for key in params}
+    if target == "cluster":
+        updates["cluster_voice_type"] = validated["cluster_voice_type"]
+    _validate_tts_engine({**job.request, **updates}, user_id)
+    try:
+        return store.switch_failed_tts(job, updates, expected_engine=expected, expected_updated_at=version)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @app.post("/api/jobs/{job_id}/retry-tts")
 def retry_job_tts(
     job_id: str,
@@ -3063,13 +3128,9 @@ def retry_job_tts(
     job = store.get(job_id)
     if not job or job.user_id != int(user["id"]):
         raise HTTPException(status_code=404, detail="job not found")
-    allowed = {
-        "tts_voice_id", "tts_speed", "tts_volume", "tts_pitch", "tts_parallelism",
-        "drama3_reference_text",
-        "tts_emotion", "tts_emotion_weight", "tts_pronunciation",
-        "qwen_tts_voice", "qwen_tts_instructions", "qwen_tts_optimize_instructions",
-        "cluster_voice_type", "cluster_voice_id",
-    }
+    if job.status != "waiting_confirmation" or job.request.get("skip_tts"):
+        raise HTTPException(400, "仅配音确认阶段可重新配音，失败任务请使用切换引擎续跑")
+    allowed = _TTS_SETTINGS
     requested = dict(payload.parameters if payload else {})
     updates = {key: value for key, value in requested.items() if key in allowed}
     if updates:

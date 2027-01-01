@@ -26,7 +26,12 @@ _STEP = re.compile(
     r'高清细化 · 第 [0-9]{1,4}/[0-9]{1,4} 块|正在解码画面|合成原声并校验成片|正在生成|正在取消)'
 )
 _RESULTS = {'running': '运行中', 'completed': '已完成', 'failed': '生成失败', 'canceled': '已取消'}
+RENDER_TIMEOUTS = {
+    'render_stalled': '数字人引擎长时间未报告新进度，已停止。请释放显存和内存，或改用较短选段。',
+    'render_limit': '数字人生成达到最长运行时限，已停止。请缩短选段或降低生成分辨率。',
+}
 _REASONS = {
+    **RENDER_TIMEOUTS,
     'interrupted': '上次任务中断，未收到完成记录。',
     'elapsed': '显卡繁忙或生成超时。',
     'node': '节点协调或显卡独占检查未通过。',
@@ -201,7 +206,7 @@ class Journal:
 def problem(data):
     label = engine.error_label(data['engine'].get('engine_error'))
     reason = data['reason']
-    if reason in {'interrupted', 'missing', 'node', 'publish', 'elapsed'}:
+    if reason in RENDER_TIMEOUTS or reason in {'interrupted', 'missing', 'node', 'publish', 'elapsed'}:
         return _REASONS[reason]
     return label or _REASONS.get(reason, '本机数字人任务未完成，请查看日志。')
 

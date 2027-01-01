@@ -33,7 +33,10 @@ import requests
 from backend.app.config import load_project_env
 from backend.app import image_request_control as image_control
 from backend.app.cloud_image_receipts import CloudImagePaused, ImageReceipt, digest as image_digest
-from backend.app.gemini_client import GeminiError, ModelPoolRequestError, gemini_configured, generate_gemini_text, parse_json_response
+from backend.app.gemini_client import (
+    GeminiError, ModelPoolOutputLimit, ModelPoolRequestError, gemini_configured,
+    generate_gemini_text, parse_json_response,
+)
 from story_agents import (
     STORY_PLAN_PATH,
     load_or_create_story_plan,
@@ -2045,14 +2048,41 @@ def _plan_mapping_batch(
     return None
 
 
+@dataclass
+class _MappingBatchLimit:
+    # Scoped to this planning run, never shared across tasks or providers.
+    groups: int | None = None
+
+
 def _plan_mapping_groups_resilient(
     batch_groups: list[list[dict[str, Any]]],
     system_prompt: str,
     batch_label: str,
     story_context: dict[str, Any] | None,
+    *,
+    limit: _MappingBatchLimit | None = None,
 ) -> list[dict[str, Any]] | None:
-    """Retry a malformed Agent 2 batch at a smaller, group-safe size."""
+    """Split only at fixed scene boundaries, never replay an ambiguous pool request."""
+    if limit is None:
+        limit = _MappingBatchLimit()
+    if limit.groups and len(batch_groups) > limit.groups:
+        combined = []
+        start = index = 0
+        while start < len(batch_groups):
+            index += 1
+            # A child can tighten the limit. Advance by the actual slice length.
+            groups = batch_groups[start:start + limit.groups]
+            part = _plan_mapping_groups_resilient(
+                groups, system_prompt,
+                f"{batch_label}.{index}", story_context, limit=limit,
+            )
+            if part is None:
+                return None
+            combined.extend(part)
+            start += len(groups)
+        return combined
     batch = [scene for group in batch_groups for scene in group]
+    reason = "完整重试仍失败"
     try:
         mapping = _plan_mapping_batch(
             batch,
@@ -2061,6 +2091,18 @@ def _plan_mapping_groups_resilient(
             story_context,
             required_groups=batch_groups,
         )
+    except ModelPoolOutputLimit as exc:
+        if exc.outcome_unknown:
+            raise
+        if len(batch_groups) <= 1:
+            raise ModelPoolOutputLimit(
+                f"Agent 2 {batch_label}单个镜头组仍超出模型输出长度限制（HTTP 422）。"
+                "请精简画面提示词中的输出要求，或减少每张图包含的字幕片段。配音和字幕已保留。",
+                outcome_unknown=False,
+            ) from exc
+        reason = "云端确认输出超长（HTTP 422），不重发原批"
+        limit.groups = (len(batch_groups) + 1) // 2
+        mapping = None
     except ModelPoolRequestError:
         raise
     except RuntimeError:
@@ -2073,11 +2115,11 @@ def _plan_mapping_groups_resilient(
     left_groups = batch_groups[:midpoint]
     right_groups = batch_groups[midpoint:]
     print(
-        f"Agent 2 {batch_label}完整重试仍失败，改为 {len(left_groups)}+{len(right_groups)} 个固定分组缩小重试。",
+        f"Agent 2 {batch_label}{reason}，改为 {len(left_groups)}+{len(right_groups)} 个固定分组缩小规划。",
         flush=True,
     )
-    left = _plan_mapping_groups_resilient(left_groups, system_prompt, f"{batch_label}-A", story_context)
-    right = _plan_mapping_groups_resilient(right_groups, system_prompt, f"{batch_label}-B", story_context)
+    left = _plan_mapping_groups_resilient(left_groups, system_prompt, f"{batch_label}-A", story_context, limit=limit)
+    right = _plan_mapping_groups_resilient(right_groups, system_prompt, f"{batch_label}-B", story_context, limit=limit)
     if left is None or right is None:
         return None
     return [*left, *right]
@@ -2775,6 +2817,7 @@ def build_macro_mapping(
         )
 
     combined: list[dict[str, Any]] = []
+    limit = _MappingBatchLimit()
     for index, batch_groups in enumerate(batches, 1):
         batch = [scene for group in batch_groups for scene in group]
         batch_label = f"画面规划批次 {index}/{len(batches)}"
@@ -2783,6 +2826,7 @@ def build_macro_mapping(
             system_prompt,
             batch_label,
             story_context,
+            limit=limit,
         )
         if mapping is None:
             if require_ai_success:

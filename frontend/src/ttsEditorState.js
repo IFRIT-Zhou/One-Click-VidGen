@@ -12,6 +12,54 @@ export function ttsEditorEmptyTitle(editor) {
   return '暂未读取到可编辑的逐句配音'
 }
 
+const engineNames = {
+  indextts25: '本地 GPU · IndexTTS-2.5', indextts2: '本地 GPU · IndexTTS-2',
+  drama3: '本地 GPU · Drama 3', cluster: '集群 GPU · IndexTTS-2.5', qwen: 'Qwen-TTS',
+}
+
+export function ttsEngineName(engine) {
+  return engineNames[engine] || '原配音引擎'
+}
+
+export function ttsGpuAdvice(health) {
+  if (health?.tts25_gpu_status === 'unavailable') return '未检测到可用的 NVIDIA 显卡或驱动，本地配音可能失败。建议改用集群 GPU（消耗积分）或 Qwen-TTS。'
+  if (health?.tts25_gpu_status === 'unknown') return '暂时无法确认 NVIDIA 显卡状态。若本机没有可用显卡，建议选择集群 GPU 或 Qwen-TTS。'
+  return ''
+}
+
+// Changing engines starts a fresh attempt, never a second billable submission
+// while an existing cluster request might still be live.
+export function canSwitchFailedTts(job) {
+  const req = job?.request
+  if (!job?.id || job.status !== 'failed' || job.step !== 'tts' || !req?.script?.trim() || req.skip_tts || req.subtitle_only) return false
+  if (req._step_mode_stage && req._step_mode_stage !== 'audio_running') return false
+  if (req._cloud_tts_submit_pending) return false
+  if (req._cloud_job_id && !['failed', 'cancelled', 'expired'].includes(req._cloud_job_status)) return false
+  return !Object.entries(job.artifacts || {}).some(([key, value]) => value && (key === 'audio' || key.startsWith('video')))
+}
+
+// The drawer is shared with new projects. Use this job's voice settings only,
+// never copy another draft's API keys, script or image/pipeline options.
+export function ttsSwitchForm(request, defaults) {
+  const fields = ['tts_voice_id', 'drama3_reference_text', 'tts_speed', 'tts_volume', 'tts_pitch',
+    'tts_parallelism', 'tts_emotion', 'tts_emotion_weight', 'cluster_voice_type', 'cluster_voice_id',
+    'qwen_tts_voice', 'qwen_tts_instructions', 'skip_tts']
+  return Object.fromEntries(fields.map(key => [key, request[key] ?? defaults[key]]))
+}
+
+export function ttsSwitchParameters(engine, form, voice) {
+  const audio = { tts_engine: engine, tts_speed: form.tts_speed, tts_volume: form.tts_volume, tts_pitch: form.tts_pitch }
+  const emotion = { tts_emotion: form.tts_emotion || null, tts_emotion_weight: form.tts_emotion_weight }
+  if (engine === 'cluster') {
+    if (!voice?.id) throw new Error('请选择可用的集群音色。')
+    return { ...audio, ...emotion, cluster_voice_type: voice.type === 'preset' ? 'preset' : 'uploaded', cluster_voice_id: voice.id }
+  }
+  if (engine === 'qwen') return { tts_engine: engine, qwen_tts_voice: form.qwen_tts_voice, qwen_tts_instructions: form.qwen_tts_instructions || '' }
+  if (engine === 'drama3') return { ...audio, tts_voice_id: form.tts_voice_id, tts_parallelism: 1, tts_emotion: null, drama3_reference_text: form.drama3_reference_text }
+  if (engine === 'indextts25') return { ...audio, ...emotion, tts_voice_id: form.tts_voice_id, tts_parallelism: form.tts_parallelism }
+  throw new Error('请选择可用的配音引擎。')
+}
+
 // Only a refusal at job creation is evidence that this submission did not reserve credits.
 // A 429 when polling an existing cloud job, for instance, says nothing about its billing.
 export function clusterTtsQueueNotice(job) {

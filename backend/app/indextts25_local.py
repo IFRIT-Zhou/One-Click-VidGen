@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -48,6 +53,56 @@ REQUIRED_MODEL_DIRS = (
     "qwen0.6bemo4-merge",
     "hf_cache/w2v-bert-2.0",
 )
+
+
+_gpu_lock = threading.Lock()
+_gpu_cache = (0.0, "unknown")
+
+
+def _probe_nvidia() -> str:
+    """Detect a visible driver/device, not PyTorch compatibility or free memory."""
+    if sys.platform == "win32":
+        from .realita_system_info import _system_dir
+
+        system = _system_dir()
+        smi = system / "nvidia-smi.exe"
+        if not smi.is_file():
+            # A missing command alone isn't proof that CUDA is unavailable.
+            return "unknown" if (system / "nvcuda.dll").is_file() else "unavailable"
+    else:
+        executable = shutil.which("nvidia-smi")
+        if not executable or not Path(executable).is_absolute():
+            return "unknown"
+        smi = Path(executable)
+    result = subprocess.run(
+        [str(smi), "--query-gpu=index", "--format=csv,noheader,nounits"],
+        cwd=smi.parent, stdin=subprocess.DEVNULL, capture_output=True, timeout=0.5,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode == 0 and any(row.strip().isdigit() for row in result.stdout.splitlines()):
+        return "detected"
+    error = (result.stdout + result.stderr).lower()
+    if any(reason in error for reason in (
+        b"no devices were found", b"driver not loaded", b"couldn't communicate with the nvidia driver",
+    )):
+        return "unavailable"
+    return "unknown"
+
+
+def tts25_gpu_status() -> str:
+    """Advisory only. Avoid loading torch or spawning nvidia-smi on every health poll."""
+    global _gpu_cache
+    if os.getenv("CUDA_VISIBLE_DEVICES", "0").strip() in {"", "-1"}:
+        return "unavailable"
+    with _gpu_lock:
+        expires, status = _gpu_cache
+        if time.monotonic() >= expires:
+            try:
+                status = _probe_nvidia()
+            except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+                status = "unknown"
+            _gpu_cache = (time.monotonic() + (30 if status == "unknown" else 120), status)
+        return status
 
 
 def _env_bool(name: str, default: bool) -> bool:

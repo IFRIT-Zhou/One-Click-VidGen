@@ -24,7 +24,8 @@ TOKENIZER = 'assets/qwen2-tokenizer'
 PART_FRAMES = 60 * 24
 CONTINUOUS_MAX_MS = media.C_MAX_RENDER_FRAMES * 1000 // 24
 LONG_MAX_MS = media.C_LONG_SECONDS * 1000
-PART_TIMEOUT = 1800
+PART_IDLE_SECONDS = 1800
+MAX_RENDER_SECONDS = 24 * 3600  # also the maximum accepted by realita_node.lease
 MODEL = 'diffusion_models/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors'
 CHECKPOINT = (20970387212, '98abf2489c2b8ec98592bf93378e885cdb255dfdb3d2b7dea45e70bdcb5bb8f7')
 # Each entry pins a complete pair. Never mix builds or reuse the ordinary Tela bin.
@@ -255,21 +256,23 @@ def _audit(log: str, frames: int, *, size: media.Canvas = media.DEFAULT_CANVAS):
 
 
 def _progress(log, *, size: media.Canvas = media.DEFAULT_CANVAS):
+    """Display text, percent and an ordered milestone independent of percentage rounding."""
     if 'native_stream mode=' in log or (size.single_pass and 'decode video_vae:' in log):
-        return '正在解码画面', 87
-    chunks = re.findall(r'^native_chunk (\d+)/(\d+)\b', log, re.M)
+        return '正在解码画面', 87, (5, 0)
+    chunks = re.findall(r'^native_chunk ([1-9][0-9]{0,2})/([1-9][0-9]{0,2})\b', log, re.M)
     if chunks:
         i, n = map(int, chunks[-1])
         if 1 <= i <= n:
-            return f'高清细化 · 第 {i}/{n} 块', 30 + i * 55 // n
+            return f'高清细化 · 第 {i}/{n} 块', 30 + i * 55 // n, (4, i)
     if 'latent_upscaler src=' in log:
-        return f'正在放大至 {size.native_width} × {size.native_height}', 29
+        return f'正在放大至 {size.native_width} × {size.native_height}', 29, (3, 0)
     steps = re.findall(r'^window_step phase=joint step=([1-4])/4 ', log, re.M)
     if steps:
-        return f'分窗采样 · 已完成 {steps[-1]}/4 步', 8 + int(steps[-1]) * (18 if size.single_pass else 5)
+        step = int(steps[-1])
+        return f'分窗采样 · 已完成 {step}/4 步', 8 + step * (18 if size.single_pass else 5), (2, step)
     if 'dit_stream resident=' in log:
-        return '正在分窗采样', 8
-    return '正在加载数字人模型与原声', 7
+        return '正在分窗采样', 8, (1, 0)
+    return '正在加载数字人模型与原声', 7, (0, 0)
 
 
 def _log(path):
@@ -301,15 +304,28 @@ def _part_ranges(info, *, auto_split=True, continuous_ms=CONTINUOUS_MAX_MS):
     return parts
 
 
-def _part_timeout(frames):
-    # Keep the original timeout for a padded 60 s part. Give a continuous
-    # run proportionally more time, including in the node's watchdog.
+class RenderTimeout(TimeoutError):
+    """Only raised by the render watchdog; distinct from GPU acquisition timeouts."""
+
+
+def _idle_timeout(frames):
+    # A slow model load, single step or decode still gets the *entire* old budget.
     padded_minute = media._plan_c(PART_FRAMES * 2000)[1]
-    return max(PART_TIMEOUT, (frames * PART_TIMEOUT + padded_minute - 1) // padded_minute)
+    return max(PART_IDLE_SECONDS, (frames * PART_IDLE_SECONDS + padded_minute - 1) // padded_minute)
+
+
+def _part_timeout(frames):
+    return 4 * _idle_timeout(frames)
+
+
+def _render_budget(ranges):
+    total = sum(_part_timeout(part['frame_count']) for _, part in ranges) + 60 * (len(ranges) - 1)
+    return min(MAX_RENDER_SECONDS, total)
 
 
 def _render(engine, weight, work, frames, node, cancelled, on_stage, check_desktop,
-            *, size: media.Canvas = media.DEFAULT_CANVAS, seed: int = DEFAULT_SEED, on_diagnostic=None):
+            *, size: media.Canvas = media.DEFAULT_CANVAS, seed: int = DEFAULT_SEED, on_diagnostic=None,
+            job_deadline=None):
     # Repeat admission under both locks. Never trust a UI flag or a stale preflight.
     usage = None
     if node is None:
@@ -347,6 +363,11 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
             diagnostics.emit(on_diagnostic, engine_started=True)
             on_stage('正在加载数字人模型与原声', 7)
             deadline = started + _part_timeout(frames)
+            if job_deadline is not None:
+                deadline = min(deadline, job_deadline)
+            idle_seconds = _idle_timeout(frames)
+            last_advance = started
+            milestone = (0, 0)
             next_check = next_log = 0
             observe = on_diagnostic is not None
             while proc.poll() is None:
@@ -355,17 +376,25 @@ def _render(engine, weight, work, frames, node, cancelled, on_stage, check_deskt
                 if observe and now - started >= 1:
                     samples.start()
                     observe = False
-                if now >= deadline:
-                    raise TimeoutError()
                 if node is not None:
                     node.check_live()
+                if now >= deadline:
+                    raise RenderTimeout('render_limit')
                 if now >= next_check:
                     check_desktop()
                     lab._check_node(node, timeout=3)
                     next_check = now + lab.WSL_INTERVAL
-                if now >= next_log:
-                    on_stage(*_progress(_log(log), size=size))
+                if now >= next_log or now - last_advance >= idle_seconds:
+                    text, percent, current = _progress(_log(log), size=size)
+                    # Only new work counts. Heartbeats, repeats, regressions and
+                    # arbitrary new log bytes must not revive a stuck process.
+                    if current > milestone:
+                        milestone = current
+                        last_advance = now
+                        on_stage(text, percent)
                     next_log = now + 1
+                if now - last_advance >= idle_seconds:
+                    raise RenderTimeout('render_stalled')
                 try:
                     proc.wait(timeout=.25)
                 except subprocess.TimeoutExpired:
@@ -460,13 +489,16 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
             if not build or (use_addon and build != diagnostics.LONG_ENGINE_BUILD):
                 raise ValueError('数字人引擎校验失败，请检查本机组件。')
             on_stage('确认显卡独占与节点状态', 6)
-            budget = sum(_part_timeout(part['frame_count']) for _, part in ranges) + 60 * (count - 1)
+            budget = _render_budget(ranges)
             with node_lease(render_seconds=budget) as node:
+                job_deadline = time.monotonic() + budget
                 for index, (offset, part) in enumerate(ranges, 1):
                     lab._check_cancelled(cancelled)
                     check_desktop()
                     if node is not None:
                         node.check_live()
+                    if time.monotonic() >= job_deadline:
+                        raise RenderTimeout('render_limit')
                     diagnostics.emit(on_diagnostic, part_index=index)
                     work = folder
                     if count > 1:
@@ -487,7 +519,7 @@ def run_checked(args, *, cancelled=None, on_stage=None, gpu_lease=None,
 
                     report('复核本机显卡状态', 7)
                     _render(engine, weight, work, part['frame_count'], node, cancelled, report, check_desktop,
-                            size=size, seed=seed, on_diagnostic=on_diagnostic)
+                            size=size, seed=seed, on_diagnostic=on_diagnostic, job_deadline=job_deadline)
                     parts.append((work / 'raw.mp4', part))
         lab._check_cancelled(cancelled)
         on_stage('合成原声并校验成片', 94)

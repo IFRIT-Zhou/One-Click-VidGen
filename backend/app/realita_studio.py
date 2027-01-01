@@ -215,6 +215,9 @@ def _execute(record: dict, args: Namespace, cancel: threading.Event, target: Pat
                                                                  render_seconds=render_seconds))
         if info.get('generated') is True and args.output.is_file() and not args.output.is_symlink():
             result = dict(duration=info['duration'], progress=100)
+    except realita_c.RenderTimeout as exc:
+        reason = str(exc) if str(exc) in diagnostics.RENDER_TIMEOUTS else 'render_limit'
+        error = diagnostics.RENDER_TIMEOUTS[reason]
     except TimeoutError:
         reason = 'elapsed'
         error = '本机显卡正忙或生成超时，请稍后再试。'

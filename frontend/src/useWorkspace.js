@@ -1115,6 +1115,7 @@ const canRetryTts = computed(() => Boolean(
   && !activeJob.value?.request?.skip_tts
 ))
 const ttsStatusText = computed(() => {
+  if (ttsEngine.value === 'indextts25' && health.value.tts25_gpu_status === 'unavailable') return '未检测到可用 NVIDIA 显卡或驱动，建议使用集群 GPU'
   if (ttsEngine.value === 'indextts25' && health.value.tts25_online) return 'IndexTTS-2.5 在线'
   if (ttsEngine.value === 'drama3') return health.value.drama3_online ? 'Drama 3 已就绪' : 'Drama 3 未就绪'
   if (ttsEngine.value === 'cluster' && cloudReady.value) return '集群在线'

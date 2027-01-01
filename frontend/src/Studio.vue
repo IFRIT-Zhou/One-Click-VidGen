@@ -480,6 +480,10 @@
       <div v-if="studioKind!=='subtitle'" class="creation-side-head"><b>制作设置</b><small>点击卡片修改对应设置</small></div>
 <div class="setting-summaries creation-settings-top"><button v-if="studioKind!=='subtitle'" @click="studioDrawer='声音设置'"><span>◉</span><div><small>配音</small><b v-if="ttsEngine==='qwen'">{{qwenSelectedVoiceSupportsInstructions?'Qwen Audio 3.1 Flash':'Qwen3 Flash'}} · {{qwenSelectedVoice?.label || '请检查音色'}}</b><b v-else>{{ttsEngine==='cluster'?'集群 GPU · IndexTTS-2.5':'IndexTTS-2.5'}} · {{form.tts_emotion?emotionLabel(form.tts_emotion):'参考原音频'}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='作品风格'"><span>▧</span><div><small>作品风格</small><b>{{styleName||contentModeOptions.find(m=>m.key===form.content_mode)?.label||'自定义'}}{{styleDirty?' · 已修改':''}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='画面编排'"><span>⊞</span><div><small>画面编排 · {{form.video_orientation==='portrait'?'竖屏 9:16':'横屏 16:9'}}</small><b>{{visualPacingSummary}} · {{form.dynamic_video?(form.video_generation_backend==='cloud_h3'?'集群 H3':form.video_generation_backend==='comfyui'?(form.comfyui_profile_id?.startsWith('ocv-h3-')?'本地 Tela '+(['ocv-h3-tela-63','ocv-h3-aiwood-v1'].includes(form.comfyui_profile_id)?'6+3':'4+2'):'外部 ComfyUI'):'视频 API')+' · '+dynamicTextModeLabel(form.dynamic_text_mode):form.director_strategy==='enhanced_beta'?'叙事增强':'稳健还原'}}</b></div><span>›</span></button><button v-if="studioKind==='video'" @click="studioDrawer='字幕样式'"><span>字</span><div><small>字幕样式</small><b>{{form.video_render_variant==='raw'?'仅无字幕版':form.video_render_variant==='subtitles'?'仅字幕版':'字幕版 + 无字幕版'}}</b></div><span>›</span></button></div>
     <LanguageModelPresets v-if="studioKind!=='subtitle'" :disabled="studioBusy" :cloud-pool="form.use_cloud_image_pool"/>
+    <div v-if="studioKind!=='subtitle' && localTtsAdvice" class="studio-notice tts-advice" role="status">
+      <span>{{localTtsAdvice}}</span>
+      <button type="button" @click="studioDrawer='声音设置';switchToClusterTts()">选择集群音色</button>
+    </div>
       <div class="creation-side-actions">
     <div v-if="studioKind==='video'" class="create-footer dynamic-create-footer">
       <label v-if="!form.dynamic_video"><input v-model="form.step_mode" type="checkbox" :disabled="studioBusy" @change="rememberStepMode"/>逐步确认<small>{{form.step_mode?'已开启：先确认配音，出图前可先看并修改提示词，验图后再导出':'已关闭：配音、出图、导出连续执行'}}；仅影响本次新任务，续跑沿用原任务模式</small></label>
@@ -501,10 +505,20 @@
       <div><strong>{{ studioTtsQueueNotice.title }}</strong><p>{{ studioTtsQueueNotice.description }}</p></div>
       <div class="queue-actions">
         <button type="button" @click="openLogs()">查看任务日志</button>
+        <button v-if="canSwitchStudioTts" type="button" :disabled="studioBusy || resumingGeneration" @click="openTtsSwitch">切换引擎续跑</button>
         <button type="button" class="primary" :disabled="studioBusy || resumingGeneration" @click="retryStudioClusterTts">{{ resumingGeneration ? '正在重试…' : studioTtsQueueNotice.retryLabel }}</button>
       </div>
     </div>
-    <div v-else-if="['failed','cancelled','completed'].includes(studioJob?.status)" class="studio-notice" :class="{error:studioJob?.status==='failed'}"><span>{{studioJob.message}}</span><button v-if="['failed', 'cancelled'].includes(studioJob?.status)" :disabled="resumingGeneration" @click="resumeGeneration">{{ resumingGeneration ? '正在续跑…' : '断点续跑' }}</button></div>
+    <div v-else-if="['failed','cancelled','completed'].includes(studioJob?.status)" class="studio-notice queue-notice" :class="{error:studioJob?.status==='failed'}">
+      <template v-if="canSwitchStudioTts">
+        <div><strong>配音失败 · {{failedTtsName}}</strong><p>{{studioJob.error || studioJob.message}}</p></div>
+        <div class="queue-actions">
+          <button type="button" :disabled="studioBusy || resumingGeneration" @click="retryDisplayedTts()">原引擎续跑</button>
+          <button type="button" class="primary" :disabled="studioBusy || resumingGeneration" @click="openTtsSwitch">切换引擎续跑</button>
+        </div>
+      </template>
+      <template v-else><span>{{studioJob.message}}</span><button v-if="['failed', 'cancelled'].includes(studioJob?.status)" :disabled="resumingGeneration" @click="resumeGeneration">{{ resumingGeneration ? '正在续跑…' : '断点续跑' }}</button></template>
+    </div>
     <ParameterReview v-if="studioTab==='参数回顾'" :request="studioJob?.request||{}" :reference-assets="studioReferenceAssets" :status="studioJob?.status" :busy="studioBusy" @duplicate="duplicateStudioProject" @reset="resetStudioProject"/>
     <template v-else-if="studioTab==='文案'"><div class="studio-original-script"><h2>本次任务文案</h2><p class="muted">原始文案用于核对。发音修正请在“配音”里操作，显示文字请在“画面与字幕”里修改。</p><textarea :value="studioJob?.request?.script||''" readonly rows="14"/></div></template>
     <template v-else-if="studioTab==='素材'"><p class="muted">当前任务已创建，替换素材请新建字幕识别任务。</p><button @click="newProject('subtitle')">新建字幕任务</button></template>
@@ -572,7 +586,7 @@
             </div>
           </article></template>
     </template>
-    <section v-if="!studioTtsQueueNotice && ['video','dynamic'].includes(studioKind) && isGuidedWorkflowJob(studioJob) && studioJob?.status !== 'completed' && !['配音','画面与字幕'].includes(studioTab)" class="guided-workflow-shell" aria-label="分步制作流程">
+    <section v-if="!studioTtsQueueNotice && !canSwitchStudioTts && ['video','dynamic'].includes(studioKind) && isGuidedWorkflowJob(studioJob) && studioJob?.status !== 'completed' && !['配音','画面与字幕'].includes(studioTab)" class="guided-workflow-shell" aria-label="分步制作流程">
           <div class="guided-stage-strip">
             <div v-for="stage in guidedStageSteps" :key="stage.key" class="guided-stage-chip" :class="guidedStageChipClass(stage.key)">
               <span>{{ stage.index }}</span>
@@ -693,7 +707,12 @@
                       <label v-if="ttsEditor.engine === 'indextts25'"><span>并行数</span><input v-model.number="ttsRefineForm.tts_parallelism" type="number" min="1" max="3" step="1" /></label>
                     </div>
                   </div></template>
-   <template v-else-if="studioDrawer==='声音设置'"><div class="drawer-cols"><div class="drawer-col" data-drawer-section="配音参数"><div
+   <template v-else-if="studioDrawer==='声音设置'">
+    <div v-if="ttsSwitch" class="studio-notice tts-advice" role="status">
+      <strong>{{studioTitle}} · {{failedTtsName}} → {{ttsEngineLabel}}</strong>
+      <span>使用原任务文案重新配音，其他制作设置保持不变。关闭设置不会提交。</span>
+    </div>
+    <div :class="{'drawer-cols':!ttsSwitch}"><div class="drawer-col" data-drawer-section="配音参数"><div
               v-if="!form.skip_tts"
               class="tts-parameter-panel"
               :class="{ 'refinement-locked': ttsRefinementActive }"
@@ -718,8 +737,8 @@
                   <h3>语音参数</h3>
                 </div>
                 <div class="tts-parameter-meta">
-                  <span v-if="ttsEngine === 'indextts25'" class="status-chip" :class="health.tts25_online ? 'success' : 'warning'">
-                    {{ health.tts25_online ? 'IndexTTS-2.5 就绪' : 'IndexTTS-2.5 未就绪' }}
+                  <span v-if="ttsEngine === 'indextts25'" class="status-chip" :class="health.tts25_online && !localTtsAdvice ? 'success' : 'warning'">
+                    {{ !health.tts25_online ? 'IndexTTS-2.5 未就绪' : localTtsAdvice ? '请检查显卡' : 'IndexTTS-2.5 就绪' }}
                   </span>
                   <span v-else-if="ttsEngine === 'cluster'" class="status-chip" :class="cloudReady ? 'success' : 'warning'">
                     {{ cloudReady ? '集群已登录' : '集群未登录' }}
@@ -733,7 +752,7 @@
               <label v-if="ttsEngine === 'drama3'" class="stack"><span>参考音频文字稿（必填，须与参考音频逐字对应）</span><textarea v-model="form.drama3_reference_text" maxlength="2000" rows="3" placeholder="请填写参考音频实际说出的内容，不是待生成文案。"/></label>
               <div v-if="ttsEngine === 'indextts25'" class="local-tts-hardware-note">
                 <div>
-                  <strong>本地配音需要 NVIDIA 显卡</strong>
+                  <strong>{{localTtsAdvice || '本地配音需要 NVIDIA 显卡'}}</strong>
                   <span>建议至少 8GB 显存，并保持并行数 1；6GB 及以下显存建议改用集群 GPU 或 Qwen-TTS。</span>
                 </div>
                 <button v-if="!health.tts25_online" class="ghost-btn compact-btn" type="button" @click="openLocalTtsInstaller">
@@ -868,7 +887,7 @@
                     <label><span>音调（-12–12）</span><input v-model.number="form.tts_pitch" type="number" min="-12" max="12" step="1" /></label>
                   </div>
                   <div class="cluster-notice">所有文本分块会同时进入集群队列，由空闲 GPU 自动领取；每个分块生成后会立即下载到本机。</div>
-                  <div class="cluster-quote-bar">
+                  <div v-if="!ttsSwitch" class="cluster-quote-bar">
                     <span>预计积分：<strong>{{ cloudQuote.estimated_credits ?? '尚未报价' }}</strong></span>
                     <button class="ghost-btn compact-btn" type="button" :disabled="cloudQuoteLoading || form.script.trim().length < 5" @click="refreshCloudQuote">
                       {{ cloudQuoteLoading ? '报价中…' : '刷新报价' }}
@@ -900,7 +919,7 @@
                 <small v-if="qwenTtsKeyMessage" class="api-key-message">{{ qwenTtsKeyMessage }}</small>
               </div>
             </div>
-            </div><div class="drawer-col">
+            </div><div v-if="!ttsSwitch" class="drawer-col">
             <section class="bgm-panel bgm-full-row creation-bgm-panel" data-drawer-section="背景音乐" :class="{ expanded: form.bgm_enabled }">
               <div class="bgm-panel-head">
                 <div>
@@ -1368,7 +1387,13 @@
               </div>
             </section></template>
    <template v-else-if="studioDrawer==='我的预设'"><p class="muted">载入常用设置；项目里的临时修改不会自动覆盖预设。</p><select v-model="selectedParameterPreset"><option value="">选择预设</option><option v-for="preset in parameterPresets" :key="preset.name" :value="preset.name">{{preset.name}}</option></select><button :disabled="!selectedParameterPreset||loadingParameterPresets" @click="loadSelectedParameterPreset">套用预设</button><button :disabled="savingParameterPreset" @click="saveCurrentParameterPreset">保存当前配置为预设</button><button :disabled="!selectedParameterPreset||deletingParameterPreset" @click="deleteSelectedParameterPreset">删除所选预设</button><p class="muted">{{parameterPresetMessage}}</p></template>
-  </div><footer><span class="muted">{{studioDrawer==='参数回顾'?'只读查看，不会修改任务':studioPage==='new'?studioSaveState+' · '+(form._rerun_source_project?'重新运行后应用到项目':'开始制作时使用此配置'):'需要保存的修改，请使用对应保存按钮；关闭不会触发生成'}}</span><button class="primary" @click="studioDrawer=''">关闭设置</button></footer></aside></div>
+  </div>
+  <footer v-if="ttsSwitch" class="tts-switch-footer">
+    <span :class="ttsSwitchError?'script-upload-error':'muted'" role="status">{{ttsSwitchError || ttsSwitchProblem || (['cluster','qwen'].includes(ttsEngine)?'提交需发送文案到云端并可能产生费用。':'将在本机重新生成配音。')}}</span>
+    <button type="button" :disabled="resumingGeneration" @click="studioDrawer=''">取消</button>
+    <button type="button" class="primary" :disabled="studioBusy || resumingGeneration || !!ttsSwitchProblem" @click="retryDisplayedTts(true)">{{resumingGeneration?'正在提交…':'确认切换并续跑'}}</button>
+  </footer>
+  <footer v-else><span class="muted">{{studioDrawer==='参数回顾'?'只读查看，不会修改任务':studioPage==='new'?studioSaveState+' · '+(form._rerun_source_project?'重新运行后应用到项目':'开始制作时使用此配置'):'需要保存的修改，请使用对应保存按钮；关闭不会触发生成'}}</span><button class="primary" @click="studioDrawer=''">关闭设置</button></footer></aside></div>
   <div v-if="cloudLoginNotice" class="studio-notice error" role="alert">{{ cloudLoginNotice }} <button type="button" @click="openCloudLogin">重新登录</button></div>
       <div v-if="cloudLoginOpen" class="cloud-auth-overlay" @click.self="cloudLoginOpen = false">
         <section class="cloud-auth-dialog" role="dialog" aria-modal="true" aria-labelledby="cloud-auth-title">
@@ -1784,6 +1809,7 @@ function useServicesPage(workspace, studio) {
 </script>
 <style scoped>
 .queue-notice{flex-wrap:wrap;gap:12px}.queue-notice p{margin:4px 0 0}.queue-actions{display:flex;gap:8px;flex-wrap:wrap}
+.tts-advice,.tts-switch-footer{flex-wrap:wrap;gap:8px}.tts-advice span,.tts-switch-footer span{flex:1 1 220px;line-height:1.5}.tts-advice strong{flex-basis:100%}.queue-notice>div:first-child{flex:1 1 260px;overflow-wrap:anywhere}
 .live-studio .studio-sentence-list>div.narration-current{background:rgba(70,180,220,.17);box-shadow:inset 4px 0 #66dcff}.narration-marker{display:block;color:#66dcff;font-size:10px;white-space:nowrap;margin-top:4px}.studio-sentence-list{scroll-behavior:auto}
 .service-header-actions{display:flex;gap:10px;flex-wrap:wrap}.services-page .services-nav{border-bottom:1px solid var(--border,#35423f);gap:6px;padding-bottom:14px}.services-nav button{padding:10px 18px}.services-nav button.active{background:var(--accent,#81d9bd);color:#132720;border-color:var(--accent,#81d9bd)}.live-studio .services-page .api-key-card{display:flex;flex-direction:column;gap:18px}.services-page .api-key-card>*{width:100%;min-width:0}.services-page .api-key-card>.sidebar-label,.services-page .service-config-card>.sidebar-label{font-size:16px;color:var(--text,#eef3f1)}.services-page .service-config-card{display:grid;gap:12px}.services-page .service-config-card>.muted{margin-bottom:6px}.services-nav button:focus-visible{outline:2px solid var(--accent,#81d9bd);outline-offset:2px}.service-tab-mark{margin-left:7px;font-size:10px;vertical-align:1px}.service-tab-mark.ready{color:var(--accent,#81d9bd)}.service-tab-mark.missing{color:var(--warning,#d6bc87)}.service-tab-mark.error{color:var(--danger,#ed9292)}.service-tab-mark.dirty{font-size:11px;padding:1px 6px;border-radius:99px;border:1px solid currentColor;color:var(--warning,#d6bc87);vertical-align:1px}.services-nav button.active .service-tab-mark{color:inherit}.service-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.services-page :deep(.video-model-settings),.services-page :deep(.image-profile-selector){margin:0}
 .services-page{max-width:2400px;margin:0 auto;width:100%}

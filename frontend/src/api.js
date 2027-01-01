@@ -210,6 +210,9 @@ export const api = {
   cancelJob: (id) => requestJSON(`/api/jobs/${id}/cancel`, { method: 'POST' }),
   resumeJob: (id, confirmLegacyImageCost = false) => requestJSON(
     `/api/jobs/${id}/resume${confirmLegacyImageCost ? '?confirm_legacy_image_cost=true' : ''}`, { method: 'POST' }),
+  resumeJobWithTts: (id, payload) => requestJSON(`/api/jobs/${encodeURIComponent(id)}/resume-with-tts`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  }),
   advanceStepWorkflow: (id, action, parameters = {}) => requestJSON(`/api/jobs/${id}/step-workflow/advance`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, parameters }),
   }),

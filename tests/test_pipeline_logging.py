@@ -18,6 +18,16 @@ from backend.app.pipeline import (
 
 
 class PipelineLoggingTest(unittest.TestCase):
+    def test_terminal_agent2_limit_reaches_the_job_instead_of_exit_code(self):
+        process, store = Mock(), Mock()
+        store.is_cancelled.return_value = False
+        process.stdout = ["backend.app.gemini_client.ModelPoolOutputLimit: 单个镜头组仍超出模型输出长度限制。\n"]
+        process.wait.return_value = 1
+        with patch("backend.app.pipeline.subprocess.Popen", return_value=process), \
+             patch("backend.app.subtitle_layout.presentation_env", return_value={}), \
+             self.assertRaisesRegex(RuntimeError, "单个镜头组"):
+            run_command(Job(id="plan-test", step="visual"), store, ["python"], "模块 4 在线海报与页面生成")
+
     def test_cluster_queue_refusal_is_actionable_and_cleared_on_manual_resume(self):
         store = JobStore()
         job = Job(id="queue-test", status="running", step="tts", request={"tts_engine": "cluster"})

@@ -639,7 +639,8 @@ class JobStore:
             # This is an explicit user transition. Move out of cancelled before
             # update() applies its guard against stale worker-thread updates.
             job.status = "queued"
-        if str(job.request.get("tts_engine") or "") == "cluster" and (
+        pending_submit = bool(job.request.get("_cloud_tts_submit_pending"))
+        if str(job.request.get("tts_engine") or "") == "cluster" and not pending_submit and (
             previous_status == "cancelled"
             or str(job.request.get("_cloud_job_status") or "") in {"failed", "cancelled", "expired"}
         ):
@@ -657,7 +658,51 @@ class JobStore:
             message="等待断点续跑",
             error=None,
         )
-        self.run_async(job, resume=True, priority=True)
+        # An unacknowledged POST must be replayed with the same request key.
+        # Do not mistake another job's shared final_output.wav for this one.
+        self.run_async(job, resume=not pending_submit, priority=True)
+        return job.snapshot()
+
+    @staticmethod
+    def check_tts_switch(job: Job, expected_engine: str) -> None:
+        if (job.status != "failed" or job.step != "tts" or job.request.get("skip_tts")
+                or job.request.get("subtitle_only") or not str(job.request.get("script") or "").strip()
+                or job.request.get("_step_mode_stage") not in (None, "", "audio_running")):
+            raise ValueError("只能在生成配音失败后切换引擎，其他阶段请使用原任务续跑")
+        if (job.request.get("tts_engine") or "indextts25") != expected_engine:
+            raise ValueError("任务配音引擎已改变，请刷新后再试")
+        if job.request.get("_cloud_tts_submit_pending") or (
+            job.request.get("_cloud_job_id") and
+            job.request.get("_cloud_job_status") not in {"failed", "cancelled", "expired"}
+        ):
+            raise ValueError("已有云端配音待核对，请先用原引擎断点续跑，避免重复计费")
+        artifacts = JOBS_DIR / job.id / "artifacts"
+        if (any(v for k, v in job.artifacts.items() if k == "audio" or k.startswith("video"))
+                or (artifacts / "tts_segments" / "manifest.json").is_file()
+                or any((d / "final_output.wav").is_file() for d in (tts_checkpoint_dir(job), artifacts))):
+            raise ValueError("已有配音结果，请使用原任务续跑或配音精修，避免重复生成")
+
+    def switch_failed_tts(self, job: Job, updates: dict[str, Any], *,
+                          expected_engine: str, expected_updated_at: float) -> dict[str, Any]:
+        # The cloud quote runs without holding the queue lock. Recheck under
+        # lock so a second click, deletion or ordinary resume can't race it.
+        with self._lock:
+            if self._jobs.get(job.id) is not job or job.updated_at != expected_updated_at:
+                raise ValueError("任务状态已改变，请刷新后再试")
+            self.check_tts_switch(job, expected_engine)
+            data = {**job.request, **updates}
+            if expected_engine == "cluster":
+                data["_cloud_tts_attempt"] = int(data.get("_cloud_tts_attempt") or 1) + 1
+            for key in ("_cloud_job_id", "_cloud_job_status", "_cloud_reserved_credits",
+                        "_cloud_consumed_credits", "_cloud_released_credits"):
+                data.pop(key, None)
+            self._cancel_events[job.id] = threading.Event()
+            self.update(job, request=data, status="queued", step="queued", progress=0,
+                        message="已切换引擎，等待重新配音", error=None)
+        self.log(job, f"切换配音引擎：{expected_engine} → {data['tts_engine']}，使用原文从模块 1 重新配音")
+        # A different engine must never reuse the prior voice or someone
+        # else's final_output.wav in the shared workspace.
+        self.run_async(job, resume=False, priority=True)
         return job.snapshot()
 
     def retry_tts(self, job: Job) -> dict[str, Any]:
@@ -911,6 +956,12 @@ class JobStore:
                     login_required = "[CLOUD_LOGIN_REQUIRED]" in str(exc) or getattr(exc, "code", "") == "CLOUD_LOGIN_REQUIRED"
                     if isinstance(exc, CloudTtsQueueFull):
                         self.update(job, status="failed", error=f"[{exc.code}] {exc}", message=exc.title)
+                    elif job.step == "tts" and job.request.get("tts_engine") == "cluster" and login_required:
+                        self.update(job, status="failed", error=f"[CLOUD_LOGIN_REQUIRED] {exc}",
+                                    message="请重新登录后续跑集群配音")
+                    elif job.step == "tts" and job.request.get("_cloud_tts_submit_pending"):
+                        self.update(job, status="failed", error=str(exc),
+                                    message="云端配音是否入队尚未确认，请用原任务断点续跑核对，避免重复计费")
                     else:
                         self.update(job, status="failed", error=str(exc),
                                     message="登录已过期，请重新登录后继续；已完成图片已保留" if login_required else "生成失败",
@@ -1760,6 +1811,9 @@ def run_command(
                 fatal_error = line.strip()
             if line.startswith("backend.app.cloud_image_receipts.CloudImagePaused: "):
                 fatal_error = line.partition(": ")[2].strip()
+            if line.startswith(("backend.app.gemini_client.ModelPoolRequestError: ",
+                                "backend.app.gemini_client.ModelPoolOutputLimit: ")):
+                fatal_error = line.partition(": ")[2].strip()[:500]
             if "[CLOUD_LOGIN_REQUIRED]" in line:
                 fatal_error = "[CLOUD_LOGIN_REQUIRED] 登录已过期，请重新登录。当前批次已暂停，已完成图片和剩余任务已保留。"
             if "[REFERENCE_SELECTION_ERROR]" in line and not line.lstrip().startswith(('raise ', 'f\"', "f'")):
@@ -5054,9 +5108,17 @@ def run_pipeline(job: Job, store: JobStore, *, resume: bool = False) -> None:
                 mapped = min(29, 8 + round(max(0, min(100, percent)) / 100 * 21))
                 store.update(job, progress=max(job.progress, mapped), message=f"集群 GPU：{message}"[:500])
 
+            def mark_cloud_submission(pending: bool) -> None:
+                if pending:
+                    request["_cloud_tts_submit_pending"] = True
+                else:
+                    request.pop("_cloud_tts_submit_pending", None)
+                store.update(job, request=request)
+
             def remember_cloud_job(cloud_job_id: str, payload: dict[str, Any]) -> None:
                 request["_cloud_job_id"] = cloud_job_id
                 request["_cloud_job_status"] = str(payload.get("status") or "")
+                request.pop("_cloud_tts_submit_pending", None)
                 for field in ("reserved_credits", "consumed_credits", "released_credits"):
                     if payload.get(field) is not None:
                         request[f"_cloud_{field}"] = payload.get(field)
@@ -5074,6 +5136,7 @@ def run_pipeline(job: Job, store: JobStore, *, resume: bool = False) -> None:
                     on_progress=update_cloud_progress,
                     on_log=lambda line: store.log(job, line),
                     on_remote_job=remember_cloud_job,
+                    on_submit_pending=mark_cloud_submission,
                 )
             except CloudTtsCancelled as exc:
                 raise GenerationCancelled(str(exc)) from exc

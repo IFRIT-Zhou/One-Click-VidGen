@@ -15,7 +15,7 @@ from backend.app import realita_c as c
 def trace(frames):
     chunks = (frames - 5) // 17 + 1
     t = (chunks - 1) * 5 + 2
-    windows = {107: 1, 124: 2, 481: 6, 1450: 17, 3711: 44, 4969: 59, 7213: 85}[frames]
+    windows = {107: 1, 124: 2, 481: 6, 1229: 15, 1450: 17, 3711: 44, 4969: 59, 7213: 85}[frames]
     ticks = round(frames * 40 / 24)
     return '\n'.join([
         'schedule source=explicit --knots steps=6 shift=12/3 s0=first',
@@ -162,6 +162,52 @@ class DesktopTrialTests(unittest.TestCase):
 
 
 class RealitaCTests(unittest.TestCase):
+    def _replay(self, events, *, failure=None, job_deadline=None):
+        """One engine poll per (elapsed second, log snapshot); no real GPU, clock or WSL."""
+        proc = Mock(returncode=1 if failure else 0)
+        proc.poll.side_effect = [None] * (len(events) + 1) if failure else [None] * len(events) + [0, 0]
+        facts = {}
+        with tempfile.TemporaryDirectory() as temp, patch.object(c, '_env', return_value={}), \
+                patch.object(c.lab, '_gpu_preflight', return_value=dict(available=True, free_mib=4112, trial16=True)), \
+                patch.object(c.lab, '_check_node'), patch.object(c.subprocess, 'Popen', return_value=proc), \
+                patch.object(c, 'ResourceSamples') as samples, patch.object(c, 'time') as clock, \
+                patch.object(c, '_log', side_effect=[s for _, s in events] + [events[-1][1]]):
+            samples.return_value.finish.return_value = {}
+            clock.monotonic.side_effect = [0, *(t for t, _ in events), events[-1][0]]
+            with self.assertRaisesRegex(c.RenderTimeout, failure) if failure else nullcontext():
+                c._render(*c.components(), Path(temp), 1229, None, None, Mock(), Mock(),
+                          size=c.media.canvas('custom_1080x1920'), on_diagnostic=facts.update,
+                          job_deadline=job_deadline)
+            self.assertEqual(proc.kill.called, bool(failure))
+            self.assertEqual(facts['engine_killed'], bool(failure))
+            self.assertNotIn('engine_error', facts)
+            proc.wait.assert_called_with()
+            return facts
+
+    def test_fifty_second_hd_advances_beyond_original_1800s_with_rounded_progress(self):
+        self.assertEqual(c.media._plan_c(50818 * 48), (1220, 1229))
+        full = trace(1229).replace('src=576x768 dst=1056x1408', 'src=576x1024 dst=864x1536')
+        chunk68 = full.split('native_chunk 69/')[0]
+        chunk69 = full.split('native_chunk 70/')[0]
+        self.assertEqual(c._progress(chunk68)[1], c._progress(chunk69)[1])
+        result = self._replay([(0, ''), (224, 'dit_stream resident=4/50'),
+                               (1783, chunk68), (1798, chunk69), (1802.64, chunk69), (1920, full)])
+        self.assertTrue(result['ledger_verified'])
+        self.assertEqual(result['chunks'], 73)
+        # Even if both milestones display 81%, a new chunk restarts the idle timer.
+        self._replay([(1, chunk68), (1600, chunk69), (2000, full)])
+
+    def test_repeats_regressions_and_unrelated_output_do_not_extend_idle_timeout(self):
+        self._replay([(0, ''), (1800, 'heartbeat')], failure='render_stalled')
+        self._replay([(100, 'native_chunk 69/73'), (1000, 'native_chunk 69/73\nheartbeat'),
+                      (1850, 'native_chunk 68/73'), (1900, 'native_chunk 69/73')], failure='render_stalled')
+
+    def test_even_advancing_renders_respect_part_and_cumulative_limits(self):
+        self._replay([(t, f'native_chunk {i}/73') for i, t in enumerate((1200, 2400, 3600, 4800, 6000, 7200), 1)],
+                     failure='render_limit')
+        self._replay([(100, 'native_chunk 69/73'), (200, 'native_chunk 70/73')],
+                     failure='render_limit', job_deadline=200)
+
     def test_207s_song_and_300s_boundary_count_audio_not_alignment_padding(self):
         for seconds, count, chunks in ((207, 4969, 293), (300, 7213, 425)):
             samples = seconds * 48000
@@ -268,8 +314,9 @@ class RealitaCTests(unittest.TestCase):
         check.assert_not_called()
 
     def test_continuous_one_render_with_scaled_watchdog_for_both_modes(self):
-        self.assertEqual(c._part_timeout(1450), 1800)
-        self.assertGreater(c._part_timeout(3711), 4500)
+        self.assertEqual(c._idle_timeout(1450), 1800)
+        self.assertGreater(c._idle_timeout(3711), 4500)
+        self.assertEqual(c._part_timeout(1450), 7200)
         for size_id in ('portrait_hd', 'vertical_single'):
             args = Namespace(action='prepare', confirm_rights=True, exclusive_gpu=True, image=None,
                              audio=None, prompt='test', auto_split=False, size_id=size_id, output=None)
@@ -298,6 +345,8 @@ class RealitaCTests(unittest.TestCase):
             total, padded = c.media._plan_c(samples)
             ranges = c._part_ranges(dict(samples=samples, target_frames=total, frame_count=padded))
             self.assertEqual(len(ranges), (samples + 2879999) // 2880000)
+            self.assertLessEqual(c._render_budget(ranges), 86400)
+            self.assertGreaterEqual(c._render_budget(ranges), 1800 * len(ranges))
             self.assertEqual(sum(p['target_frames'] for _, p in ranges), total)
             pos = 0
             for offset, part in ranges:
@@ -337,7 +386,7 @@ class RealitaCTests(unittest.TestCase):
                 patch.object(c.media, 'finish_parts', return_value=dict(duration=300)) as finish:
             result = c.run_checked(args, gpu_lease=nullcontext, node_lease=lease, on_stage=progress, check_desktop=Mock())
         self.assertEqual(runs, [1, 2, 3, 4, 5])
-        lease.assert_called_once_with(render_seconds=9240)
+        lease.assert_called_once_with(render_seconds=36240)
         self.assertEqual(result['duration'], 300)
         self.assertEqual(len(finish.call_args.args[0]), 5)
         values = [call.args[1] for call in progress.call_args_list]

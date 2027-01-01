@@ -8,7 +8,8 @@ import { videoImageFields } from './cloudImageSizes'
 import { imageRouteSelection, serviceImageRouteUpdate } from './projectImageRoute'
 import { followNarration } from './narrationFollow'
 import { resolveStepMode, persistStepMode } from './stepModePreference'
-import { clusterTtsQueueNotice } from './ttsEditorState.js'
+import { canSwitchFailedTts, clusterTtsQueueNotice, ttsEngineName, ttsGpuAdvice, ttsSwitchForm, ttsSwitchParameters } from './ttsEditorState.js'
+import { qwenCostNote } from './qwenVoices.js'
 
 // Navigation never cancels a task. A single useWorkspace instance keeps polling.
 export function useStudio(w) {
@@ -207,6 +208,84 @@ export function useStudio(w) {
   }
   const studioJob = computed(()=>studioKind.value==='audio'?w.module1Job.value:studioKind.value==='subtitle'?w.subtitleJob.value:w.activeJob.value)
   const studioTtsQueueNotice = computed(() => clusterTtsQueueNotice(studioJob.value))
+  const localTtsAdvice = computed(() => w.ttsEngine.value === 'indextts25' && !w.form.skip_tts ? ttsGpuAdvice(w.health.value) : '')
+  const canSwitchStudioTts = computed(() => studioJob.value?.id === studioProjectId.value && canSwitchFailedTts(studioJob.value))
+  const failedTtsName = computed(() => ttsEngineName(studioJob.value?.request?.tts_engine || 'indextts25'))
+  const ttsSwitch = ref(null), ttsSwitchError = ref('')
+  function openTtsSwitch() {
+    if (!canSwitchStudioTts.value || studioBusy.value || w.resumingGeneration.value) return
+    const job = studioJob.value
+    w.markVoiceContext()
+    ttsSwitchError.value = ''
+    ttsSwitch.value = { id: job.id, engine: job.request.tts_engine || 'indextts25',
+      previous: ttsSwitchForm(w.form, creationDefaults), previousEngine: w.ttsEngine.value }
+    Object.assign(w.form, ttsSwitchForm(job.request, creationDefaults))
+    w.ttsEngine.value = ttsSwitch.value.engine === 'indextts2' ? 'indextts25' : ttsSwitch.value.engine
+    void w.restoreSavedTtsVoiceLabel()
+    studioDrawer.value = '声音设置'
+  }
+  watch(studioDrawer, drawer => {
+    if (drawer === '声音设置' || !ttsSwitch.value) return
+    const { previous, previousEngine, id } = ttsSwitch.value
+    ttsSwitch.value = null
+    w.markVoiceContext()
+    if (id === studioProjectId.value && studioPage.value === 'editor') {
+      Object.assign(w.form, previous)
+      w.ttsEngine.value = previousEngine
+      void w.restoreSavedTtsVoiceLabel()
+    }
+  }, { flush: 'sync' })
+  const ttsSwitchProblem = computed(() => {
+    if (!ttsSwitch.value) return ''
+    const job = studioJob.value, engine = w.ttsEngine.value, from = ttsSwitch.value.engine
+    if (!canSwitchStudioTts.value || job.id !== ttsSwitch.value.id || (job.request.tts_engine || 'indextts25') !== from)
+      return '原任务状态已变化，请关闭设置并重新检查任务。'
+    if (engine === from || (from === 'indextts2' && engine === 'indextts25')) return '请在「执行方式」中选择其他引擎。'
+    if (engine === 'cluster') {
+      if (!w.cloudSession.value.authenticated) return '请先登录云端账户。'
+      if (w.cloudBusy.value || !w.cloudReady.value || w.cloudVoiceUploading.value) return '请等待云端音色就绪。'
+    } else if (engine === 'qwen') {
+      if (!w.apiKeyStatus.value.qwen_tts?.configured) return '请先保存 Qwen-TTS API Key。'
+      return w.qwenFormWarning.value || ''
+    } else {
+      if (engine === 'indextts25' && !w.health.value.tts25_online) return '请先安装本地配音组件。'
+      if (engine === 'drama3' && !w.health.value.drama3_online) return '请先完成 Drama 3 本地部署。'
+      if (engine === 'drama3' && !w.form.drama3_reference_text.trim()) return '请填写参考音频对应的文字稿。'
+      if (!w.form.tts_voice_id || w.ttsVoiceUploading.value || w.drama3ReferenceBusy.value) return '请先准备好参考音色。'
+    }
+    return ''
+  })
+  async function retryDisplayedTts(changeEngine = false) {
+    const job = studioJob.value
+    if (!canSwitchStudioTts.value || !w.session.value.user || studioBusy.value || w.resumingGeneration.value) return
+    let payload
+    if (changeEngine) {
+      if (!ttsSwitch.value || ttsSwitchProblem.value || studioDrawer.value !== '声音设置') return
+      const engine = w.ttsEngine.value, voice = w.effectiveCloudVoice.value
+      const parameters = ttsSwitchParameters(engine, w.form, voice)
+      const fee = engine === 'cluster' ? '文案将发送至集群，并按用量扣除积分。'
+        : engine === 'qwen' ? '文案与配音描述将发送至 Qwen API，可能产生费用。' + qwenCostNote(parameters.qwen_tts_voice)
+        : localTtsAdvice.value
+      const name = engine === 'cluster' ? voice.display_name || voice.id : engine === 'qwen' ? parameters.qwen_tts_voice : parameters.tts_voice_id
+      if (!window.confirm(`任务「${job.request.project_name || job.id}」：${failedTtsName.value} → ${ttsEngineName(engine)}\n音色：${name}\n${fee}\n将用原文重新生成配音并按原流程继续，后续云端步骤可能收费。确认切换并续跑？`)) return
+      payload = { parameters, confirm_remote_tts: engine === 'cluster' || engine === 'qwen', expected_tts_engine: ttsSwitch.value.engine }
+    }
+    studioError.value = ttsSwitchError.value = ''
+    w.prepareCompletionAlerts(true)
+    w.resumingGeneration.value = true
+    try {
+      const updated = payload ? await api.resumeJobWithTts(job.id, payload) : await api.resumeJob(job.id)
+      if (updated.id !== job.id) throw new Error('任务编号不一致，请刷新后查看进度。')
+      if (w.activeJob.value?.id === job.id) w.activeJob.value = updated
+      if (w.module1Job.value?.id === job.id) w.module1Job.value = updated
+      if (ttsSwitch.value?.id === job.id) studioDrawer.value = ''
+      await w.refresh()
+    } catch (e) {
+      const message = payload && e.status === 404 ? '找不到任务或服务版本过旧，请核对任务并重启已更新的 OCV。' : e.message || '续跑失败，请检查任务日志。'
+      if (ttsSwitch.value?.id === job.id) ttsSwitchError.value = message
+      else if (studioProjectId.value === job.id) studioError.value = message
+    } finally { w.resumingGeneration.value = false }
+  }
   async function retryStudioClusterTts() {
     if (studioBusy.value || !studioTtsQueueNotice.value || studioJob.value?.id !== studioProjectId.value) return
     const id = studioJob.value.id
@@ -555,5 +634,6 @@ export function useStudio(w) {
     try{const result=await api.insertVisualTimingPicture(w.visualEditorProjectId.value,item.id,sentence.slide_id);w.visualEditor.value=result;w.hydrateVisualSubtitleDrafts({preserveDirty:false});const added=result.items.find(row=>row.id.startsWith('poster_added_')&&row.slides?.includes(sentence.slide_id));w.visualTimingSelectedId.value=added?.id||item.id;w.visualEditor.value.task={status:'completed',action:'timing_insert',message:'黑色占位画面已加入并选中；现在可以填写提示词重绘、上传参考图或替换本地图片。'}}
     catch(e){w.visualEditor.value.task={status:'failed',action:'timing_insert',message:e.message||'添加画面失败'}}finally{visualPictureInsertBusy.value=false}
   }
-return {studioTtsQueueNotice,retryStudioClusterTts,rememberStepMode,cancelStudioGuidedWorkflow,narrationList,narrationPlayingIndex,narrationPlayback,canReturnDynamicStoryboard,activeVideoProjectId,pendingVideoImageRoute,imageRouteApplied,serviceImageProfileSaved,studioSceneAssets,codexBridgeAvailable,handoffToCodex,openCodexDraft,openCodexProject,closeServices,openDynamicAudio,enterDynamicStoryboard,editingDynamicAudio,restoreDefaultsOnNewProject,duplicateStudioProject,resetStudioProject,studioDraftsExpanded,visibleStudioDrafts,deleteStudioDraft,clearStudioDrafts,studioPage,studioTab,studioDrawer,studioKind,studioError,studioBusy,studioSearch,studioFilter,studioSentence,studioLogsOpen,studioSaveState,studioDrafts,studioJobs,studioJob,studioLiveJobs,studioTabs,studioSelectedImage,studioSelectedImageIndex,canSelectPreviousImage,canSelectNextImage,selectAdjacentVisualImage,studioAudio,studioVideo,studioTaskLogs,studioReferenceAssets,studioTitle,studioHasRunning,typeOf,typeLabel,goHome,newProject,openProject,launch,changeStudioPage,openLogs,refreshEditorData,reconnectStudio,chooseTab,studioSubtitles,studioSubtitleMessage,exportStudioSubtitles,visualSubtitleSplitDialog,visualPictureInsertBusy,openVisualSubtitleSplit,closeVisualSubtitleSplit,playVisualSubtitleSplitRange,applyVisualSubtitleSplit,insertVisualPicture}
+return { localTtsAdvice, canSwitchStudioTts, failedTtsName, ttsSwitch, ttsSwitchError, openTtsSwitch, ttsSwitchProblem, retryDisplayedTts,
+  studioTtsQueueNotice,retryStudioClusterTts,rememberStepMode,cancelStudioGuidedWorkflow,narrationList,narrationPlayingIndex,narrationPlayback,canReturnDynamicStoryboard,activeVideoProjectId,pendingVideoImageRoute,imageRouteApplied,serviceImageProfileSaved,studioSceneAssets,codexBridgeAvailable,handoffToCodex,openCodexDraft,openCodexProject,closeServices,openDynamicAudio,enterDynamicStoryboard,editingDynamicAudio,restoreDefaultsOnNewProject,duplicateStudioProject,resetStudioProject,studioDraftsExpanded,visibleStudioDrafts,deleteStudioDraft,clearStudioDrafts,studioPage,studioTab,studioDrawer,studioKind,studioError,studioBusy,studioSearch,studioFilter,studioSentence,studioLogsOpen,studioSaveState,studioDrafts,studioJobs,studioJob,studioLiveJobs,studioTabs,studioSelectedImage,studioSelectedImageIndex,canSelectPreviousImage,canSelectNextImage,selectAdjacentVisualImage,studioAudio,studioVideo,studioTaskLogs,studioReferenceAssets,studioTitle,studioHasRunning,typeOf,typeLabel,goHome,newProject,openProject,launch,changeStudioPage,openLogs,refreshEditorData,reconnectStudio,chooseTab,studioSubtitles,studioSubtitleMessage,exportStudioSubtitles,visualSubtitleSplitDialog,visualPictureInsertBusy,openVisualSubtitleSplit,closeVisualSubtitleSplit,playVisualSubtitleSplitRange,applyVisualSubtitleSplit,insertVisualPicture}
 }

@@ -363,6 +363,7 @@ def synthesize_cloud_tts(
     on_log: Callable[[str], None],
     on_remote_job: Callable[[str, dict[str, Any]], None],
     chunks_override: list[str] | None = None,
+    on_submit_pending: Callable[[bool], None] | None = None,
 ) -> dict[str, Any]:
     chunks = [str(value) for value in (chunks_override or []) if str(value).strip()]
     pauses_after: list[float] = [0.0] * len(chunks)
@@ -393,12 +394,29 @@ def synthesize_cloud_tts(
         # idempotent.
         payload = build_job_payload(request, chunks, client_job_id=idempotency_key)
         on_log(f"正在提交集群 TTS：本次配音共 {len(chunks)} 个分块，等待云端确认入队")
+        # Persist before the POST: a lost reply can still mean a paid job.
+        # The receipt callback clears the flag atomically with saving the ID.
+        was_pending = bool(request.get("_cloud_tts_submit_pending"))
+        if on_submit_pending:
+            on_submit_pending(True)
         try:
             remote = client.create_job(payload, idempotency_key=idempotency_key)
         except CloudApiError as exc:
-            # Only this response on creation guarantees no job or credit hold.
-            # A generic 429, a timeout or a failure after creation does not.
-            if exc.status_code != 429 or str(exc).strip() != "Queue quota exceeded":
+            # create_cloud_job looks up client_job_id before checking quotas.
+            # A generic 429 or a login failure on replay proves nothing about
+            # a preceding POST. Only release a fresh pre-submit failure there.
+            reason = str(exc).strip()
+            quota_refused = (
+                (exc.status_code == 429 and reason in {"Queue quota exceeded", "Concurrent job quota exceeded"})
+                or (exc.status_code == 409 and reason in {"Quota not initialized", "Insufficient credits"})
+                or (exc.status_code == 403 and reason == "Daily quota exceeded")
+            )
+            rejected = exc.status_code in {400, 401, 402, 403, 422} or exc.code in {
+                "CLOUD_LOGIN_REQUIRED", "CLOUD_NOT_CONFIGURED", "CLOUD_CA_BUNDLE_MISSING", "CLOUD_INVALID_URL",
+            }
+            if on_submit_pending and (quota_refused or (not was_pending and rejected)):
+                on_submit_pending(False)
+            if exc.status_code != 429 or reason != "Queue quota exceeded":
                 raise
             on_log(f"云端拒绝本次配音入队：HTTP {exc.status_code} · {exc}")
             raise CloudTtsQueueFull(exc) from exc
