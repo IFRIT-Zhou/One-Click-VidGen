@@ -1,9 +1,13 @@
 """Beta-only final copy editing; never owns image identities or timing."""
 import copy
 import json
+import os
 import re
 
-from backend.app.gemini_client import GeminiError, generate_gemini_text, parse_json_response
+from backend.app.gemini_client import (
+    GeminiError, GeminiOutputTruncated, ModelPoolOutputLimit, generate_gemini_text, parse_json_response,
+)
+from backend.app.poster_review import fingerprint
 from backend.app.reference_materials import material_is_character, reference_metadata, required_every_shot_labels
 
 
@@ -34,8 +38,77 @@ def _order_sections(prompt, no_people=False):
     return prompt.strip()
 
 
-def finalize_prompts(mapping, scenes, story_plan, *, allow_correction=True):
-    """One batched call. Validate all results before mutating any prompt."""
+_BATCH_SIZE = 8
+
+
+def plan_and_finalize(scenes, story_plan, build_mapping, *, checkpoint, resume, version, write_json):
+    """Checkpoint Agent 2 before asking the editor. Never expose a partial poster_mapping."""
+    # No secrets or requests in this key. Both timing and directing inputs matter:
+    # parts can have the same slide numbers, and the same text can be re-timed.
+    settings = {name: os.getenv(name, "") for name in (
+        "VOICE_OVER_VIDEO_JOB_ID", "CONTENT_MODE", "DIRECTOR_STRATEGY", "VISUAL_PROMPT_SYSTEM",
+        "VISUAL_STYLE_PROMPT", "GLOBAL_CHARACTER_PROMPT", "GLOBAL_ENVIRONMENT_PROMPT",
+        "VISUAL_MIN_DURATION_SECONDS", "VISUAL_TARGET_DURATION_SECONDS", "VISUAL_MAX_DURATION_SECONDS",
+        "VISUAL_MAX_SLIDES_PER_IMAGE", "VISUAL_PROMPT_BATCH_SCENES", "OCV_PRESENTATION_JSON",
+        "USER_REFERENCE_IMAGE_PATHS_JSON", "USER_PROTAGONIST_REFERENCE_IMAGE_PATH",
+        "USER_REFERENCE_IMAGE_METADATA_JSON", "REQUIRE_AI_AGENT_SUCCESS",
+    )}
+    path = checkpoint / "director_prompt_progress.json"
+    key = fingerprint([version, EDITOR_CONTRACT, checkpoint.name, settings, scenes, story_plan])
+    state = None
+    if resume and path.is_file():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        body = saved.get("body") if isinstance(saved, dict) else None
+        if not isinstance(body, dict) or fingerprint(body) != saved.get("digest"):
+            raise ValueError("提示词定稿检查点损坏，已停止以免重复规划或使用错图。")
+        if body.get("key") == key:
+            state = body
+            print(f"断点续跑：复用本段分镜，已定稿 {len(state['done'])}/{len(state['mapping'])} 张。", flush=True)
+
+    def save():
+        write_json(path, {"body": state, "digest": fingerprint(state)})
+
+    if state is None:
+        mapping = build_mapping(scenes, story_plan)
+        if not mapping:
+            raise ValueError("画面规划为空，已在定稿前停止。")
+        state = {"key": key, "mapping": mapping, "done": [], "limit": _BATCH_SIZE}
+        save()
+    return finalize_prompts(state["mapping"], scenes, story_plan, (state, save))
+
+
+def finalize_prompts(mapping, scenes, story_plan, progress=None, *, allow_correction=True):
+    """Commit only validated consecutive shots; preserve the smaller limit on resume."""
+    state, save = progress or ({"done": [], "limit": _BATCH_SIZE}, lambda: None)
+    done = state["done"]
+    while len(done) < len(mapping):
+        start = len(done)
+        batch = mapping[start:start + state["limit"]]
+        slide_ids = {sid for shot in batch for sid in shot.get("includes_slides", [])}
+        source = [scene for scene in scenes if scene["slide_id"] in slide_ids]
+        try:
+            rows = _finalize_batch(batch, source, story_plan, allow_correction=allow_correction)
+        except (ModelPoolOutputLimit, GeminiOutputTruncated) as exc:
+            if isinstance(exc, ModelPoolOutputLimit) and exc.outcome_unknown:
+                raise
+            if len(batch) == 1:
+                message = (f"第 {start+1} 张分镜单独定稿仍超出模型输出限制。请精简本镜画面要求"
+                           "或更换支持更长输出的模型；未提交图片。")
+                if isinstance(exc, ModelPoolOutputLimit):
+                    raise ModelPoolOutputLimit(message, outcome_unknown=False) from exc
+                raise GeminiOutputTruncated(message) from exc
+            state["limit"] = len(batch) // 2
+            save()
+            print(f"定稿输出超长，改为每批最多 {state['limit']} 张；已完成镜头不重做。", flush=True)
+            continue
+        done.extend(rows)
+        save()
+        print(f"提示词定稿：已完成 {len(done)}/{len(mapping)} 张。", flush=True)
+    return done
+
+
+def _finalize_batch(mapping, scenes, story_plan, *, allow_correction):
+    """Indices are local to the batch. Never change the original macro IDs or timing."""
     material_catalog = {row.get('label'): row for row in reference_metadata()}
     inputs = [{"index": i, "image_prompt": item["image_prompt"],
                "character_ids": item.get("character_ids", []),
@@ -54,7 +127,8 @@ def finalize_prompts(mapping, scenes, story_plan, *, allow_correction=True):
     if not isinstance(rows, list) or len(rows) != len(mapping):
         raise ValueError("提示词定稿结果缺项，已在出图前停止")
     # Validate identity before associating a model response with a frame.
-    if any(not isinstance(row, dict) or row.get("index") != i for i, row in enumerate(rows)):
+    if any(not isinstance(row, dict) or type(row.get("index")) is not int or row["index"] != i
+           for i, row in enumerate(rows)):
         raise ValueError("提示词定稿顺序不一致，已在出图前停止")
     required_character_indices = {
         i for i, item in enumerate(inputs)
@@ -123,7 +197,7 @@ def finalize_prompts(mapping, scenes, story_plan, *, allow_correction=True):
             item["prompt_correction"] = {"before_prompt": item["image_prompt"], "conflicts": conflicts,
                                          "after_prompt": fix["image_prompt"]}
             item["image_prompt"] = fix["image_prompt"]
-        return finalize_prompts(updated, scenes, story_plan, allow_correction=False)
+        return _finalize_batch(updated, scenes, story_plan, allow_correction=False)
     result = copy.deepcopy(mapping)
     for index, (item, row) in enumerate(zip(result, rows)):
         if not isinstance(row, dict) or row.get("index") != index:

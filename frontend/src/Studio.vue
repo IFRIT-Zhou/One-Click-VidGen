@@ -517,7 +517,13 @@
           <button type="button" class="primary" :disabled="studioBusy || resumingGeneration" @click="openTtsSwitch">切换引擎续跑</button>
         </div>
       </template>
-      <template v-else><span>{{studioJob.message}}</span><button v-if="['failed', 'cancelled'].includes(studioJob?.status)" :disabled="resumingGeneration" @click="resumeGeneration">{{ resumingGeneration ? '正在续跑…' : '断点续跑' }}</button></template>
+      <template v-else>
+        <PosterRescue v-if="studioKind==='video' && studioJob.status==='failed' && studioJob.step==='visual'"
+          ref="posterRescue" :key="session.user?.id + ':' + studioJob.id" :job-id="studioJob.id"
+          :message="studioJob.message" :busy="studioBusy || resumingGeneration" />
+        <span v-else>{{studioJob.message}}</span>
+        <button v-if="['failed', 'cancelled'].includes(studioJob?.status)" :disabled="resumingGeneration || posterRescue?.blocking" @click="resumeGeneration">{{ resumingGeneration ? '正在续跑…' : '断点续跑' }}</button>
+      </template>
     </div>
     <ParameterReview v-if="studioTab==='参数回顾'" :request="studioJob?.request||{}" :reference-assets="studioReferenceAssets" :status="studioJob?.status" :busy="studioBusy" @duplicate="duplicateStudioProject" @reset="resetStudioProject"/>
     <template v-else-if="studioTab==='文案'"><div class="studio-original-script"><h2>本次任务文案</h2><p class="muted">原始文案用于核对。发音修正请在“配音”里操作，显示文字请在“画面与字幕”里修改。</p><textarea :value="studioJob?.request?.script||''" readonly rows="14"/></div></template>
@@ -610,7 +616,7 @@
               <button v-if="guidedCanStop" class="ghost-btn stop-btn" type="button" :disabled="cancellingGeneration" @click="cancelGeneration">
                 {{ cancellingGeneration ? '正在停止…' : '停止当前阶段' }}
               </button>
-              <button v-if="guidedCanResume" class="primary-btn guided-primary-action" type="button" :disabled="resumingGeneration" @click="resumeGeneration">
+              <button v-if="guidedCanResume" class="primary-btn guided-primary-action" type="button" :disabled="resumingGeneration || posterRescue?.blocking" @click="resumeGeneration">
                 {{ resumingGeneration ? '正在恢复…' : '继续当前阶段' }}
               </button>
               <button v-else-if="guidedStage === 'audio_setup'" class="primary-btn guided-primary-action" type="button" :disabled="!canSubmitGeneration" @click="submit">
@@ -1657,6 +1663,7 @@ import {defineAsyncComponent,ref,reactive,computed,watch,nextTick,onMounted,onUn
 import AudioWorkbench from './components/workbench/AudioWorkbench.vue'
 import VisualWorkbench from './components/workbench/VisualWorkbench.vue'
 import GuidedPromptReview from './components/GuidedPromptReview.vue'
+import PosterRescue from './components/PosterRescue.vue'
 import LanguageServicePanel from './components/services/LanguageServicePanel.vue'
 import ImageServicePanel from './components/services/ImageServicePanel.vue'
 import VideoServicePanel from './components/services/VideoServicePanel.vue'
@@ -1680,7 +1687,7 @@ import ResizableShotWorkspace from './components/ResizableShotWorkspace.vue'
 import WorkspacePanels from './components/WorkspacePanels.vue'
 import { dynamicTextModeLabel } from './dynamicTextMode'
 const RealitaStudio = defineAsyncComponent(() => import('./components/RealitaStudio.vue'))
-export default { components: { GuidedPromptReview, AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, CloudImageChannel, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, QwenVoiceControls, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, Drama3Install, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, RealitaStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
+export default { components: { GuidedPromptReview, PosterRescue, AudioWorkbench, VisualWorkbench, VideoBookends, Announcements, CloudImageChannel, TtsFindReplace, TtsStructureControls, ShotPlanningLimit, TtsEditorFeedback, TtsSentenceControls, TtsRebuildButton, TtsDraftResolutionDialog, TtsBoundaryEditor, QwenVoiceControls, CloudPasswordRecovery, CloudImageQuality, ModelInstallGuide, Drama3Install, CodexBridgePanel, OcvMcpEndpointPanel, AgentBudgetSettings, LanguageModelPresets, ApiSetupGuide, OperationStatus, ResizableShotWorkspace, WorkspacePanels, DynamicTextModeSelector, ReferenceMaterials, SceneAssets, TaskConsole, ParameterReview, ImageStudio, RealitaStudio, ComfyUIWorkbench, ComfyUIVideoSelector, VideoStudio, VibeModelSettings, ImageProfileSelector, SubtitleStyleEditor, LanguageServicePanel, ImageServicePanel, VideoServicePanel }, setup() { const workspace = useWorkspace(); const studio = useStudio(workspace); const bag = { apiGuideOpen:ref(false), posterRescue:ref(null), ...workspace, ...studio, ...useServicesPage(workspace, studio), ...useWideDrawer(studio), formatJobTime, ...useStyleLibrary(workspace), ...useAppearance(), visualPresentation, dynamicTextModeLabel }; provide('ocv', reactive(bag)); return bag } }
 
 // 任务时间：列表里显示相对时间，悬停显示完整时间。后端时间戳为秒。
 function formatJobTime(seconds, full = false) {

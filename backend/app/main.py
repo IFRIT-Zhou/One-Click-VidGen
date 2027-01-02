@@ -70,7 +70,7 @@ from .pipeline import (
     store, system_subtitle_fonts, validate_step_audio_snapshot, validate_visual_coverage,
     user_reference_image_path, user_upload_path,
 )
-from . import poster_review
+from . import poster_review, poster_rescue
 from .visual_editor import IMAGE_EXTENSIONS, visual_editor
 from .tts_editor import tts_editor
 from module4_video_render import (
@@ -2738,7 +2738,54 @@ def resume_job(job_id: str, request: Request, confirm_legacy_image_cost: bool = 
         warning = legacy_resume_warning(job.logs)
         if warning:
             raise HTTPException(status_code=428, detail=warning)
-    return store.resume(job)
+    try:
+        return store.resume(job)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(409, "读取项目检查点失败，请检查磁盘或目录权限") from exc
+
+
+def _poster_rescue_job(job_id, request):
+    user = require_user(request)
+    job = store.get(job_id)
+    if not job or job.user_id != int(user['id']):
+        raise HTTPException(404, "job not found")
+    return job
+
+
+def _rescue_posters(job, **decision):
+    try:
+        return store.rescue_posters(job, **decision)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(409, "单图补救记录读写失败，请检查磁盘或目录权限") from exc
+
+
+@app.get("/api/jobs/{job_id}/poster-rescue")
+def list_failed_posters(job_id: str, request: Request):
+    return _rescue_posters(_poster_rescue_job(job_id, request))
+
+
+@app.post("/api/jobs/{job_id}/poster-rescue")
+def save_failed_poster(
+    job_id: str, request: Request, part: str = Form(...), id: str = Form(...),
+    revision: str = Form(...), prompt: str | None = Form(None),
+    keep: str | None = Form(None, max_length=256), image: UploadFile | None = File(None),
+):
+    job = _poster_rescue_job(job_id, request)
+    try:
+        selection = json.loads(keep) if keep is not None else None
+        if image is not None and keep is not None:
+            raise ValueError("替换图片时请勿同时提交参考图选择")
+        jpeg = poster_rescue.normalize_image(image.file.read(poster_rescue.MAX_BYTES + 1)) if image else None
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, "参考图选择格式错误") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _rescue_posters(job, part=part, slot=id, revision=revision,
+                           jpeg=jpeg, prompt=prompt, keep=selection)
 
 
 @app.get("/api/jobs/{job_id}/step-workflow/prompts")

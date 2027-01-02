@@ -38,7 +38,7 @@ defineExpose({ visible })
       </template>
       <template v-if="guided">
         <button v-if="ws.guidedCanStop" class="ghost-btn" type="button" :disabled="ws.cancellingGeneration" @click="ws.cancelGeneration">{{ ws.cancellingGeneration ? '正在停止…' : '停止当前阶段' }}</button>
-        <button v-if="ws.guidedCanResume" class="primary-btn" type="button" :disabled="ws.resumingGeneration" @click="ws.resumeGeneration">{{ ws.resumingGeneration ? '正在恢复…' : '继续当前阶段' }}</button>
+        <button v-if="ws.guidedCanResume" class="primary-btn" type="button" :disabled="ws.resumingGeneration || ws.posterRescue?.blocking" @click="ws.resumeGeneration">{{ ws.resumingGeneration ? '正在恢复…' : '继续当前阶段' }}</button>
         <button v-else-if="ws.guidedStage === 'audio_setup'" class="primary-btn" type="button" :disabled="!ws.canSubmitGeneration" @click="ws.submit">{{ ws.submitting ? '正在提交…' : '开始生成配音与字幕' }}</button>
         <template v-else-if="ws.guidedStage === 'audio_review' && ws.studioJob?.request?.dynamic_video">
           <button v-if="ws.codexBridgeAvailable && !dynamicAudioEdit" type="button" class="ghost-btn" :disabled="ws.studioBusy || ws.guidedSubtitleSaving || ttsRunning" @click="ws.handoffToCodex">确认配音，交给 AI 规划</button>

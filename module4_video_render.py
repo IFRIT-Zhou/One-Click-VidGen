@@ -32,6 +32,7 @@ import requests
 
 from backend.app.config import load_project_env
 from backend.app import image_request_control as image_control
+from backend.app import poster_rescue
 from backend.app.cloud_image_receipts import CloudImagePaused, ImageReceipt, digest as image_digest
 from backend.app.gemini_client import (
     GeminiError, ModelPoolOutputLimit, ModelPoolRequestError, gemini_configured,
@@ -729,7 +730,7 @@ class RunningHubResultRetryableError(RuntimeError):
 
 
 class RunningHubModerationError(RunningHubResultRetryableError):
-    """One image prompt was rejected and should be safely rewritten before resubmission."""
+    """The image service rejected this request during content review."""
 
 
 class RunningHubPowerInsufficient(RuntimeError):
@@ -3108,15 +3109,24 @@ def _looks_like_power_insufficient(code: int | None, message: str) -> bool:
 
 
 def _runninghub_result_error_code(payload: dict[str, Any]) -> int | None:
-    raw_code = _find_first_key(payload, {"errorCode", "error_code", "errorCodeValue"})
-    try:
-        if raw_code not in {None, ""}:
-            return int(raw_code)
-    except (TypeError, ValueError):
-        pass
-    message = _runninghub_error_message(payload)
-    match = re.search(r'["\']?errorCode["\']?\s*:\s*["\']?(\d+)', message, re.I)
-    return int(match.group(1)) if match else None
+    # A successful query envelope (code=0) can contain a FAILED order.
+    # The pool may replace errorCode with IMAGE_GENERATION_FAILED and only
+    # expose the upstream number inside the sanitized Chinese message.
+    data = payload.get("data")
+    for source in ((data, payload) if isinstance(data, dict) else (payload,)):
+        raw = _find_first_key(source, {"errorCode", "error_code", "errorCodeValue"})
+        try:
+            if code := int(raw):
+                return code
+        except (TypeError, ValueError, OverflowError):
+            pass
+        match = re.search(
+            r'["\']?(?:errorCode|上游错误码)["\']?\s*[:：]\s*["\']?([1-9][0-9]{0,8})\b',
+            _runninghub_error_message(source), re.I,
+        )
+        if match:
+            return int(match.group(1))
+    return None
 
 
 def _looks_like_moderation_failure(message: str) -> bool:
@@ -3291,7 +3301,7 @@ def _runninghub_headers(config: dict[str, str]) -> dict[str, str]:
 
 
 def _handle_runninghub_submit_error(payload: dict[str, Any], status_code: int | None = None) -> None:
-    code = _runninghub_error_code(payload, status_code)
+    code = _runninghub_result_error_code(payload) or _runninghub_error_code(payload, status_code)
     message = _runninghub_error_message(payload)
     if code in {421, 429}:
         raise RunningHubQueueFull(f"图像接口队列或并发额度已满（{code}）")
@@ -3312,7 +3322,9 @@ def _handle_runninghub_submit_error(payload: dict[str, Any], status_code: int | 
             "当前配置的 API Key 被拒绝（1014）。" + detail
         )
     if code == 1501 or _looks_like_moderation_failure(message):
-        raise RunningHubModerationError(f"第三方图像接口审核拦截: {message or code}")
+        raise RunningHubModerationError(
+            f"第三方图像接口审核拦截: {message or code}", error_code=code, error_message=message,
+        )
     if code == 1504:
         raise RunningHubResultRetryableError(
             f"第三方图像模型执行超时（1504）{f': {message}' if message else ''}"
@@ -3717,7 +3729,9 @@ def _wait_for_poster(task: PosterTask, config: dict[str, str]) -> Path:
             "FAILED", "FAILURE", "ERROR", "CANCELLED", "CANCELED", "REJECTED",
             "BLOCKED", "ABORTED", "TERMINATED", "TIMEOUT", "TIMED_OUT", "EXPIRED",
         }:
-            provider_code = str(_find_first_key(result, {"errorCode", "error_code"}) or "").upper()
+            order = result["data"] if isinstance(result.get("data"), dict) else result
+            provider_code = str(_find_first_key(order, {"errorCode", "error_code"})
+                                or _find_first_key(result, {"errorCode", "error_code"}) or "").upper()
             if config.get("cloud_pool") == "1" and (
                 provider_code in {"ICAN_OUTCOME_UNKNOWN", "ICAN_PROCESSING_FAILED", "IMAGE_POLL_TIMEOUT",
                                   "APIZN_OUTCOME_UNKNOWN", "APIZN_PROCESSING_FAILED"}
@@ -3727,7 +3741,7 @@ def _wait_for_poster(task: PosterTask, config: dict[str, str]) -> Path:
                 raise CloudImagePaused(
                     f"{poster_id} 云端未能确认原图任务 {task.task_id} 的结果，未重新提交。请联系维护者核对原单。"
                 )
-            message = _runninghub_error_message(result)
+            message = _runninghub_error_message(order) or _runninghub_error_message(result)
             if config.get("cloud_pool") == "1" and config.get("method") == "apizn":
                 # The synchronous upstream can charge before a transport failure;
                 # do not inherit RunningHub's new-job retries or prompt rewrites.
@@ -3745,7 +3759,7 @@ def _wait_for_poster(task: PosterTask, config: dict[str, str]) -> Path:
                 )
             if error_code == 1501 or _looks_like_moderation_failure(message):
                 raise RunningHubModerationError(
-                    f"{poster_id} 的提示词被云端审核拦截: {message or status}",
+                    f"{poster_id} 内容审核未通过，请检查提示词和参考图: {message or status}",
                     confirmed_terminal=True, status=status, error_code=error_code,
                     error_message=message,
                 )
@@ -3797,7 +3811,11 @@ def _render_poster_with_retry(
                     and (checkpoint / "assets" / name).is_file()
                     and (ASSETS_DIR / name).is_file() and (ASSETS_DIR / name).stat().st_size):
                 return ASSETS_DIR / name
-        return _render_poster_attempts(macro, account_pool)
+        effective, replacement = poster_rescue.prepare(_visual_checkpoint_dir(), macro, ASSETS_DIR)
+        if replacement is not None:
+            print(f"使用本地替换图片: {macro['macro_scene_id']}，未提交生图。", flush=True)
+            return replacement
+        return _render_poster_attempts(effective, account_pool)
 
 
 def _render_poster_attempts(
@@ -3912,6 +3930,11 @@ def _render_poster_attempts(
                 raise CloudImagePaused(
                     f"{poster_id} 提交返回审核提示，但无法确认原单状态。已停止自动改写和重提，请先核对原单。"
                 ) from exc
+            if poster_id.startswith("poster_") and _visual_checkpoint_dir() is not None:
+                # A project can repair the individual shot. Do not mutate
+                # the reviewed prompt or advance to another paid order.
+                account_pool.release(config)
+                raise
             if moderation_retries >= max_moderation_retries:
                 account_pool.release(config)
                 raise RuntimeError(
@@ -3946,17 +3969,18 @@ def _render_poster_attempts(
                 and exc.error_code != 1516
             )
             allowed_result_retries = 1 if is_generic_cloud_terminal_failure else max_result_retries
-            if result_retries >= allowed_result_retries:
+            if result_retries >= allowed_result_retries or attempt == max_attempts:
                 account_pool.release(config)
-                if is_generic_cloud_terminal_failure:
+                if is_generic_cloud_terminal_failure and result_retries:
                     failure_hint = (
                         "云端只返回通用终态失败；为避免同一图片反复创建新任务和重复扣费，"
                         "OCV 已在一次新任务尝试后停止。请检查提示词、余额或云端工作流后断点续跑"
                     )
                 else:
-                    failure_hint = f"云端返图异常，额外重试 {allowed_result_retries} 次后仍失败"
-                raise RuntimeError(
-                    f"{poster_id} {failure_hint}: {exc}"
+                    failure_hint = f"云端返图异常，额外重试 {result_retries} 次后仍失败"
+                raise RunningHubResultRetryableError(
+                    f"{poster_id} {failure_hint}: {exc}", confirmed_terminal=exc.confirmed_terminal,
+                    status=exc.status, error_code=exc.error_code, error_message=exc.error_message,
                 ) from exc
             result_retries += 1
             macro_output = _poster_output_path(working_macro)
@@ -3995,6 +4019,10 @@ def render_posters_concurrently(
     if not mapping:
         return []
 
+    checkpoint = _visual_checkpoint_dir()
+    if checkpoint is not None and (checkpoint / "poster_rescue").is_dir():
+        poster_rescue.check_ready(checkpoint.parent)
+        poster_rescue.validate_part(checkpoint, mapping)
     uses_cloud_pool = any(config.get("cloud_pool") == "1" for config in provider_configs)
     active_workers = _poster_worker_count(provider_configs, len(mapping))
     account_pool = RunningHubAccountPool(
@@ -4036,7 +4064,18 @@ def render_posters_concurrently(
             try:
                 completed[index] = future.result()
                 _record_partial_poster_success(mapping, index, completed[index])
+                poster_rescue.mark_done(checkpoint, mapping[index])
                 print(f"[POSTER_PROGRESS] {len(completed)}/{len(mapping)}", flush=True)
+            except RunningHubResultRetryableError as exc:
+                macro = mapping[index]
+                failures[index] = str(exc)
+                if (checkpoint is not None and exc.confirmed_terminal
+                        and poster_rescue.SLOT.fullmatch(macro["macro_scene_id"])):
+                    poster_rescue.record_failure(
+                        checkpoint, macro, moderation=isinstance(exc, RunningHubModerationError))
+                    print(f"单图待处理：{checkpoint.name} / {macro['macro_scene_id']}。{exc}", flush=True)
+                    if fatal_error is None:
+                        fatal_error = RuntimeError(poster_rescue.NOTICE)
             except CloudImageLoginRequired as exc:
                 cancelled.set()
                 for pending in futures:
@@ -4397,20 +4436,16 @@ def run_online_poster_engine() -> None:
             raise ValueError("断点续跑发现 poster_mapping.json 无效，无法复用画面规划")
         print(f"断点续跑：复用已有画面规划: {POSTER_MAPPING_PATH}", flush=True)
     else:
-        draft_path = VISUAL_DIR / "scene_director_draft.json"
-        draft_key = os.getenv("VOICE_OVER_VIDEO_JOB_ID", "") + ":" + story_fingerprint(scenes, content_mode, director_strategy)
-        draft = json.loads(draft_path.read_text(encoding="utf-8")) if resume and director_strategy == DIRECTOR_STRATEGY_ENHANCED and draft_path.is_file() else {}
-        draft_reused = draft.get("key") == draft_key and isinstance(draft.get("mapping"), list)
-        mapping = draft["mapping"] if draft_reused else build_macro_mapping(scenes, story_plan)
+        if director_strategy != DIRECTOR_STRATEGY_ENHANCED:
+            mapping = build_macro_mapping(scenes, story_plan)
+        else:
+            from director_prompt_editor import plan_and_finalize
+            mapping = plan_and_finalize(
+                scenes, story_plan, build_macro_mapping, checkpoint=checkpoint or VISUAL_DIR,
+                resume=resume, version=VISUAL_PROMPT_AGENT_VERSION, write_json=_atomic_write_json,
+            )
+        mapping = _bind_material_references_with_diagnostics(mapping)
         if director_strategy == DIRECTOR_STRATEGY_ENHANCED:
-            from director_prompt_editor import finalize_prompts
-            if not draft_reused:
-                mapping = finalize_prompts(mapping, scenes, story_plan)
-                draft_temp = draft_path.with_suffix(".tmp")
-                draft_temp.write_text(json.dumps({"key": draft_key, "mapping": mapping}, ensure_ascii=False), encoding="utf-8")
-                draft_temp.replace(draft_path)
-            from backend.app.reference_materials import bind_material_references
-            mapping = _bind_material_references_with_diagnostics(mapping)
             from scene_reference_coordinator import plan_scene_references, bind_scene_references
             scene_cache = VISUAL_DIR / "scene_reference_plan.json"
             from backend.app.reference_materials import reference_metadata
@@ -4444,9 +4479,6 @@ def run_online_poster_engine() -> None:
                     _sync_visual_checkpoint(asset=reference_paths[entry["scene_id"]])
                 mapping = bind_scene_references(mapping, scene_plan, reference_paths, _reference_image_catalog(),
                                                 planning=planning)
-        else:
-            from backend.app.reference_materials import bind_material_references
-            mapping = _bind_material_references_with_diagnostics(mapping)
         backup_poster_mapping()
         POSTER_MAPPING_PATH.write_text(
             json.dumps(mapping, ensure_ascii=False, indent=2),
@@ -4491,6 +4523,10 @@ def run_online_poster_engine() -> None:
         return
     scenes_by_id = {str(scene["slide_id"]): scene for scene in scenes}
     assets = render_posters_concurrently(mapping, provider_configs)
+    if checkpoint and (checkpoint / "poster_rescue").is_dir():
+        # Export the effective prompts for post-production, not to the frozen
+        # approval/checkpoint used to validate the next resume.
+        mapping = [poster_rescue.prepare(checkpoint, macro, None)[0] for macro in mapping]
     poster_timeline: list[dict[str, Any]] = []
     for macro, asset in zip(mapping, assets, strict=True):
         macro["asset_filename"] = asset.name

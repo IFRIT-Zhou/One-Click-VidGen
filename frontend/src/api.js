@@ -218,6 +218,10 @@ export const api = {
   }),
   stepWorkflowSubtitles: (id) => requestJSON(`/api/jobs/${id}/step-workflow/subtitles`),
   stepWorkflowPrompts: (id) => requestJSON(`/api/jobs/${encodeURIComponent(id)}/step-workflow/prompts`),
+  posterRescue: (id) => requestJSON(`/api/jobs/${encodeURIComponent(id)}/poster-rescue`),
+  savePosterRescue: (id, data) => requestJSON(`/api/jobs/${encodeURIComponent(id)}/poster-rescue`, {
+    method: 'POST', body: data,
+  }),
   saveStepWorkflowSubtitles: (id, updates) => requestJSON(`/api/jobs/${id}/step-workflow/subtitles`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ updates }),
   }),

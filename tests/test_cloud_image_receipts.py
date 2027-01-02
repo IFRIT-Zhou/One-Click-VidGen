@@ -152,6 +152,88 @@ class CloudImageReceiptTests(unittest.TestCase):
             self.render(reference_image_paths=[str(self.refs[0])] * 5)
         self.assertFalse(self.uploads or self.submits)
 
+    def test_storyboard_moderation_uses_original_order_and_never_auto_rewrites(self):
+        pool = visual.RunningHubAccountPool([self.config], per_key_concurrency=1)
+        for code in ('IMAGE_GENERATION_FAILED', 0, '0', None, '', '1501'):
+            self.result = {
+                'status': 'FAILED', 'taskId': 'img_0', 'errorCode': code,
+                'message': 'RunningHub 图片生成失败（上游错误码：1501），请联系管理员排查。',
+            }
+            with self.subTest(code=code), \
+                 patch.object(visual, '_rewrite_prompt_after_moderation') as rewrite, \
+                 self.assertRaises(visual.RunningHubModerationError) as failed:
+                visual._render_poster_attempts(self.macro, pool)
+            self.assertTrue(failed.exception.confirmed_terminal)
+            self.assertEqual(failed.exception.error_code, 1501)
+            self.assertIn('参考图', str(failed.exception))
+            self.assertFalse(pool._active_leases)
+            rewrite.assert_not_called()
+        self.assertEqual(self.queries, ['img_0'] * 6)
+        self.assertEqual(len(self.submits), 1)
+        self.assertEqual(len(self.uploads), 2)
+
+    def test_rescue_edit_changes_order_once_then_downloads_under_the_new_identity(self):
+        from backend.app import poster_rescue
+        self.result = {'status': 'FAILED', 'taskId': 'img_0', 'errorCode': 0,
+                       'message': 'RunningHub 图片生成失败（上游错误码：1501）'}
+        with self.assertRaises(visual.RunningHubModerationError):
+            self.render()
+        poster_rescue.record_failure(self.checkpoint, self.macro, moderation=True)
+        root = self.checkpoint.parent
+        row, = poster_rescue.items(root)
+        poster_rescue.decide(root, row['part'], row['id'], row['revision'], prompt='new landscape', keep=[])
+        self.assertEqual(len(self.submits), 1)
+        self.result = None
+        self.blocked()  # New order finished; losing the download must not resubmit it.
+        self.download_status = 200
+        self.assertTrue(self.render().is_file())
+        self.assertEqual(len(self.submits), 2)
+        self.assertNotEqual(self.submits[0]['clientJobId'], self.submits[1]['clientJobId'])
+        self.assertEqual(self.submits[1]['prompt'], 'new landscape')
+        self.assertNotIn('imageUrls', self.submits[1])
+        self.assertEqual(self.queries, ['img_0', 'img_1', 'img_1'])
+
+    def test_parent_success_does_not_hide_upstream_error_or_turn_arbitrary_digits_into_codes(self):
+        for data in ({'errorCode': 1501}, {'message': '上游错误码: 1501'},
+                     {'errorMessage': '{"errorCode":"1501"}'}):
+            result = dict(errorCode='0', message='success', data=data)
+            self.assertEqual(visual._runninghub_result_error_code(result), 1501)
+        self.assertIsNone(visual._runninghub_result_error_code({'message': 'task:1501'}))
+        self.assertEqual(visual._runninghub_result_error_code({'message': '上游错误码：15012'}), 15012)
+        with self.assertRaises(visual.RunningHubModerationError) as rejected:
+            visual._handle_runninghub_submit_error({'code': 0, 'message': '上游错误码：1501'})
+        self.assertFalse(rejected.exception.confirmed_terminal)
+
+    def test_moderation_message_is_not_evidence_of_a_matching_terminal_order(self):
+        pool = visual.RunningHubAccountPool([self.config])
+        with patch.object(visual, '_submit_poster', side_effect=visual.RunningHubModerationError('审核提示')) as submit, \
+             self.assertRaisesRegex(visual.CloudImagePaused, '无法确认原单状态'):
+            visual._render_poster_attempts(self.macro, pool)
+        self.assertEqual(submit.call_count, 1)
+        self.assertFalse(pool._active_leases)
+        for updates in ({'taskId': 'other'}, {'taskId': ''}, {'errorCode': 'IMAGE_POLL_TIMEOUT'}):
+            self.result = {'status': 'FAILED', 'taskId': 'img_0', 'message': '上游错误码：1501', **updates}
+            with self.subTest(updates=updates), self.assertRaises(visual.CloudImagePaused):
+                visual._render_poster_attempts(self.macro, visual.RunningHubAccountPool([self.config]))
+        self.assertEqual(len(self.submits), 1)
+
+    def test_retry_exhaustion_keeps_terminal_certainty_for_per_shot_repair(self):
+        for terminal in (True, False):
+            error = visual.RunningHubResultRetryableError(
+                'workflow failed', confirmed_terminal=terminal, status='FAILED' if terminal else 'UNKNOWN',
+                error_code=7301, error_message='workflow failed',
+            )
+            pool = visual.RunningHubAccountPool([self.config])
+            with self.subTest(terminal=terminal), \
+                 patch.dict(os.environ, {'RUNNINGHUB_RESULT_MAX_RETRIES': '1'}), \
+                 patch.object(visual, '_wait_for_poster', side_effect=error) as wait, \
+                 self.assertRaises(visual.RunningHubResultRetryableError) as failed:
+                visual._render_poster_attempts(self.macro, pool)
+            self.assertEqual(wait.call_count, 2)
+            self.assertEqual(failed.exception.confirmed_terminal, terminal)
+            self.assertEqual(failed.exception.error_code, 7301)
+            self.assertFalse(pool._active_leases)
+
     def test_new_paths_reuse_but_order_bytes_prompt_and_channel_matter(self):
         self.blocked()
         moved = self.root / 'renamed.png'

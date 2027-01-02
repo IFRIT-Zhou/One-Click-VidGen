@@ -28,7 +28,7 @@ from .db import (
     record_media_asset,
     upsert_generation_job,
 )
-from . import poster_review
+from . import poster_review, poster_rescue
 from .html_generator import generate_visual_html
 from .semantic_timeline import generate_fine_grained_timeline
 from .gemini_client import GeminiError, GeminiOutputTruncated, gemini_configured, generate_gemini_text, is_model_pool_route, parse_json_response
@@ -346,7 +346,12 @@ class JobStore:
         for job in sorted(queued, key=lambda item: item.created_at):
             self.log(job, "服务重启后已恢复本地排队")
             guided_stage = str(job.request.get("_step_mode_stage") or "")
-            if is_step_workflow_v2(job.request) and guided_stage in {"visual_running", "render_running"}:
+            visual_root = JOBS_DIR / job.id / "artifacts" / "visual_runtime"
+            # Requeued one-click projects must also restore paid images and
+            # partial director batches after a restart, not start from scratch.
+            if ((is_step_workflow_v2(job.request) and guided_stage in {"visual_running", "render_running"})
+                    or any(visual_root.glob("*/poster_rescue/poster_*.json"))
+                    or any(visual_root.glob("*/director_prompt_progress.json"))):
                 self.run_async(job, resume=True)
             else:
                 self.run_async(job)
@@ -628,6 +633,16 @@ class JobStore:
         """Jobs share a workspace but are serialized by the local FIFO dispatcher."""
         return None
 
+    def rescue_posters(self, job: Job, **decision) -> dict[str, Any]:
+        """Serialize a decision with resume/delete. No generation is started here."""
+        with self._lock:
+            if self._jobs.get(job.id) is not job or job.status != 'failed' or job.step != 'visual':
+                raise ValueError("请在画面生成失败的原项目中处理，运行时不能修改")
+            root = JOBS_DIR / job.id / 'artifacts' / 'visual_runtime'
+            if decision:
+                poster_rescue.decide(root, **decision)
+            return {'items': poster_rescue.items(root)}
+
     def resume(self, job: Job) -> dict[str, Any]:
         with self._lock:
             if job.request.get('_step_mode_stage') == 'prompt_review':
@@ -635,6 +650,8 @@ class JobStore:
             if job.status in {"queued", "running"}:
                 return job.snapshot()
             previous_status = job.status
+            if previous_status == 'failed' and job.step == 'visual':
+                poster_rescue.check_ready(JOBS_DIR / job.id / 'artifacts' / 'visual_runtime')
             self._cancel_events[job.id] = threading.Event()
             # This is an explicit user transition. Move out of cancelled before
             # update() applies its guard against stale worker-thread updates.
@@ -1811,6 +1828,8 @@ def run_command(
                 fatal_error = line.strip()
             if line.startswith("backend.app.cloud_image_receipts.CloudImagePaused: "):
                 fatal_error = line.partition(": ")[2].strip()
+            if line == "RuntimeError: " + poster_rescue.NOTICE:
+                fatal_error = poster_rescue.NOTICE
             if line.startswith(("backend.app.gemini_client.ModelPoolRequestError: ",
                                 "backend.app.gemini_client.ModelPoolOutputLimit: ")):
                 fatal_error = line.partition(": ")[2].strip()[:500]
@@ -2522,6 +2541,33 @@ def _pause_for_prompts(job, store, parts):
     pause_for_step_confirmation(job, store, "prompt_review", f"已规划 {len(rows)} 张图片，确认提示词后才会出图")
 
 
+def _prepare_director_timeline(job, store, checkpoint, raw_scenes, story_plan, *, resume):
+    """Module 3 may call an LLM; retain its exact output across workspace resets."""
+    fine_path = WORKSPACE_DIR / "3_visual_template" / "fine_grained_timeline.json"
+    path = checkpoint / "director_timeline.json"
+    key = poster_review.fingerprint([job.id, checkpoint.name, raw_scenes, story_plan])
+    if resume and path.is_file():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(saved, dict) and saved.get("key") == key:
+            fine = saved.get("fine")
+            if not isinstance(fine, list) or not fine or saved.get("digest") != poster_review.fingerprint(fine):
+                raise ValueError("本段模块 3 检查点损坏，已停止以免错误复用分镜。")
+            _write_json_atomic(fine_path, fine)
+            store.log(job, "断点续跑：复用本任务、本分段的模块 3 剧本")
+            return fine_path
+    # A short guided job also loses Agent 0/1 on workspace reset unless we
+    # persist them before finalization. Long jobs keep their own global plan.
+    if checkpoint.name == "story_plan":
+        _write_json_atomic(checkpoint / "story_plan.json", story_plan)
+        context = fine_path.parent / "story_context.json"
+        if context.is_file():
+            _copy_file_atomic(context, checkpoint / context.name)
+    fine_path = generate_fine_grained_timeline(story_plan=story_plan)
+    fine = json.loads(fine_path.read_text(encoding="utf-8"))
+    _write_json_atomic(path, {"key": key, "fine": fine, "digest": poster_review.fingerprint(fine)})
+    return fine_path
+
+
 def render_semantic_visual_video(
     job: Job,
     store: JobStore,
@@ -2577,8 +2623,17 @@ def render_semantic_visual_video(
             "Agent 1 规划产物不是有效的语言模型结果，已在提交图像任务前安全终止；"
             "配音与字幕已保留，请修复语言模型配置后断点续跑。"
         )
+    checkpoint_label = re.sub(
+        r"[^A-Za-z0-9_.-]+",
+        "_",
+        (story_plan_path.stem if story_plan_path is not None else "story_plan"),
+    ).strip("._") or "story_plan"
+    checkpoint = (JOBS_DIR / job.id / "artifacts" / "visual_runtime" / checkpoint_label).resolve()
+    visual_backend = str(request.get("visual_backend") or "poster").lower()
     fine_path = WORKSPACE_DIR / "3_visual_template" / "fine_grained_timeline.json"
-    if resume and fine_path.is_file() and fine_path.stat().st_size > 0:
+    if not approved_part and director_strategy == "enhanced_beta" and visual_backend in {"poster", "online-poster", "runninghub"}:
+        fine_path = _prepare_director_timeline(job, store, checkpoint, raw_scenes, story_plan, resume=resume)
+    elif resume and fine_path.is_file() and fine_path.stat().st_size > 0:
         store.log(job, f"断点续跑：复用模块 3 剧本: {fine_path}")
     else:
         fine_path = generate_fine_grained_timeline(story_plan=story_plan)
@@ -2586,7 +2641,6 @@ def render_semantic_visual_video(
     store.log(job, f"模块 3 剧本写入: {fine_path}")
     store.update(job, step="visual", progress=max(job.progress, 55), message=STEPS[4][1])
 
-    visual_backend = str(request.get("visual_backend") or "poster").lower()
     if phase and visual_backend not in {"poster", "online-poster", "runninghub"}:
         raise ValueError("当前画面模式无法使用分镜提示词预览")
     if visual_backend in {"html", "gpt", "html-gpt"}:
@@ -2681,15 +2735,7 @@ def render_semantic_visual_video(
         if story_plan_path is not None:
             poster_env["STORY_AGENT_PLAN_PATH"] = str(story_plan_path.resolve())
             poster_env["STORY_AGENT_PLAN_IS_GLOBAL"] = "1" if story_plan_is_global else "0"
-        checkpoint_label = re.sub(
-            r"[^A-Za-z0-9_.-]+",
-            "_",
-            (story_plan_path.stem if story_plan_path is not None else "story_plan"),
-        ).strip("._") or "story_plan"
-        poster_env["VISUAL_CHECKPOINT_DIR"] = str(
-            (JOBS_DIR / job.id / "artifacts" / "visual_runtime" / checkpoint_label).resolve()
-        )
-        checkpoint = Path(poster_env['VISUAL_CHECKPOINT_DIR'])
+        poster_env["VISUAL_CHECKPOINT_DIR"] = str(checkpoint)
         poster_env['OCV_POSTER_PROMPT_PHASE'] = phase or ''
         poster_env['OCV_POSTER_APPROVAL_PATH'] = ''
         if approved_part:
